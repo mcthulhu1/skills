@@ -19,6 +19,13 @@
       "description": "Local pre-PR security scan: SAST, SCA and container images with opengrep and trivy, new findings vs your base branch, with evidence.",
       "category": "security",
       "keywords": ["security", "sast", "sca"]
+    },
+    {
+      "name": "supervised-delivery",
+      "source": "./plugins/supervised-delivery",
+      "description": "Evidence-based checkpoints with a fresh Kimi controller, a resumable Codex CLI executor, mandatory diff verification, independent reviewers and recoverable state.",
+      "category": "engineering",
+      "keywords": ["engineering", "supervision", "checkpoints", "code-review"]
     }
   ]
 }

@@ -1,0 +1,103 @@
+{
+  "schema_version": 2,
+  "repository": "/absolute/path/to/repository",
+  "task": "Implement the owner's task in small verified stages.",
+  "definition_of_done": {
+    "checks": [
+      {
+        "id": "whitespace",
+        "command": ["python3", "-B", "-c", "import pathlib, sys; data = pathlib.Path('result.txt').read_bytes(); sys.exit(any(line.endswith((b' ', b'\\t')) for line in data.splitlines()))"],
+        "cwd": ".",
+        "timeout_seconds": 60,
+        "external_call": false,
+        "max_calls": 4
+      },
+      {
+        "id": "tests",
+        "command": ["python3", "-B", "-c", "import sys, unittest; result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover('tests', pattern='test_*.py')); sys.exit(not result.wasSuccessful() or result.testsRun == 0)"],
+        "cwd": ".",
+        "timeout_seconds": 300,
+        "external_call": false,
+        "max_calls": 4
+      }
+    ],
+    "artifacts": ["result.txt"]
+  },
+  "allowed_writes": ["result.txt"],
+  "allowed_actions": [
+    "Edit result.txt and run the two local definition-of-done checks."
+  ],
+  "forbidden_actions": [
+    "Do not change any other path.",
+    "No Git mutations, push, deploy, migration, upload or dependency installation."
+  ],
+  "controller": {
+    "command": ["kimi"],
+    "model": "kimi-for-coding",
+    "provider": "openai",
+    "effort": "high",
+    "service_type": "kimi",
+    "service_vendor": "moonshot",
+    "service_endpoint": "https://api.kimi.ai/coding/v1",
+    "model_alias": "kimi-code/kimi-for-coding",
+    "home": "/absolute/path/to/kimi-home",
+    "estimated_tokens": 20000,
+    "provider_spend_limit": {
+      "provider": "moonshot",
+      "cap": "1.00",
+      "currency": "USD",
+      "confirmed_at": "2026-01-01T00:00:00Z"
+    },
+    "external_call": true
+  },
+  "executor": {
+    "command": ["codex", "exec"],
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "provider": "openai",
+    "home": "/absolute/path/to/executor-codex-home",
+    "estimated_tokens": 30000,
+    "provider_spend_limit": {
+      "provider": "openai",
+      "cap": "1.00",
+      "currency": "USD",
+      "confirmed_at": "2026-01-01T00:00:00Z"
+    },
+    "external_call": true
+  },
+  "reviewers": [
+    {
+      "id": "codex",
+      "command": ["codex", "exec"],
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "provider": "openai",
+      "home": "/absolute/path/to/reviewer-codex-home",
+      "estimated_tokens": 20000,
+      "provider_spend_limit": {
+        "provider": "openai",
+        "cap": "1.00",
+        "currency": "USD",
+        "confirmed_at": "2026-01-01T00:00:00Z"
+      },
+      "requirements": "Review the complete diff and evidence. Reject incorrect behavior, missing tests and changes outside the requested scope.",
+      "required": true,
+      "external_call": true,
+      "timeout_seconds": 600,
+      "max_calls": 2
+    }
+  ],
+  "budgets": {
+    "controller_turns": 8,
+    "executor_turns": 4,
+    "reviewer_calls": 2,
+    "check_invocations": 8,
+    "wall_seconds": 3600,
+    "max_total_tokens": 100000
+  },
+  "authorized_external_actions": [
+    "controller:{\"command\":[\"kimi\"],\"model\":\"kimi-for-coding\",\"provider\":\"openai\",\"effort\":\"high\",\"service_type\":\"kimi\",\"service_vendor\":\"moonshot\",\"service_endpoint\":\"https://api.kimi.ai/coding/v1\",\"model_alias\":\"kimi-code/kimi-for-coding\"}",
+    "executor:{\"command\":[\"codex\",\"exec\"],\"model\":\"gpt-6.3-astra\",\"provider\":\"openai\",\"effort\":\"medium\"}",
+    "reviewer:codex:{\"command\":[\"codex\",\"exec\"],\"model\":\"gpt-6.3-astra\",\"provider\":\"openai\",\"effort\":\"medium\"}"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "name": "supervised-delivery",
+  "displayName": "Supervised delivery",
+  "version": "0.2.1",
+  "icon": "./assets/icon.png",
+  "description": "Evidence-based delivery with a fresh Kimi controller, a resumable Codex CLI executor, mandatory diff verification, independent reviewers and recoverable checkpoints.",
+  "author": {
+    "name": "Ilia Shiriaev",
+    "url": "https://github.com/mcthulhu1"
+  },
+  "homepage": "https://github.com/mcthulhu1/skills/tree/main/plugins/supervised-delivery",
+  "repository": "https://github.com/mcthulhu1/skills",
+  "documentationUrl": "https://github.com/mcthulhu1/skills/tree/main/plugins/supervised-delivery#readme",
+  "supportUrl": "https://github.com/mcthulhu1/skills/issues",
+  "privacyPolicyUrl": "https://github.com/mcthulhu1/skills/tree/main/plugins/supervised-delivery#what-it-runs-and-sends",
+  "license": "MIT",
+  "keywords": [
+    "engineering",
+    "supervised-delivery",
+    "kimi",
+    "claude",
+    "code-review",
+    "checkpoints"
+  ],
+  "skills": [
+    "./skills/supervised-delivery"
+  ]
+}

@@ -1,0 +1,4925 @@
+#!/usr/bin/env python3
+"""Sequential, evidence-based Kimi controller and Codex CLI executor delivery runs."""
+
+import argparse
+import copy
+import ctypes
+import datetime
+import decimal
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import pwd
+import re
+import select
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+VERSION = "0.2.1"
+SCHEMA_VERSION = 2
+MAX_CAPTURE_BYTES = 1024 * 1024
+MAX_VERDICT_BYTES = 256 * 1024
+MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+GIT_TIMEOUT_SECONDS = 30
+SECRET_KEY = re.compile(r"(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)", re.I)
+SECRET_VALUE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{12,}|bearer\s+\S+|"
+    r"[A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)[A-Za-z0-9_.-]{0,64}"
+    r"\s*=\s*(?:(?P<quote>[\"'])(?:\\.|(?!(?P=quote))[\s\S])*(?P=quote)|[^\s,;\r\n]+))", re.I)
+INCOMPLETE_SECRET = re.compile(
+    r'("(?:[^"\\]|\\.)*(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)'
+    r'(?:[^"\\]|\\.)*"\s*:\s*")((?:\\.|[^"\\])*)', re.I)
+INCOMPLETE_UNQUOTED_SECRET = re.compile(
+    r'("(?:[^"\\]|\\.)*(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)'
+    r'(?:[^"\\]|\\.)*"\s*:\s*)(?!")([^\s,\r\n}\]]+)', re.I)
+INCOMPLETE_JSON_SECRET = re.compile(
+    r'"(?:[^"\\]|\\.)*(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)'
+    r'(?:[^"\\]|\\.)*"\s*:\s*"(?:\\.|[^"\\])*$', re.I)
+INCOMPLETE_QUOTED_SECRET = re.compile(
+    r"[A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)"
+    r"[A-Za-z0-9_.-]{0,64}\s*=\s*(?P<quote>[\"'])(?:\\.|(?!(?P=quote))[\s\S])*$", re.I)
+KIMI_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+CONTROL_FLAGS = {"-p", "--prompt", "-S", "--session", "--session-id", "--resume", "-r", "--fork-session", "--fork",
+                 "--output-format", "--permission-mode", "--sandbox", "--ask-for-approval", "--json",
+                 "--output-last-message", "-C", "--cd", "--search"}
+DANGEROUS_FLAGS = {
+    "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--danger-full-access",
+    "--trust", "--cloud", "--remote", "--remote-auth-token-env", "--worktree", "--worktree-base", "--add-dir",
+    "--approve-for-me", "--skip-git-repo-check", "--environment", "--environment-cwd", "--auto", "--yolo",
+    "--yes", "--auto-approve", "--ephemeral", "--no-session-persistence", "--profile", "--oss", "--local-provider",
+}
+DANGEROUS_CONFIG_KEYS = {
+    "sandbox_mode", "approval_policy", "approvals_reviewer", "sandbox_workspace_write.writable_roots",
+    "sandbox_workspace_write.network_access", "features.network_proxy", "web_search", "mcp_servers",
+}
+SECRET_FILE_NAMES = {
+    ".netrc", ".pgpass", ".npmrc", ".pypirc", "auth.json", "credentials.json", "credentials", "id_rsa", "id_dsa",
+    "id_ecdsa", "id_ed25519", "server.token",
+}
+SECRET_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".ovpn")
+GIT_STATE_KEYS = ("head", "branch", "index_sha256", "config_sha256", "metadata_sha256")
+SAFE_USAGE_FIELDS = {"max_total_tokens", "max_input_tokens", "max_output_tokens", "estimated_tokens",
+                     "input_tokens", "output_tokens", "total_tokens", "cached_input_tokens"}
+
+
+class DeliveryError(Exception):
+    exit_code = 3
+
+
+class ContractError(DeliveryError):
+    exit_code = 2
+
+
+class LockBusy(DeliveryError):
+    exit_code = 4
+
+
+class Interrupted(DeliveryError):
+    exit_code = 130
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def json_text(value):
+    return json.dumps(value, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+
+
+def secure_write(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def atomic_write(path, text):
+    directory = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(prefix=".state-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def atomic_write_noreplace(path, text):
+    directory = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(prefix=".state-", dir=directory)
+    data = text.encode("utf-8")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            rename_noreplace(temporary, path)
+        except FileExistsError:
+            with open(path, "rb") as stream:
+                existing = stream.read()
+            if existing != data:
+                raise DeliveryError(f"refusing to overwrite a different published evidence revision: {path}")
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def atomic_json(path, value):
+    atomic_write(path, json_text(value))
+
+
+def append_json(path, value):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(value, ensure_ascii=True, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DeliveryError(f"invalid JSON document: {path}") from exc
+
+
+def relative_path(path, root):
+    return os.path.relpath(path, root)
+
+
+def ensure_inside(path, root, label):
+    if os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) != os.path.realpath(root):
+        raise ContractError(f"{label} must be inside {root}: {path}")
+
+
+def same_or_inside(path, root):
+    if os.path.commonpath([path, root]) == root:
+        return True
+    probe = path
+    while True:
+        try:
+            if os.path.samefile(probe, root):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return False
+        probe = parent
+
+
+def valid_id(value, kind):
+    if not isinstance(value, str):
+        return False
+    if kind == "codex":
+        try:
+            return str(uuid.UUID(value)) == value.lower()
+        except (ValueError, AttributeError):
+            return False
+    return bool(KIMI_ID.fullmatch(value))
+
+
+def canonical_action(kind, name, command):
+    target = f":{name}" if name else ""
+    return f"{kind}{target}:" + json.dumps(command, ensure_ascii=False, separators=(",", ":"))
+
+
+def require_list(contract, key, min_length=1):
+    value = contract.get(key)
+    if not isinstance(value, list) or len(value) < min_length:
+        raise ContractError(f"{key} must be a list with at least {min_length} item(s)")
+    return value
+
+
+def check_no_secrets(value, path="contract"):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            safe_usage_field = key in SAFE_USAGE_FIELDS
+            if SECRET_KEY.search(key) and not safe_usage_field:
+                raise ContractError(f"possible secret field is not accepted: {path}.{key}")
+            check_no_secrets(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            check_no_secrets(item, f"{path}[{index}]")
+    elif isinstance(value, str):
+        if SECRET_VALUE.search(value) or re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", value):
+            raise ContractError(f"possible secret value is not accepted at {path}")
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"[\{\[]", value):
+            try:
+                embedded, _ = decoder.raw_decode(value[match.start():])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(embedded, (dict, list)):
+                check_no_secrets(embedded, path)
+
+
+def offline_fake_enabled():
+    return os.environ.get("SUPERVISED_DELIVERY_OFFLINE_FAKE") == "1"
+
+
+def contains_git_segment(path):
+    return any(segment.casefold() == ".git" for segment in path.replace("\\", "/").split("/"))
+
+
+def validate_repository_path(path, label, glob=False):
+    if not isinstance(path, str) or not path or path.startswith("/") or path.startswith("\\") \
+            or os.path.normpath(path) != path or any(segment in (".", "..") for segment in path.split("/")):
+        raise ContractError(f"{label} must be a normalized relative path")
+    if contains_git_segment(path):
+        raise ContractError(f"{label} must never include Git metadata at any depth")
+    if not glob and any(character in path for character in "*?["):
+        raise ContractError(f"{label} must not be a glob")
+    return path
+
+
+def secret_file_path(path):
+    name = os.path.basename(path).casefold()
+    return name in SECRET_FILE_NAMES or name.startswith(".env") or name.endswith(SECRET_FILE_SUFFIXES) \
+        or "credential" in name or "private_key" in name
+
+
+def validate_command(command, label, reviewer=False, agent=True):
+    if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
+        raise ContractError(f"{label}.command must be a non-empty array of non-empty strings")
+    if any(x.startswith("-") for x in command[:1]):
+        raise ContractError(f"{label}.command[0] must be an executable, not an option")
+    if not agent:
+        return
+    forbidden = CONTROL_FLAGS | DANGEROUS_FLAGS | {
+        "--continue", "-c", "--config", "resume", "fork", "--agent", "--agent-file", "--mcp-config",
+    }
+    overlap = {argument for argument in command if argument in forbidden or argument.split("=", 1)[0] in forbidden}
+    if any(argument in ("workspace-write", "danger-full-access") for argument in command):
+        overlap.add("writable-or-full-access-sandbox")
+    if overlap:
+        raise ContractError(f"{label}.command must not fix launcher/session flags or unsafe flags: {sorted(overlap)}")
+    executable = os.path.basename(command[0]).lower()
+    if not offline_fake_enabled() and ((label == "controller" and executable != "kimi")
+                                      or (label != "controller" and executable != "codex")):
+        raise ContractError(f"{label} is unsupported: use Kimi for the controller and Codex for executor/reviewer roles")
+    if executable == "codex" and command != ["codex", "exec"]:
+        raise ContractError(f"{label}.command must contain only the base codex exec command")
+    if label == "controller" and executable == "kimi" and command != ["kimi"]:
+        raise ContractError("controller.command must contain only the base kimi command")
+
+
+def role_action(kind, name, spec):
+    identity = {"command": spec["command"], "model": spec.get("model"), "provider": spec.get("provider"),
+                "effort": spec.get("effort")}
+    for key in ("service_type", "service_vendor", "service_endpoint", "model_alias"):
+        if key in spec:
+            identity[key] = spec[key]
+    return canonical_action(kind, name, identity)
+
+
+def role_home(spec, label):
+    home = spec.get("home")
+    if not isinstance(home, str) or not os.path.isabs(os.path.expanduser(home)):
+        raise ContractError(f"{label}.home must be an absolute isolated CLI home path")
+    home = os.path.realpath(os.path.abspath(os.path.expanduser(home)))
+    spec["home"] = home
+    return home
+
+
+def positive_decimal(value, label):
+    if not isinstance(value, str):
+        raise ContractError(f"{label} must be a positive finite decimal string")
+    try:
+        parsed = decimal.Decimal(value)
+        if not parsed.is_finite() or parsed <= 0:
+            raise ValueError
+    except (decimal.InvalidOperation, TypeError, ValueError) as exc:
+        raise ContractError(f"{label} must be a positive finite decimal string") from exc
+    return parsed
+
+
+def validate_distinct_homes(homes):
+    if len(set(homes)) != len(homes):
+        raise ContractError("controller, executor and reviewer CLI homes must be distinct")
+    for index, first in enumerate(homes):
+        for second in homes[index + 1:]:
+            if not os.path.exists(first) or not os.path.exists(second):
+                continue
+            try:
+                identical = os.path.samefile(first, second)
+            except OSError as exc:
+                raise ContractError("cannot compare isolated CLI home identities") from exc
+            if identical:
+                raise ContractError("controller, executor and reviewer CLI homes must resolve to distinct directories")
+
+
+def validate_home_boundaries(homes, repository, state_dir):
+    for home in homes:
+        if same_or_inside(home, repository) or same_or_inside(home, state_dir) \
+                or same_or_inside(repository, home) or same_or_inside(state_dir, home):
+            raise ContractError("CLI homes must be disjoint from the repository and evidence state")
+
+
+def validate_role(spec, label, reviewer=False):
+    validate_command(spec.get("command"), label, reviewer=reviewer)
+    for key in ("model", "provider"):
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            raise ContractError(f"{label}.{key} must be a non-empty string")
+    if label != "controller" and spec.get("effort") not in ("low", "medium", "high", "xhigh", "max"):
+        raise ContractError(f"{label}.effort must be low, medium, high, xhigh or max")
+    if spec.get("effort") is not None and spec.get("effort") not in ("low", "medium", "high", "xhigh", "max"):
+        raise ContractError(f"{label}.effort must be low, medium, high, xhigh or max")
+    service_fields = [key for key in ("service_type", "service_vendor", "service_endpoint", "model_alias") if key in spec]
+    if label != "controller" and service_fields:
+        raise ContractError(f"{label}: Kimi service identity fields are controller-only")
+    if service_fields and len(service_fields) != 4:
+        raise ContractError("controller.service_type, service_vendor, service_endpoint and model_alias must be provided together")
+    if label == "controller" and not offline_fake_enabled() and not service_fields:
+        raise ContractError("real Kimi controller needs service_type, service_vendor, service_endpoint and model_alias; wire provider alone is not vendor evidence")
+    for key in service_fields:
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            raise ContractError(f"controller.{key} must be a non-empty string")
+    if "service_endpoint" in spec and not spec["service_endpoint"].startswith("https://"):
+        raise ContractError("controller.service_endpoint must use HTTPS")
+    role_home(spec, label)
+    if type(spec.get("estimated_tokens")) is not int or spec["estimated_tokens"] <= 0:
+        raise ContractError(f"{label}.estimated_tokens must be a positive integer")
+    if "estimated_cost_usd" in spec:
+        positive_decimal(spec["estimated_cost_usd"], f"{label}.estimated_cost_usd")
+    if spec.get("external_call", True) is not True:
+        raise ContractError(f"{label}.external_call must be true; use exact authorization even for a local CLI double")
+
+
+def validate_contract(source, base_dir=None):
+    if not isinstance(source, dict) or source.get("schema_version") != SCHEMA_VERSION:
+        raise ContractError(f"schema_version must be {SCHEMA_VERSION}")
+    check_no_secrets(source)
+    contract = copy.deepcopy(source)
+    for key in ("repository", "task"):
+        if not isinstance(contract.get(key), str) or not contract[key].strip():
+            raise ContractError(f"{key} must be a non-empty string")
+    repository_input = os.path.expanduser(contract["repository"])
+    if not os.path.isabs(repository_input) and base_dir is not None:
+        repository_input = os.path.join(base_dir, repository_input)
+    repository = os.path.realpath(os.path.abspath(repository_input))
+    if not os.path.isdir(repository):
+        raise ContractError(f"repository is not a directory: {repository}")
+    try:
+        root = git_output(repository, ["rev-parse", "--show-toplevel"]).strip()
+        git_output(repository, ["rev-parse", "--verify", "HEAD"])
+        configured_worktree = local_process(["git", "-C", repository, "config", "--local", "--get", "core.worktree"],
+                                           check=False)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ContractError(f"repository must be a Git worktree with a commit: {repository}") from exc
+    if os.path.realpath(root) != repository:
+        raise ContractError("repository must be the Git worktree root")
+    if not os.path.isdir(os.path.join(repository, ".git")) or os.path.islink(os.path.join(repository, ".git")):
+        raise ContractError("repository must use a local .git directory so its isolated copy cannot share Git state")
+    if configured_worktree.returncode == 0:
+        raise ContractError("repository-local core.worktree is not accepted in an isolated copy")
+    if configured_worktree.returncode != 1:
+        raise ContractError("cannot inspect repository-local core.worktree")
+    contract["repository"] = repository
+
+    require_list(contract, "allowed_writes")
+    for pattern in contract["allowed_writes"]:
+        validate_repository_path(pattern, "allowed_writes entries", glob=True)
+        first_segment = pattern.split("/", 1)[0]
+        if any(character in first_segment for character in "*?["):
+            raise ContractError("allowed_writes must use a literal first path segment so glob matching cannot reach .git")
+        if secret_file_path(pattern):
+            raise ContractError("allowed_writes must not include common secret files")
+    for key in ("allowed_actions", "forbidden_actions"):
+        require_list(contract, key)
+        if not all(isinstance(x, str) and x.strip() for x in contract[key]):
+            raise ContractError(f"{key} entries must be non-empty strings")
+
+    done = contract.get("definition_of_done")
+    if not isinstance(done, dict):
+        raise ContractError("definition_of_done must be an object")
+    checks = done.get("checks")
+    if not isinstance(checks, list) or not checks:
+        raise ContractError("definition_of_done.checks must contain at least one command")
+    ids = set()
+    for check in checks:
+        if not isinstance(check, dict) or not isinstance(check.get("id"), str) or not IDENTIFIER.fullmatch(check["id"]):
+            raise ContractError("each definition_of_done check needs an id matching [A-Za-z0-9._-]")
+        if check["id"] in ids:
+            raise ContractError(f"duplicate check id: {check['id']}")
+        ids.add(check["id"])
+        validate_command(check.get("command"), f"check {check['id']}", agent=False)
+        if not isinstance(check.get("cwd", "."), str):
+            raise ContractError(f"check {check['id']}.cwd must be a string")
+        if check.get("cwd", ".") != ".":
+            validate_repository_path(check.get("cwd", "."), f"check {check['id']}.cwd")
+        if type(check.get("timeout_seconds", 300)) is not int or check.get("timeout_seconds", 300) <= 0:
+            raise ContractError(f"check {check['id']}.timeout_seconds must be positive")
+        if type(check.get("max_calls", 1000)) is not int or not 0 < check.get("max_calls", 1000) <= 1000:
+            raise ContractError(f"check {check['id']}.max_calls must be an integer in 1..1000")
+        if not isinstance(check.get("external_call", True), bool):
+            raise ContractError(f"check {check['id']}.external_call must be boolean")
+        if "estimated_tokens" in check \
+                and (type(check["estimated_tokens"]) is not int or check["estimated_tokens"] <= 0):
+            raise ContractError(f"check {check['id']}.estimated_tokens must be a positive integer")
+        if "estimated_cost_usd" in check:
+            positive_decimal(check["estimated_cost_usd"], f"check {check['id']}.estimated_cost_usd")
+    artifacts = done.get("artifacts", [])
+    if not isinstance(artifacts, list) or not all(isinstance(x, str) and x for x in artifacts):
+        raise ContractError("definition_of_done.artifacts must be an array of relative paths")
+    for path in artifacts:
+        validate_repository_path(path, "artifact paths")
+        if secret_file_path(path):
+            raise ContractError("artifact paths must not include common secret files")
+        if not allowed(path, contract["allowed_writes"]):
+            raise ContractError(f"artifact is not in allowed_writes: {path}")
+
+    for role in ("controller", "executor"):
+        spec = contract.get(role)
+        if not isinstance(spec, dict):
+            raise ContractError(f"{role} must be an object")
+        validate_role(spec, role)
+    reviewers = contract.get("reviewers")
+    if not isinstance(reviewers, list) or not reviewers:
+        raise ContractError("at least one independent reviewer is required")
+    reviewer_ids = set()
+    homes = [contract["controller"]["home"], contract["executor"]["home"]]
+    for reviewer in reviewers:
+        if not isinstance(reviewer, dict) or not isinstance(reviewer.get("id"), str) or not IDENTIFIER.fullmatch(reviewer["id"]):
+            raise ContractError("each reviewer needs an id matching [A-Za-z0-9._-]")
+        folded_id = reviewer["id"].casefold()
+        if folded_id in reviewer_ids:
+            raise ContractError(f"duplicate reviewer id ignoring case: {reviewer['id']}")
+        reviewer_ids.add(folded_id)
+        validate_role(reviewer, f"reviewer {reviewer['id']}", reviewer=True)
+        homes.append(reviewer["home"])
+        if not isinstance(reviewer.get("requirements"), str) or not reviewer["requirements"].strip():
+            raise ContractError(f"reviewer {reviewer['id']} needs explicit requirements")
+        if reviewer.get("required", True) is not True:
+            raise ContractError("schema 2 requires every configured reviewer to pass")
+        if type(reviewer.get("timeout_seconds", 600)) is not int or reviewer.get("timeout_seconds", 600) <= 0:
+            raise ContractError(f"reviewer {reviewer['id']}.timeout_seconds must be positive")
+        if type(reviewer.get("max_calls", 1)) is not int or reviewer.get("max_calls", 1) <= 0:
+            raise ContractError(f"reviewer {reviewer['id']}.max_calls must be positive")
+    validate_distinct_homes(homes)
+
+    budgets = contract.get("budgets")
+    if not isinstance(budgets, dict):
+        raise ContractError("budgets must be an object")
+    for key, maximum in (("controller_turns", 1000), ("executor_turns", 1000),
+                         ("reviewer_calls", 1000), ("check_invocations", 100000), ("wall_seconds", 86400)):
+        if type(budgets.get(key)) is not int or not 0 < budgets[key] <= maximum:
+            raise ContractError(f"budgets.{key} must be an integer in 1..{maximum}")
+    for key in ("max_total_tokens", "max_input_tokens", "max_output_tokens"):
+        if key in budgets and (type(budgets[key]) is not int or budgets[key] <= 0):
+            raise ContractError(f"budgets.{key} must be a positive integer")
+    if "max_cost_usd" in budgets:
+        positive_decimal(budgets["max_cost_usd"], "budgets.max_cost_usd")
+        if not offline_fake_enabled():
+            raise ContractError("cost ceilings are unsupported by the real CLI usage records; use provider-side limits")
+
+    authorizations = contract.get("authorized_external_actions", [])
+    if not isinstance(authorizations, list) or not all(isinstance(x, str) for x in authorizations):
+        raise ContractError("authorized_external_actions must be an array of exact action strings")
+    calls = [("controller", "", contract["controller"]), ("executor", "", contract["executor"])]
+    calls += [("reviewer", reviewer["id"], reviewer) for reviewer in reviewers]
+    calls += [("check", check["id"], check) for check in checks]
+    for kind, name, spec in calls:
+        action = role_action(kind, name, spec) if kind != "check" else canonical_action(kind, name, spec["command"])
+        required = kind != "check" or spec.get("external_call", True)
+        if required and action not in authorizations:
+            raise ContractError(f"external call is not explicitly authorized; add exact action: {action}")
+        if kind != "check" and not offline_fake_enabled():
+            attestation = spec.get("provider_spend_limit")
+            service_vendor = spec.get("service_vendor", spec["provider"])
+            if not isinstance(attestation, dict) or attestation.get("provider") != service_vendor \
+                    or not isinstance(attestation.get("confirmed_at"), str) \
+                    or not isinstance(attestation.get("currency"), str):
+                raise ContractError(f"{kind} {name} needs a non-secret provider_spend_limit attestation")
+            positive_decimal(attestation.get("cap"), f"{kind} {name} provider_spend_limit.cap")
+    return contract
+
+
+class FileLock:
+    def __init__(self, path):
+        self.path = path
+        self.stream = None
+
+    def __enter__(self):
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        self.stream = os.fdopen(fd, "r+", encoding="utf-8")
+        try:
+            fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.stream.close()
+            self.stream = None
+            raise LockBusy(f"another launcher holds {self.path}") from exc
+        self.stream.seek(0)
+        self.stream.truncate()
+        self.stream.write(json.dumps({"pid": os.getpid(), "hostname": os.uname().nodename, "acquired_at": utcnow()}))
+        self.stream.flush()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self.stream is not None:
+            fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+            self.stream.close()
+            self.stream = None
+
+
+def sha256_file(path, dir_fd=None):
+    if secret_file_path(path):
+        raise DeliveryError(f"refusing to read a common secret file: {path}")
+    digest = hashlib.sha256()
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    with os.fdopen(descriptor, "rb") as stream:
+        while True:
+            check_deadline()
+            block = stream.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def optional_sha256_file(path):
+    return sha256_file(path) if os.path.isfile(path) else None
+
+
+def path_lexists(path, dir_fd=None):
+    try:
+        os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def path_record(path, dir_fd=None):
+    try:
+        metadata = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISLNK(metadata.st_mode):
+        return {"type": "link", "target": os.readlink(path, dir_fd=dir_fd)}
+    if stat.S_ISREG(metadata.st_mode):
+        if secret_file_path(path):
+            return {"type": "secret", "mode": metadata.st_mode & 0o7777}
+        return {"type": "file", "mode": metadata.st_mode & 0o7777, "sha256": sha256_file(path, dir_fd)}
+    if stat.S_ISDIR(metadata.st_mode):
+        return {"type": "dir", "mode": metadata.st_mode & 0o7777}
+    return {"type": "other", "mode": metadata.st_mode & 0o7777}
+
+
+def path_identity(path, dir_fd=None):
+    try:
+        metadata = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return [metadata.st_dev, metadata.st_ino]
+
+
+def path_fingerprint(path, dir_fd=None):
+    try:
+        metadata = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return [metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns]
+
+
+def open_parent(root, path):
+    absolute_root = os.path.realpath(root)
+    absolute_path = os.path.abspath(path)
+    if os.path.commonpath([absolute_root, absolute_path]) != absolute_root or absolute_path == absolute_root:
+        raise DeliveryError(f"apply path is outside the repository: {path}")
+    relative = os.path.relpath(absolute_path, absolute_root)
+    if contains_git_segment(relative):
+        raise DeliveryError(f"apply path must never include Git metadata: {relative}")
+    parts = relative.split(os.sep)
+    descriptor = os.open(absolute_root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        for part in parts[:-1]:
+            following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = following
+        return descriptor, parts[-1]
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def reject_git_symlinks(repository):
+    git_directory = os.path.join(repository, ".git")
+    if not os.path.lexists(git_directory):
+        return
+    if stat.S_ISLNK(os.lstat(git_directory).st_mode):
+        raise ContractError("repositories with symlinks are not accepted because their targets cannot be isolated safely: .git")
+    if not os.path.isdir(git_directory):
+        return
+    links = []
+    for directory, dirs, files in os.walk(git_directory, followlinks=False, onerror=raise_walk_error):
+        for name in dirs + files:
+            absolute = os.path.join(directory, name)
+            if stat.S_ISLNK(os.lstat(absolute).st_mode):
+                links.append(os.path.relpath(absolute, repository))
+    if links:
+        raise ContractError("repositories with symlinks are not accepted because their targets cannot be isolated safely: "
+                            + ", ".join(sorted(links)))
+
+
+def parent_is_current(root, path, descriptor):
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        current = os.stat(parent, follow_symlinks=False)
+        opened = os.stat(".", dir_fd=descriptor)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(current.st_mode) and (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+def rename_noreplace(source, destination, source_dir_fd=None, destination_dir_fd=None):
+    libc = ctypes.CDLL(None, use_errno=True)
+    source_fd = -100 if source_dir_fd is None else source_dir_fd
+    destination_fd = -100 if destination_dir_fd is None else destination_dir_fd
+    if sys.platform == "darwin":
+        function = libc.renameatx_np
+        arguments = (source_fd, os.fsencode(source), destination_fd, os.fsencode(destination), 0x00000004)
+    else:
+        try:
+            function = libc.renameat2
+        except AttributeError as exc:
+            raise DeliveryError("safe no-overwrite rename is unavailable on this system") from exc
+        arguments = (source_fd, os.fsencode(source), destination_fd, os.fsencode(destination), 1)
+    if function(*arguments) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def rename_exchange(first, second, first_dir_fd=None, second_dir_fd=None):
+    libc = ctypes.CDLL(None, use_errno=True)
+    first_fd = -100 if first_dir_fd is None else first_dir_fd
+    second_fd = -100 if second_dir_fd is None else second_dir_fd
+    if sys.platform == "darwin":
+        function = libc.renameatx_np
+        arguments = (first_fd, os.fsencode(first), second_fd, os.fsencode(second), 0x00000002)
+    else:
+        try:
+            function = libc.renameat2
+        except AttributeError as exc:
+            raise DeliveryError("safe atomic exchange is unavailable on this system") from exc
+        arguments = (first_fd, os.fsencode(first), second_fd, os.fsencode(second), 2)
+    if function(*arguments) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), second)
+
+
+def raise_walk_error(error):
+    raise error
+
+
+def snapshot_tree(root):
+    result = {}
+    for directory, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=raise_walk_error):
+        relative_dir = os.path.relpath(directory, root)
+        if relative_dir == ".":
+            result["."] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
+            relative_dir = ""
+        elif relative_dir:
+            result[relative_dir] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
+        dirs[:] = sorted(d for d in dirs if not (not relative_dir and d == ".git"))
+        for name in list(dirs):
+            absolute = os.path.join(directory, name)
+            if os.path.islink(absolute):
+                relative = os.path.join(relative_dir, name) if relative_dir else name
+                result[relative] = {"type": "dirlink", "target": os.readlink(absolute)}
+                dirs.remove(name)
+        for name in sorted(files):
+            check_deadline()
+            absolute = os.path.join(directory, name)
+            relative = os.path.join(relative_dir, name) if relative_dir else name
+            metadata = os.lstat(absolute)
+            if os.path.islink(absolute):
+                result[relative] = {"type": "link", "target": os.readlink(absolute)}
+            elif os.path.isfile(absolute) and secret_file_path(relative):
+                result[relative] = {"type": "secret", "mode": metadata.st_mode & 0o7777}
+            elif os.path.isfile(absolute):
+                result[relative] = {"type": "file", "mode": metadata.st_mode & 0o7777, "sha256": sha256_file(absolute)}
+            else:
+                result[relative] = {"type": "other", "mode": metadata.st_mode & 0o7777}
+    return result
+
+
+def secret_metadata(root):
+    result = {}
+    for directory, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=raise_walk_error):
+        relative_dir = os.path.relpath(directory, root)
+        if relative_dir == ".":
+            relative_dir = ""
+            dirs[:] = sorted(name for name in dirs if name != ".git")
+        else:
+            dirs.sort()
+        for name in sorted(files):
+            check_deadline()
+            relative = os.path.join(relative_dir, name) if relative_dir else name
+            if not secret_file_path(relative):
+                continue
+            absolute = os.path.join(directory, name)
+            metadata = os.lstat(absolute)
+            if stat.S_ISREG(metadata.st_mode):
+                result[relative] = {"size": metadata.st_size, "mtime_ns": metadata.st_mtime_ns,
+                                    "ctime_ns": metadata.st_ctime_ns, "device": metadata.st_dev,
+                                    "inode": metadata.st_ino}
+    return result
+
+
+def changed_paths(before, after):
+    return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
+
+
+WALL_DEADLINE = None
+
+
+def check_deadline():
+    if WALL_DEADLINE is not None and time.monotonic() >= WALL_DEADLINE:
+        raise DeliveryError("wall-clock budget exhausted")
+
+
+def bounded_communicate(process, stdin_text, timeout, captured=None):
+    started = time.monotonic()
+    output = captured if captured is not None else {process.stdout: bytearray(), process.stderr: bytearray()}
+    overflow = set()
+    timed_out = False
+    selector = selectors.DefaultSelector()
+    for stream in output:
+        os.set_blocking(stream.fileno(), False)
+        selector.register(stream, selectors.EVENT_READ)
+
+    def supply_input():
+        try:
+            if stdin_text is not None:
+                process.stdin.write(stdin_text.encode("utf-8"))
+                process.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+
+    writer = threading.Thread(target=supply_input, daemon=True)
+    writer.start()
+    while selector.get_map() or process.poll() is None:
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            timed_out = True
+            terminate_process(process)
+        if overflow and process.poll() is None:
+            terminate_process(process)
+        readable = selector.select(min(0.1, max(0.01, remaining))) if selector.get_map() else []
+        for key, _ in readable:
+            stream = key.fileobj
+            try:
+                chunk = os.read(stream.fileno(), 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                chunk = b""
+            if not chunk:
+                selector.unregister(stream)
+                continue
+            target = output[stream]
+            if len(target) < MAX_CAPTURE_BYTES:
+                target.extend(chunk[:MAX_CAPTURE_BYTES - len(target)])
+            if len(target) + len(chunk) > MAX_CAPTURE_BYTES:
+                overflow.add(stream)
+        if not selector.get_map() and process.poll() is not None:
+            break
+    process.wait()
+    writer.join(timeout=1)
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    selector.close()
+    return bytes(output[process.stdout]), bytes(output[process.stderr]), timed_out, bool(overflow)
+
+
+def local_process(command, cwd=None, timeout=GIT_TIMEOUT_SECONDS, check=True):
+    check_deadline()
+    if WALL_DEADLINE is not None:
+        timeout = min(timeout, max(0.001, WALL_DEADLINE - time.monotonic()))
+    process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               env=clean_environment(), start_new_session=True)
+    try:
+        stdout, stderr, timed_out, overflow = bounded_communicate(process, None, timeout)
+    except BaseException:
+        terminate_process(process)
+        raise
+    result = subprocess.CompletedProcess(command, 124 if timed_out else process.returncode, stdout, stderr)
+    result.truncated = overflow
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
+    if overflow:
+        raise DeliveryError(f"local helper output exceeded {MAX_CAPTURE_BYTES} bytes: {command[0]}")
+    if check and result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, command, output=stdout, stderr=stderr)
+    return result
+
+
+def clean_environment(home=None):
+    allowed = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "NO_COLOR"}
+    environment = {key: value for key, value in os.environ.items()
+                   if key in allowed or key.startswith("LC_") and not SECRET_KEY.search(key)}
+    if offline_fake_enabled():
+        for key, value in os.environ.items():
+            if (key.startswith("FAKE_") or key.startswith("FIXTURE_")) and not SECRET_KEY.search(key):
+                environment[key] = value
+        environment["SUPERVISED_DELIVERY_OFFLINE_FAKE"] = "1"
+    if home is not None:
+        environment["HOME"] = home
+        environment["CODEX_HOME"] = home
+        environment["KIMI_CODE_HOME"] = home
+        environment["XDG_CONFIG_HOME"] = os.path.join(home, ".config")
+        environment["XDG_STATE_HOME"] = os.path.join(home, ".state")
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["GIT_CONFIG_SYSTEM"] = os.devnull
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    return environment
+
+
+def git_output(repository, args):
+    completed = local_process(["git", "-C", repository, "-c", "diff.autoRefreshIndex=false",
+                               "-c", f"core.worktree={repository}"] + args)
+    return completed.stdout.decode("utf-8", "surrogateescape")
+
+
+def git_path(repository, name):
+    path = git_output(repository, ["rev-parse", "--git-path", name]).strip()
+    return path if os.path.isabs(path) else os.path.join(repository, path)
+
+
+def git_state(repository):
+    branch = local_process(["git", "-C", repository, "-c", f"core.worktree={repository}",
+                            "symbolic-ref", "--short", "-q", "HEAD"], check=False).stdout.decode(
+                                "utf-8", "surrogateescape").strip() or "DETACHED"
+    state = {"head": git_output(repository, ["rev-parse", "HEAD"]).strip(), "branch": branch}
+    for name in ("index", "config"):
+        path = git_path(repository, name)
+        state[name + "_sha256"] = sha256_file(path) if os.path.isfile(path) else None
+    git_directory = os.path.join(repository, ".git")
+    metadata = {".": path_record(git_directory), **snapshot_tree(git_directory)}
+    state["metadata_sha256"] = hashlib.sha256(json_text(metadata).encode("utf-8")).hexdigest()
+    return state
+
+
+def git_status(repository):
+    raw = git_output(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    fields = raw.split("\0")
+    entries = []
+    paths = set()
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if not entry:
+            continue
+        path = entry[3:]
+        entries.append({"status": entry[:2], "path": path})
+        paths.add(path)
+        if entry[0] in "RC" or entry[1] in "RC":
+            if index < len(fields):
+                paths.add(fields[index])
+                entries[-1]["old_path"] = fields[index]
+                index += 1
+    return entries, paths
+
+
+def allowed(path, patterns):
+    normalized = path.replace(os.sep, "/")
+    return any(fnmatch.fnmatchcase(normalized, pattern) for pattern in patterns)
+
+
+def enforce_allowed(repository, baseline, patterns):
+    current = snapshot_tree(repository)
+    changes = changed_paths(baseline, current)
+    violations = [path for path in changes if contains_git_segment(path) or not allowed(path, patterns)]
+    if violations:
+        raise DeliveryError("writes outside allowed_writes or into Git metadata: " + ", ".join(violations))
+    secret_changes = [path for path in changes if secret_file_path(path)]
+    if secret_changes:
+        raise DeliveryError("common secret files cannot be changed or accepted as evidence: " + ", ".join(secret_changes))
+    linked = [path for path in changes if current.get(path, {}).get("type") in ("link", "dirlink")]
+    if linked:
+        raise DeliveryError("allowed writes cannot create or change symlinks: " + ", ".join(linked))
+    return current, changes
+
+
+def copy_file_checked(source, destination):
+    with open(source, "rb") as input_stream, open(destination, "wb") as output_stream:
+        while True:
+            check_deadline()
+            block = input_stream.read(1024 * 1024)
+            if not block:
+                break
+            output_stream.write(block)
+    shutil.copystat(source, destination)
+    return destination
+
+
+def copy_repository_tree(source, destination, baseline):
+    def ignore(_, names):
+        return [name for name in names if secret_file_path(name)]
+
+    shutil.copytree(source, destination, symlinks=True, ignore=ignore, copy_function=copy_file_checked)
+    for path, record in baseline.items():
+        if record.get("type") != "secret":
+            continue
+        check_deadline()
+        target = os.path.join(destination, path)
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        with open(target, "wb"):
+            pass
+        os.chmod(target, record["mode"])
+
+
+def inspect_repository(contract):
+    repository = contract["repository"]
+    reject_git_symlinks(repository)
+    status, dirty_paths = git_status(repository)
+    conflicts = sorted(path for path in dirty_paths if allowed(path, contract["allowed_writes"]))
+    if conflicts:
+        raise ContractError("allowed_writes overlap pre-existing changes; clean or preserve them first: " + ", ".join(conflicts))
+    baseline = snapshot_tree(repository)
+    links = sorted(path for path, record in baseline.items() if record["type"] in ("link", "dirlink"))
+    if links:
+        raise ContractError("repositories with symlinks are not accepted because their targets cannot be isolated safely: " + ", ".join(links))
+    flagged = set()
+    for mode_args in (["ls-files", "-v", "-z"], ["ls-files", "-t", "-z"]):
+        for entry in git_output(repository, mode_args).split("\0"):
+            if entry and (entry[0].islower() or entry[0] == "S"):
+                flagged.add(entry[2:])
+    hidden = sorted(path for path in flagged if allowed(path, contract["allowed_writes"]))
+    if hidden:
+        raise ContractError("allowed_writes cannot include assume-unchanged or skip-worktree paths: " + ", ".join(hidden))
+    tracked = set(git_output(repository, ["ls-files", "-z"]).split("\0"))
+    untracked = sorted(path for path, record in baseline.items()
+                       if record["type"] != "dir" and allowed(path, contract["allowed_writes"]) and path not in tracked)
+    if untracked:
+        raise ContractError("allowed_writes include an existing untracked or ignored file: " + ", ".join(untracked))
+    linked = sorted(path for path in baseline if allowed(path, contract["allowed_writes"]) and
+                    any(baseline.get("/".join(path.split("/")[:index]), {}).get("type") == "link"
+                        for index in range(1, len(path.split("/")) + 1)))
+    if linked:
+        raise ContractError("allowed_writes cannot traverse or replace a pre-existing symlink: " + ", ".join(linked))
+    record = {
+        "captured_at": utcnow(),
+        **git_state(repository),
+        "status": status,
+        "preexisting_paths": sorted(dirty_paths),
+        "baseline_sha256": hashlib.sha256(json_text(baseline).encode("utf-8")).hexdigest(),
+    }
+    return baseline, record
+
+
+def preflight(contract, state_dir):
+    baseline, record = inspect_repository(contract)
+    atomic_json(os.path.join(state_dir, "preflight.json"), record)
+    atomic_json(os.path.join(state_dir, "baseline.json"), baseline)
+    atomic_json(os.path.join(state_dir, "original-secrets.json"), secret_metadata(contract["repository"]))
+    return baseline
+
+
+def redact_environment_text(text):
+    for key, value in os.environ.items():
+        if SECRET_KEY.search(key) and len(value) >= 4:
+            text = text.replace(value, "[REDACTED]")
+    return text
+
+
+def secret_json_key_matches(text):
+    matches = []
+    for match in re.finditer(r'"(?:\\.|[^"\\])*"', text):
+        try:
+            key = json.loads(match.group())
+        except json.JSONDecodeError:
+            continue
+        cursor = match.end()
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if isinstance(key, str) and key not in SAFE_USAGE_FIELDS and SECRET_KEY.search(key) \
+                and cursor < len(text) and text[cursor] == ":":
+            matches.append((match, cursor))
+    return matches
+
+
+def secret_value_starts(text):
+    starts = []
+    for match, colon in secret_json_key_matches(text):
+        cursor = colon + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor < len(text):
+            starts.append((match.start(), cursor))
+    return starts
+
+
+def secret_structure_starts(text):
+    return [(prefix, start) for prefix, start in secret_value_starts(text) if text[start] in "[{"]
+
+
+def contains_environment_secret(text):
+    return any(SECRET_KEY.search(key) and len(value) >= 4 and value in text
+               for key, value in os.environ.items())
+
+
+def redact_text(text):
+    text = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+                  "[REDACTED PRIVATE KEY]", text, flags=re.S)
+    text = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*", "[REDACTED PRIVATE KEY]", text)
+    text = redact_environment_text(text)
+    decoder = json.JSONDecoder()
+    matches = list(re.finditer(r"[\{\[]", text))
+    for match in reversed(matches):
+        try:
+            value, length = decoder.raw_decode(text[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, (dict, list)):
+            redacted = redact_value(value)
+            if redacted != value:
+                replacement = json.dumps(redacted, ensure_ascii=True)
+                text = text[:match.start()] + replacement + text[match.start() + length:]
+    for _, start in reversed(secret_value_starts(text)):
+        try:
+            value, length = json.JSONDecoder().raw_decode(text[start:])
+        except json.JSONDecodeError:
+            text = text[:start] + "[REDACTED]"
+            continue
+        replacement = json.dumps("[REDACTED]") if isinstance(value, str) else "[REDACTED]"
+        text = text[:start] + replacement + text[start + length:]
+    text = INCOMPLETE_SECRET.sub(lambda match: match.group(1) + "[REDACTED]", text)
+    text = INCOMPLETE_UNQUOTED_SECRET.sub(lambda match: match.group(1) + "[REDACTED]", text)
+    text = INCOMPLETE_QUOTED_SECRET.sub("[REDACTED]", text)
+    return SECRET_VALUE.sub("[REDACTED]", text)
+
+
+def incomplete_secret_structure(text):
+    for prefix_start, value_start in secret_structure_starts(text):
+        try:
+            json.JSONDecoder().raw_decode(text[value_start:])
+        except json.JSONDecodeError:
+            return prefix_start, value_start
+    return None
+
+
+def contains_unclosed_secret(value):
+    if isinstance(value, str):
+        pem_started = re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", value) \
+            and not re.search(r"-----END [^-]*PRIVATE KEY-----", value)
+        return bool(INCOMPLETE_QUOTED_SECRET.search(value) or INCOMPLETE_JSON_SECRET.search(value)
+                    or incomplete_secret_structure(value) or re.search(r"\bbearer\s*$", value, re.I) or pem_started)
+    if isinstance(value, dict):
+        return any(contains_unclosed_secret(key) or contains_unclosed_secret(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(contains_unclosed_secret(item) for item in value)
+    return False
+
+
+def redact_value(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        for key, secret in os.environ.items():
+            if SECRET_KEY.search(key) and secret and str(value) == secret \
+                    and re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", secret):
+                return "[REDACTED]"
+        return value
+    if isinstance(value, str):
+        return redact_malformed_text(value)
+    if isinstance(value, list):
+        channel_redactions = dangerous_jsonl_redactions(value)
+        value = [redact_secret_channels(item, channel_redactions.get(index, set()))
+                 for index, item in enumerate(value)]
+        result = []
+        private_key = False
+        for item in value:
+            if private_key:
+                result.append("[REDACTED PRIVATE KEY]")
+                if isinstance(item, str) and re.search(r"-----END [^-]*PRIVATE KEY-----", item):
+                    private_key = False
+                continue
+            result.append(redact_value(item))
+            if isinstance(item, str):
+                begin = re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", item)
+                if begin and not re.search(r"-----END [^-]*PRIVATE KEY-----", item[begin.start():]):
+                    private_key = True
+        return result
+    if isinstance(value, dict):
+        return {redact_malformed_text(key): "[REDACTED]" if SECRET_KEY.search(key) and key not in SAFE_USAGE_FIELDS
+                else redact_value(item) for key, item in value.items()}
+    return value
+
+
+SUPERVISOR = r"""
+import json, os, subprocess, sys, threading
+control = os.fdopen(int(sys.argv[1]), 'rb')
+started = os.fdopen(int(sys.argv[2]), 'wb', buffering=0)
+lock_fd = int(sys.argv[3])
+start_marker = sys.argv[4]
+if control.read(1) != b'G':
+    raise SystemExit(125)
+size = int.from_bytes(control.read(4), 'big')
+command = json.loads(control.read(size).decode('utf-8'))
+if start_marker != '-':
+    marker = os.open(start_marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(marker, b'intent\n')
+    os.fsync(marker)
+    os.close(marker)
+try:
+    child = subprocess.Popen(command, stdin=subprocess.PIPE,
+                             pass_fds=(lock_fd,) if lock_fd >= 0 else ())
+except OSError as exc:
+    print('launcher could not start {}: {}'.format(command[0], exc), file=sys.stderr)
+    raise SystemExit(127)
+if start_marker != '-':
+    marker = os.open(start_marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(marker, b'started\n')
+    os.fsync(marker)
+    os.close(marker)
+started.write(b'S')
+started.close()
+def forward_stdin():
+    try:
+        while True:
+            data = sys.stdin.buffer.read(1024 * 1024)
+            if not data:
+                break
+            child.stdin.write(data)
+            child.stdin.flush()
+    except (BrokenPipeError, OSError):
+        pass
+    try:
+        child.stdin.close()
+    except OSError:
+        pass
+threading.Thread(target=forward_stdin, daemon=True).start()
+raise SystemExit(child.wait())
+"""
+
+
+WATCHDOG = r"""
+import os, select, signal, sys, time
+pgid = int(sys.argv[1])
+deadline = time.monotonic() + float(sys.argv[2])
+watch_stdin = True
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        break
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        break
+    readable, _, _ = select.select([sys.stdin] if watch_stdin else [], [], [], min(0.2, remaining))
+    if readable:
+        data = os.read(0, 1)
+        if data == b'D':
+            break
+        if data == b'':
+            watch_stdin = False
+"""
+
+
+def terminate_process(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            process.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired as exc:
+            raise DeliveryError(f"cannot terminate process group {process.pid}: permission denied") from exc
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            raise DeliveryError(f"cannot kill process group {process.pid}: permission denied") from exc
+    if process.poll() is None:
+        process.wait()
+
+
+def finish_watchdog(watchdog):
+    if watchdog is None:
+        return
+    try:
+        watchdog.stdin.write(b"D")
+        watchdog.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    try:
+        watchdog.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        watchdog.kill()
+        watchdog.wait()
+
+
+def redact_malformed_text(text):
+    incomplete = incomplete_secret_structure(text)
+    if incomplete:
+        prefix_start, value_start = incomplete
+        text = text[:value_start] + "[REDACTED]"
+    return redact_text(text)
+
+
+def secret_channels(value, path=()):
+    if isinstance(value, str):
+        return {path: [value]}
+    channels = {}
+    items = []
+    if isinstance(value, dict):
+        items = [(path + (key,), item) for key, item in value.items()]
+    elif isinstance(value, list):
+        items = [(path + ("[]",), item) for item in value]
+    for item_path, item in items:
+        for key, texts in secret_channels(item, item_path).items():
+            channels.setdefault(key, []).extend(texts)
+    return channels
+
+
+def secret_keys(value):
+    if isinstance(value, dict):
+        return [key for key, item in value.items() for key in [key] + secret_keys(item)]
+    if isinstance(value, list):
+        return [key for item in value for key in secret_keys(item)]
+    return []
+
+
+def secret_key_channels(value, path=()):
+    channels = {}
+    if isinstance(value, dict):
+        channels[path] = list(value)
+        items = value.items()
+    elif isinstance(value, list):
+        items = enumerate(value)
+    else:
+        return channels
+    for key, item in items:
+        for child_path, keys in secret_key_channels(item, path + (key,)).items():
+            channels.setdefault(child_path, []).extend(keys)
+    return channels
+
+
+def environment_secret_key_events(values):
+    matched_events = set()
+    for environment_key, secret in os.environ.items():
+        if not SECRET_KEY.search(environment_key) or len(secret) < 4:
+            continue
+        states = {0: ()}
+        for _, key in values:
+            updated = dict(states)
+            for offset, path in states.items():
+                if key and secret.startswith(key, offset):
+                    end = offset + len(key)
+                    if end not in updated:
+                        updated[end] = path + (key,)
+            states = updated
+        if len(secret) in states:
+            matched_events.update(index for index, key in values if key and key in secret)
+    return matched_events
+
+
+def secret_spans(text):
+    spans = [match.span() for match in SECRET_VALUE.finditer(text)]
+    spans.extend(match.span() for match in INCOMPLETE_QUOTED_SECRET.finditer(text))
+    spans.extend(match.span() for match in INCOMPLETE_JSON_SECRET.finditer(text))
+    spans.extend(match.span() for match in re.finditer(
+        r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)", text, re.S))
+    for key, value in os.environ.items():
+        if SECRET_KEY.search(key) and len(value) >= 4:
+            spans.extend(match.span() for match in re.finditer(re.escape(value), text))
+    for match, colon in secret_json_key_matches(text):
+        cursor = colon + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text):
+            spans.append((match.start(), len(text)))
+            continue
+        try:
+            _, length = json.JSONDecoder().raw_decode(text[cursor:])
+        except json.JSONDecodeError:
+            spans.append((match.start(), len(text)))
+        else:
+            spans.append((match.start(), cursor + length))
+    bearer = re.search(r"\bbearer\s*$", text, re.I)
+    if bearer:
+        spans.append(bearer.span())
+    return spans
+
+
+def dangerous_jsonl_redactions(events):
+    channels = {}
+    key_channels = {}
+    redactions = {}
+    unclosed_channels = set()
+    dangerous_key_events = set()
+    key_secret_events = set()
+    assistant_contexts = set()
+    for index, event in enumerate(events):
+        raw_context = event.get("type") or event.get("role") if isinstance(event, dict) else None
+        if isinstance(event, dict) and event.get("type") != "delta" and raw_context == "assistant":
+            raw_context = [raw_context, index]
+        context = json.dumps(raw_context, ensure_ascii=True, sort_keys=True)
+        if isinstance(raw_context, list) and raw_context and raw_context[0] == "assistant":
+            assistant_contexts.add(context)
+        keys = [key for key in secret_keys(event)
+                if key not in ("role", "content", "type", "session_id", "tool_calls", "seq")]
+        for key_path, channel_keys in secret_key_channels(event).items():
+            keys_at_path = [key for key in channel_keys
+                            if key not in ("role", "content", "type", "session_id", "tool_calls", "seq")]
+            channel_values = key_channels.setdefault((context, key_path), [])
+            channel_values.extend((index, key) for key in keys_at_path)
+            if not keys_at_path:
+                channel_values.append((index, ""))
+        event_channels = secret_channels(event)
+        if any(contains_unclosed_secret(key) for key in keys):
+            dangerous_key_events.add(index)
+            redactions.setdefault(index, set()).add(("__redact_nonprotocol_keys__",))
+        for path, texts in event_channels.items():
+            channel = (context, path)
+            channels.setdefault(channel, []).extend((index, path, text) for text in texts)
+            if any(contains_unclosed_secret(text) for text in texts):
+                redactions.setdefault(index, set()).add(path)
+                unclosed_channels.add(channel)
+    for (context, _), values in key_channels.items():
+        joined = "".join(key for _, key in values)
+        spans = secret_spans(joined)
+        unclosed = contains_unclosed_secret(joined)
+        offset = 0
+        for index, key in values:
+            end = offset + len(key)
+            if any(start < end and offset < span_end for start, span_end in spans) \
+                    or not key and unclosed and any(start < offset <= span_end for start, span_end in spans):
+                key_secret_events.add(index)
+            offset = end
+        matched_events = environment_secret_key_events(values)
+        if matched_events or len(values) > 1 and (SECRET_VALUE.search(joined) or contains_environment_secret(joined)
+                                                  or secret_json_key_matches(joined)
+                                                  or re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", joined)):
+            for index, key in values:
+                if key and (not matched_events and index in key_secret_events or index in matched_events):
+                    dangerous_key_events.add(index)
+                    redactions.setdefault(index, set()).add(("__redact_nonprotocol_keys__",))
+    for channel, values in channels.items():
+        context, _ = channel
+        joined = "".join(text for _, _, text in values)
+        spans = secret_spans(joined)
+        ranges = []
+        offset = 0
+        for index, path, text in values:
+            end = offset + len(text)
+            if re.match(r"(?:FAIL|PASS|ERROR|WARN|INFO|DEBUG|OK):\s", text):
+                spans = [(start, min(span_end, offset))
+                         if start < offset and re.match(r"bearer\s", joined[start:], re.I) else (start, span_end)
+                         for start, span_end in spans]
+            ranges.append((offset, end))
+            offset = end
+        cross_spans = [(start, end) for start, end in spans
+                       if sum(start < value_end and value_start < end for value_start, value_end in ranges) > 1]
+        for (index, path, text), (offset, end) in zip(values, ranges):
+            intersects_secret = any(start < end and offset < span_end for start, span_end in cross_spans)
+            if not intersects_secret and index not in dangerous_key_events and index not in key_secret_events:
+                continue
+            if path in (("role",), ("type",), ("session_id",)) \
+                    or path == ("content",) and context in assistant_contexts:
+                continue
+            redactions.setdefault(index, set()).add(path)
+            if index in dangerous_key_events:
+                redactions.setdefault(index, set()).add(("__redact_nonprotocol_keys__",))
+    return redactions
+
+
+def redact_nonprotocol_keys(value):
+    if isinstance(value, dict):
+        return {key if key in ("role", "content", "type", "session_id", "tool_calls") else "[REDACTED]":
+                redact_nonprotocol_keys(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_nonprotocol_keys(item) for item in value]
+    return value
+
+
+def redact_secret_channels(value, paths):
+    result = copy.deepcopy(value)
+
+    def redact(current, path):
+        if not path:
+            return "[REDACTED]"
+        key = path[0]
+        if isinstance(current, dict) and key in current:
+            current[key] = redact(current[key], path[1:])
+        elif isinstance(current, list) and key == "[]":
+            for index, item in enumerate(current):
+                current[index] = redact(item, path[1:])
+        return current
+
+    for path in paths:
+        result = redact(result, path)
+    if ("__redact_nonprotocol_keys__",) in paths:
+        result = redact_nonprotocol_keys(result)
+    return result
+
+
+def save_process_output(path, data):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        secure_write(path, "[REDACTED INVALID UTF-8]\n")
+        return
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        original_events = []
+        parsed_lines = []
+        for line in lines:
+            if not line.strip():
+                parsed_lines.append((line, None, False))
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                parsed_lines.append((line, None, True))
+            else:
+                original_events.append(event)
+                parsed_lines.append((line, event, False))
+        redactions = dangerous_jsonl_redactions(original_events)
+        if any(malformed for _, _, malformed in parsed_lines) \
+                and (secret_value_starts(text) and not redactions
+                     or re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", text)):
+            secure_write(path, "[REDACTED]\n" if redactions else redact_malformed_text(text))
+            return
+        if original_events:
+            output = []
+            open_channels = {}
+            channel_values = {}
+            resume_channels = set()
+            malformed_redactions = set()
+            raw_resume = False
+            raw_history = ""
+            event_index = 0
+
+            def continuation_spans(prefix, candidate):
+                spans = secret_spans(prefix + candidate)
+                if re.match(r"(?:FAIL|PASS|ERROR|WARN|INFO|DEBUG|OK):\s", candidate):
+                    spans = [(start, min(end, len(prefix)))
+                             if start < len(prefix) and re.match(r"bearer\s", (prefix + candidate)[start:], re.I)
+                             else (start, end) for start, end in spans]
+                return spans
+
+            def redact_previous_values(channel, spans):
+                offset = 0
+                for redaction_index, value_path, value in channel_values[channel]:
+                    end = offset + len(value)
+                    if redaction_index is not None \
+                            and any(start < end and offset < span_end for start, span_end in spans):
+                        redactions.setdefault(redaction_index, set()).add(value_path)
+                    offset = end
+
+            for line_index, (line, event, malformed) in enumerate(parsed_lines):
+                if not line.strip():
+                    continue
+                if not malformed:
+                    if raw_resume:
+                        event_keys = [key for key in secret_keys(event)
+                                      if key not in ("role", "content", "type", "session_id", "tool_calls", "seq")]
+                        if event_keys:
+                            redactions.setdefault(event_index, set()).add(("__redact_nonprotocol_keys__",))
+                        for key in event_keys:
+                            raw_history += key
+                            if not contains_unclosed_secret(raw_history):
+                                raw_resume = False
+                                break
+                    for channel, texts in secret_channels(event).items():
+                        for value in texts:
+                            if raw_resume and channel not in (("role",), ("type",), ("session_id",)):
+                                redactions.setdefault(event_index, set()).add(channel)
+                                raw_history += value
+                                if not contains_unclosed_secret(raw_history):
+                                    raw_resume = False
+                            prefix = "".join(open_channels.get(channel, []))
+                            if channel in resume_channels and prefix:
+                                spans = continuation_spans(prefix, value)
+                                if any(start < len(prefix) + len(value) and len(prefix) < end
+                                       for start, end in spans):
+                                    redactions.setdefault(event_index, set()).add(channel)
+                                    redact_previous_values(channel, spans)
+                            open_channels.setdefault(channel, []).append(value)
+                            channel_values.setdefault(channel, []).append((event_index, channel, value))
+                    event_index += 1
+                    continue
+                continued_channels = {}
+                for channel, texts in open_channels.items():
+                    prefix = "".join(texts)
+                    candidates = []
+                    partial_string = re.search(r':\s*"((?:\\.|[^"\\])*)$', line)
+                    if partial_string:
+                        candidates.append(partial_string.group(1))
+                    candidates.append(line)
+                    for candidate in candidates:
+                        spans = continuation_spans(prefix, candidate)
+                        if not any(start < len(prefix) + len(candidate) and len(prefix) < end
+                                   for start, end in spans):
+                            continue
+                        malformed_redactions.add(line_index)
+                        resume_channels.add(channel)
+                        continued_channels[channel] = candidate
+                        redact_previous_values(channel, spans)
+                        break
+                raw_candidates = []
+                partial_string = re.search(r':\s*"((?:\\.|[^"\\])*)$', line)
+                if raw_resume and line.lstrip().startswith(("{", "[", '"')):
+                    raw_candidates.append(partial_string.group(1) if partial_string else "")
+                else:
+                    if partial_string:
+                        raw_candidates.append(partial_string.group(1))
+                    raw_candidates.append(line)
+                for candidate in raw_candidates:
+                    prefix = raw_history if raw_resume else ""
+                    if not raw_resume and not continuation_spans("", candidate):
+                        continue
+                    malformed_redactions.add(line_index)
+                    raw_history = prefix + candidate
+                    raw_resume = contains_unclosed_secret(raw_history) \
+                        or bool(re.search(r"\b(?:b|be|bea|bear|beare|bearer)(?:\s+\S*)?$", raw_history, re.I))
+                    break
+                for channel, candidate in continued_channels.items():
+                    open_channels[channel].append(candidate)
+                    channel_values[channel].append((None, channel, candidate))
+            event_index = 0
+            for line_index, (line, event, malformed) in enumerate(parsed_lines):
+                if not line.strip():
+                    output.append(line)
+                elif malformed:
+                    output.append("[REDACTED]" if line_index in malformed_redactions else redact_malformed_text(line))
+                else:
+                    paths = redactions.get(event_index, set())
+                    output.append(json.dumps(redact_secret_channels(redact_value(event), paths), ensure_ascii=True))
+                    event_index += 1
+            secure_write(path, "\n".join(output) + ("\n" if text.endswith(("\n", "\r")) else ""))
+        else:
+            secure_write(path, redact_malformed_text(text))
+        return
+    redacted = redact_value(value)
+    if "\n" not in text.rstrip("\n"):
+        secure_write(path, json.dumps(redacted, ensure_ascii=True) + "\n")
+    else:
+        secure_write(path, json_text(redacted))
+
+
+def start_aux_output(path):
+    os.mkfifo(path, 0o600)
+    descriptor = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    data = bytearray()
+    stop = threading.Event()
+    overflow = threading.Event()
+
+    def reader():
+        while not stop.is_set():
+            readable, _, _ = select.select([descriptor], [], [], 0.1)
+            if readable:
+                try:
+                    chunk = os.read(descriptor, 65536)
+                except BlockingIOError:
+                    continue
+                if len(data) < MAX_VERDICT_BYTES:
+                    data.extend(chunk[:MAX_VERDICT_BYTES - len(data)])
+                if len(data) + len(chunk) > MAX_VERDICT_BYTES:
+                    overflow.set()
+        while select.select([descriptor], [], [], 0)[0]:
+            try:
+                chunk = os.read(descriptor, 65536)
+            except BlockingIOError:
+                break
+            if len(data) < MAX_VERDICT_BYTES:
+                data.extend(chunk[:MAX_VERDICT_BYTES - len(data)])
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    return descriptor, data, stop, thread, path, overflow
+
+
+def finish_aux_output(aux):
+    if aux is None:
+        return
+    descriptor, _, stop, thread, _ = aux[:5]
+    stop.set()
+    thread.join(timeout=2)
+    os.close(descriptor)
+    os.unlink(aux[4])
+
+
+def run_process(command, cwd, stdout_path, stderr_path, timeout, stdin_text=None, lock_fd=None, aux_path=None, on_start=None,
+                start_marker=None, home=None):
+    started = time.monotonic()
+    watchdog = None
+    aux = start_aux_output(aux_path) if aux_path else None
+    environment = clean_environment(home)
+    control_read, control_write = os.pipe()
+    started_read, started_write = os.pipe()
+    try:
+        inherited = (lock_fd, control_read, started_write) if lock_fd is not None else (control_read, started_write)
+        process = subprocess.Popen(
+            [sys.executable, "-c", SUPERVISOR, str(control_read), str(started_write),
+             str(lock_fd if lock_fd is not None else -1), start_marker or "-"],
+            cwd=cwd, stdin=subprocess.PIPE, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, pass_fds=inherited)
+    except OSError as exc:
+        for descriptor in (control_read, control_write, started_read, started_write):
+            os.close(descriptor)
+        finish_aux_output(aux)
+        secure_write(stdout_path, "")
+        secure_write(stderr_path, f"launcher could not start the local process supervisor: {exc}\n")
+        result = {"exit_code": 127, "timed_out": False, "duration_seconds": time.monotonic() - started}
+        if aux is not None:
+            result["aux_output"] = bytes(aux[1])
+        return result
+    os.close(control_read)
+    os.close(started_write)
+    try:
+        try:
+            watchdog = subprocess.Popen([sys.executable, "-c", WATCHDOG, str(process.pid), str(timeout)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True,
+                                        pass_fds=(lock_fd,) if lock_fd is not None else ())
+        except OSError:
+            secure_write(stdout_path, "")
+            secure_write(stderr_path, "launcher could not start the process watchdog\n")
+            result = {"exit_code": 127, "timed_out": False, "duration_seconds": time.monotonic() - started}
+            if aux is not None:
+                result["aux_output"] = bytes(aux[1])
+            return result
+        payload = json.dumps(command).encode("utf-8")
+        control = os.fdopen(control_write, "wb")
+        control_write = None
+        with control:
+            control.write(b"G" + len(payload).to_bytes(4, "big") + payload)
+            control.flush()
+        started_ack = os.read(started_read, 1)
+        os.close(started_read)
+        started_read = None
+        if started_ack == b"S" and on_start is not None:
+            on_start()
+        timed_out = False
+        interrupted = False
+        output_overflow = False
+        captured = {process.stdout: bytearray(), process.stderr: bytearray()}
+        try:
+            _, _, timed_out, output_overflow = bounded_communicate(process, stdin_text, timeout, captured)
+            if aux is not None and aux[5].is_set():
+                output_overflow = True
+                terminate_process(process)
+        except KeyboardInterrupt:
+            interrupted = True
+            terminate_process(process)
+            bounded_communicate(process, None, 5, captured)
+        stdout_data = bytes(captured[process.stdout])
+        stderr_data = bytes(captured[process.stderr])
+    finally:
+        if control_write is not None:
+            os.close(control_write)
+        if started_read is not None:
+            os.close(started_read)
+        terminate_process(process)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        finish_watchdog(watchdog)
+        finish_aux_output(aux)
+    save_process_output(stdout_path, stdout_data)
+    save_process_output(stderr_path, stderr_data)
+    output_overflow = output_overflow or aux is not None and aux[5].is_set()
+    if interrupted:
+        raise Interrupted("interrupted; the entire child process group was terminated and reaped")
+    if process.returncode == -signal.SIGKILL and time.monotonic() - started >= timeout:
+        timed_out = True
+    code = 124 if timed_out else 125 if output_overflow else process.returncode
+    result = {"exit_code": code, "timed_out": timed_out, "output_truncated": output_overflow,
+              "capture_limit_bytes": MAX_CAPTURE_BYTES, "duration_seconds": time.monotonic() - started}
+    if aux is not None:
+        result["aux_output"] = bytes(aux[1])
+    return result
+
+
+def parse_json_document(text, label):
+    stripped = text.strip()
+    if stripped.startswith("```json") and stripped.endswith("```"):
+        stripped = stripped[7:-3].strip()
+    elif stripped.startswith("```") and stripped.endswith("```"):
+        stripped = stripped[3:-3].strip()
+    try:
+        value = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise DeliveryError(f"{label} did not return exactly one JSON object") from exc
+    if not isinstance(value, dict):
+        raise DeliveryError(f"{label} JSON response must be an object")
+    return value
+
+
+def external_check_usage(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            document = json.loads(stream.read())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return document.get("usage") if isinstance(document, dict) and isinstance(document.get("usage"), dict) else None
+
+
+def parse_kimi_bytes(data):
+    events = []
+    try:
+        for line in data.decode("utf-8").split("\n"):
+            if line.strip():
+                events.append(json.loads(line))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DeliveryError("Kimi returned malformed stream-json; see the saved stdout log") from exc
+    hints = [event for event in events if isinstance(event, dict) and event.get("type") == "session.resume_hint"]
+    if len(hints) != 1 or not valid_id(hints[0].get("session_id"), "kimi"):
+        raise DeliveryError("Kimi response needs exactly one valid session.resume_hint")
+    assistants = [event for event in events if isinstance(event, dict) and event.get("role") == "assistant"]
+    if not assistants or not isinstance(assistants[-1].get("content"), str) or assistants[-1].get("tool_calls"):
+        raise DeliveryError("Kimi stream-json has no final assistant message")
+    return hints[0]["session_id"], parse_json_document(assistants[-1]["content"], "Kimi controller")
+
+
+def parse_kimi(path):
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read()
+    except OSError as exc:
+        raise DeliveryError("Kimi stdout log is unreadable") from exc
+    return parse_kimi_bytes(data)
+
+
+def parse_codex_bytes(data, last_message_bytes):
+    events = []
+    try:
+        for line in data.decode("utf-8").splitlines():
+            if line.strip():
+                events.append(json.loads(line))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DeliveryError("Codex returned malformed JSONL; see the saved stdout log") from exc
+    started = [event for event in events if isinstance(event, dict) and event.get("type") == "thread.started"]
+    if len(started) != 1:
+        raise DeliveryError("Codex JSONL needs exactly one thread.started event")
+    thread_id = started[0].get("thread_id")
+    try:
+        valid_thread = str(uuid.UUID(thread_id)) == thread_id.lower()
+    except (ValueError, AttributeError):
+        valid_thread = False
+    if not valid_thread:
+        raise DeliveryError("Codex thread.started needs a valid UUID thread_id")
+    failures = [event for event in events if isinstance(event, dict)
+                and event.get("type") in ("turn.failed", "error")]
+    completions = sum(isinstance(event, dict) and event.get("type") == "turn.completed" for event in events)
+    try:
+        message = last_message_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DeliveryError("Codex last-message file is not valid UTF-8") from exc
+    completed_events = [event for event in events if isinstance(event, dict) and event.get("type") == "turn.completed"]
+    usage = completed_events[-1].get("usage") if completed_events else None
+    return thread_id, {"result": message, "is_error": bool(failures), "failure_events": failures,
+                       "completed": completions == 1, "usage": usage}
+
+
+def read_jsonl_bounded(path):
+    check_deadline()
+    if not os.path.isfile(path) or os.path.getsize(path) > MAX_EVIDENCE_BYTES:
+        raise DeliveryError(f"JSONL evidence is missing or exceeds {MAX_EVIDENCE_BYTES} bytes: {path}")
+    events = []
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            check_deadline()
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise DeliveryError(f"saved JSONL identity record is malformed: {path}") from exc
+    return events
+
+
+def verify_codex_rollout(thread_id, spec, cwd):
+    sessions = os.path.join(spec["home"], "sessions")
+    if not os.path.isdir(sessions):
+        return {"status": "unavailable"}
+    candidates = []
+    for directory, dirs, files in os.walk(sessions, followlinks=False, onerror=raise_walk_error):
+        dirs[:] = sorted(dirs)
+        for name in sorted(files):
+            check_deadline()
+            if not name.startswith("rollout-") or not name.endswith(".jsonl"):
+                continue
+            path = os.path.join(directory, name)
+            events = read_jsonl_bounded(path)
+            metadata = [event.get("payload") for event in events
+                        if isinstance(event, dict) and event.get("type") == "session_meta"]
+            if any(isinstance(payload, dict) and payload.get("id") == thread_id for payload in metadata) \
+                    or thread_id in name:
+                candidates.append((path, events, metadata))
+    if not candidates:
+        return {"status": "unavailable"}
+    if len(candidates) != 1:
+        raise DeliveryError("Codex rollout identity is ambiguous for the assigned thread")
+    path, events, metadata = candidates[0]
+    if len(metadata) != 1 or not isinstance(metadata[0], dict) or metadata[0].get("id") != thread_id:
+        raise DeliveryError("Codex saved rollout session_meta.id is missing or differs from the assigned thread")
+    session_meta = metadata[0]
+    if os.path.realpath(session_meta.get("cwd", "")) != os.path.realpath(cwd):
+        raise DeliveryError("Codex saved rollout cwd differs from the isolated workspace")
+    source = session_meta.get("source")
+    if source != "cli" or session_meta.get("originator") != "codex_cli_rs":
+        raise DeliveryError("Codex saved rollout is not a fresh top-level CLI session")
+    observed = [event.get("payload") for event in events
+                if isinstance(event, dict) and event.get("type") in ("session_meta", "turn_context")
+                and isinstance(event.get("payload"), dict)]
+    model = None
+    effort = None
+    provider = None
+    identity_records = []
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") not in ("session_meta", "turn_context"):
+            continue
+        payload = event.get("payload", {})
+        if "model" in payload:
+            model = payload["model"]
+        if "model_reasoning_effort" in payload:
+            effort = payload["model_reasoning_effort"]
+        if "model_provider" in payload or "provider" in payload:
+            provider = payload.get("model_provider", payload.get("provider"))
+        identity_records.append(event)
+    if model != spec["model"] or effort != spec["effort"] or provider != spec["provider"]:
+        raise DeliveryError("Codex saved rollout model, effort or provider differs from the contract")
+    digest = hashlib.sha256(json_text(identity_records).encode("utf-8")).hexdigest()
+    return {"status": "verified", "path": path, "model": model, "effort": effort, "provider": provider,
+            "thread_id": thread_id, "cwd": os.path.realpath(cwd), "identity_sha256": digest}
+
+
+def kimi_session_evidence(session_id, spec):
+    root = os.path.join(spec["home"], "sessions")
+    if not os.path.isdir(root):
+        raise DeliveryError("Kimi saved session identity is unavailable")
+    matches = []
+    for directory, _, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
+        if session_id in os.path.basename(directory) and "wire.jsonl" in files:
+            matches.append(os.path.join(directory, "wire.jsonl"))
+    if len(matches) != 1:
+        raise DeliveryError("Kimi saved session identity is missing or ambiguous")
+    events = read_jsonl_bounded(matches[0])
+    identities = []
+    usage = None
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        if event.get("session_id") not in (None, session_id):
+            continue
+        if all(key in event for key in ("model", "provider")):
+            identities.append(event)
+        candidate = event.get("usage")
+        if isinstance(candidate, dict):
+            usage = candidate
+    return matches[0], identities, usage
+
+
+def toml_section(text, name):
+    match = re.search(r"(?ms)^\s*\[" + re.escape(name) + r"\]\s*\n(.*?)(?=^\s*\[|\Z)", text)
+    if not match:
+        raise DeliveryError(f"Kimi isolated config has no section [{name}]")
+    return match.group(1)
+
+
+def toml_string(section, key):
+    match = re.search(r"(?m)^\s*" + re.escape(key) + r"\s*=\s*\"([^\"]*)\"", section)
+    if not match:
+        raise DeliveryError(f"Kimi isolated config has no string value for {key}")
+    return match.group(1)
+
+
+def verify_kimi_service(spec):
+    if "service_type" not in spec:
+        return None
+    config = os.path.join(spec["home"], "config.toml")
+    if os.path.islink(config) or not os.path.isfile(config):
+        raise DeliveryError("Kimi isolated config.toml is missing or is a symlink")
+    if os.path.getsize(config) > MAX_CAPTURE_BYTES:
+        raise DeliveryError("Kimi isolated config.toml exceeds the capture limit")
+    with open(config, "r", encoding="utf-8") as stream:
+        text = stream.read(MAX_CAPTURE_BYTES + 1)
+    alias = toml_section(text, f'models."{spec["model_alias"]}"')
+    if toml_string(alias, "model") != spec["model"]:
+        raise DeliveryError("Kimi model alias resolves to a different upstream model")
+    provider_name = toml_string(alias, "provider")
+    provider = toml_section(text, f'providers."{provider_name}"')
+    service_type = toml_string(provider, "type")
+    endpoint = toml_string(provider, "base_url").rstrip("/")
+    if service_type != spec["service_type"]:
+        raise DeliveryError("Kimi service type differs from the contract")
+    if endpoint != spec["service_endpoint"].rstrip("/"):
+        raise DeliveryError("Kimi service endpoint differs from the contract")
+    return {"type": service_type, "vendor": spec["service_vendor"], "endpoint": endpoint,
+            "model_alias": spec["model_alias"]}
+
+
+def verify_kimi_session(session_id, spec):
+    path, identities, usage = kimi_session_evidence(session_id, spec)
+    if not identities:
+        raise DeliveryError("Kimi saved session has no runtime model/provider identity")
+    identity = identities[-1]
+    actual_effort = identity.get("thinkingEffort", identity.get("effort"))
+    if identity.get("model") != spec["model"] or identity.get("provider") != spec["provider"] \
+            or spec.get("effort") is not None and actual_effort != spec["effort"]:
+        raise DeliveryError("Kimi saved session model, provider or effort differs from the contract")
+    if spec.get("model_alias") is not None and identity.get("modelAlias") != spec["model_alias"]:
+        raise DeliveryError("Kimi saved session model alias differs from the contract")
+    service = verify_kimi_service(spec)
+    return {"status": "verified", "path": path, "session_id": session_id,
+            "model": identity["model"], "provider": identity["provider"], "effort": actual_effort,
+            "model_alias": identity.get("modelAlias"), "service": service,
+            "identity_sha256": hashlib.sha256(json_text(identities).encode("utf-8")).hexdigest()}, usage
+
+
+def recover_legacy_usage(kind, directory, process, spec):
+    if isinstance(process.get("usage"), dict):
+        return process["usage"]
+    stdout_name = {"controller": "stdout.jsonl", "executor": "stdout.json", "reviewer": "stdout.log",
+                   "check": "stdout.log"}[kind]
+    path = os.path.join(directory, stdout_name)
+    if not isinstance(process.get("stdout_sha256"), str) or optional_sha256_file(path) != process["stdout_sha256"]:
+        raise DeliveryError(f"legacy {kind} stdout is missing or differs from its process hash")
+    with open(path, "rb") as stream:
+        stdout = stream.read()
+    if kind == "controller":
+        session_id, _ = parse_kimi_bytes(stdout)
+        _, _, usage = kimi_session_evidence(session_id, spec)
+        return usage
+    if kind in ("executor", "reviewer"):
+        _, response = parse_codex_bytes(stdout, b"")
+        return response.get("usage") if response["completed"] else None
+    return external_check_usage(path)
+
+
+def evaluate_required_changes(manifest, baseline, repository):
+    results = []
+    for item in manifest:
+        path = item["path"]
+        before = baseline.get(path)
+        after = path_record(os.path.join(repository, path))
+        reasons = []
+        if after is None or after.get("type") != "file":
+            reasons.append("required path is missing or is not a regular file")
+        if item["must_change"] and before == after:
+            reasons.append("baseline bytes/tree entry did not change")
+        text = None
+        if after is not None and after.get("type") == "file" \
+                and (item["required_strings"] or item["forbidden_strings"]):
+            try:
+                with open(os.path.join(repository, path), encoding="utf-8") as stream:
+                    text = stream.read()
+            except UnicodeDecodeError:
+                reasons.append("required file is not valid UTF-8 for string checks")
+        if text is not None:
+            reasons.extend("missing required string: " + value for value in item["required_strings"] if value not in text)
+            reasons.extend("surviving forbidden string: " + value for value in item["forbidden_strings"] if value in text)
+        results.append({"path": path, "pass": not reasons, "reason": "; ".join(reasons) or "all requirements met",
+                        "before": before, "after": after})
+    return results
+
+
+def render(template, values):
+    return re.sub(r"\{\{([A-Za-z0-9_]+)\}\}",
+                  lambda match: values.get(match.group(1), match.group(0)), template)
+
+
+def prompt_argument(prompt, path, role):
+    if len(prompt.encode("utf-8")) <= 32768:
+        return prompt
+    return (f"Read the complete {role} prompt from the saved file {path} before acting. "
+            "Follow that file exactly and return the required structured response.")
+
+
+class Delivery:
+    def __init__(self, contract_path, state_dir, confirmed_sha256=None):
+        global WALL_DEADLINE
+        self.contract_path = os.path.realpath(os.path.abspath(contract_path))
+        self.confirmed_sha256 = confirmed_sha256
+        short_secrets = sorted(key for key, value in os.environ.items()
+                               if SECRET_KEY.search(key) and 0 < len(value) < 4)
+        if short_secrets:
+            raise ContractError("unset short secret-looking environment values before running; affected variable names: "
+                                + ", ".join(short_secrets))
+        try:
+            with open(self.contract_path, "rb") as stream:
+                self.contract_bytes = stream.read()
+            source = json.loads(self.contract_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ContractError(f"cannot read a valid JSON contract: {self.contract_path}") from exc
+        self.contract_sha256 = hashlib.sha256(self.contract_bytes).hexdigest()
+        requested_wall = source.get("budgets", {}).get("wall_seconds", 86400) if isinstance(source, dict) else 86400
+        if type(requested_wall) is not int or requested_wall <= 0:
+            requested_wall = 86400
+        WALL_DEADLINE = time.monotonic() + requested_wall
+        self.contract = validate_contract(source, os.path.dirname(self.contract_path))
+        self.source_repository = self.contract["repository"]
+        self.state_dir = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+        if same_or_inside(self.state_dir, self.source_repository):
+            raise ContractError("state directory must be outside the target repository")
+        if os.path.isdir(self.state_dir) and not os.path.exists(os.path.join(self.state_dir, "state.json")):
+            existing = set(os.listdir(self.state_dir)) - {"run.lock", "executor.lock"}
+            if existing:
+                raise ContractError("a new run needs an empty dedicated state directory")
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
+        if os.stat(self.state_dir).st_dev != os.stat(self.source_repository).st_dev:
+            raise ContractError("state directory and source repository must be on the same filesystem for safe apply recovery")
+        self.repository = os.path.join(self.state_dir, "workspace")
+        if os.path.islink(self.repository):
+            raise ContractError("workspace must not be a symlink")
+        self.state_path = os.path.join(self.state_dir, "state.json")
+        self.events_path = os.path.join(self.state_dir, "events.jsonl")
+        self.baseline_path = os.path.join(self.state_dir, "baseline.json")
+        self.state = None
+        self.baseline = None
+        self.run_lock = None
+        self.repository_lock = None
+        specs = [self.contract["controller"], self.contract["executor"]] + self.contract["reviewers"]
+        validate_home_boundaries([spec["home"] for spec in specs], self.source_repository, self.state_dir)
+
+    def prepare_homes(self):
+        specs = [self.contract["controller"], self.contract["executor"]] + self.contract["reviewers"]
+        if offline_fake_enabled():
+            for spec in specs:
+                os.makedirs(spec["home"], mode=0o700, exist_ok=True)
+        validate_distinct_homes([spec["home"] for spec in specs])
+        for spec in specs:
+            home = spec["home"]
+            if not os.path.isdir(home) or os.path.islink(home):
+                raise ContractError(f"isolated CLI home is missing or is a symlink: {home}")
+            mode = os.stat(home, follow_symlinks=False).st_mode & 0o777
+            if mode & 0o077:
+                raise ContractError(f"isolated CLI home must be owner-only: {home}")
+            if not offline_fake_enabled() and not os.listdir(home):
+                raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
+
+    def role_contract(self):
+        contract = copy.deepcopy(self.contract)
+        contract["repository"] = self.repository
+        contract["note"] = "This is the isolated worktree copy. Never access or modify the original repository path."
+        return contract
+
+    def event(self, kind, **details):
+        append_json(self.events_path, {"time": utcnow(), "run_id": self.state["run_id"], "kind": kind, **details})
+
+    def report(self):
+        state = self.state
+        lines = ["# Supervised delivery", "", f"- Status: **{state['status']}**",
+                 f"- Task: {self.contract['task']}", f"- Repository: `{self.source_repository}`",
+                 f"- Isolated workspace: `{self.repository}`",
+                 f"- Run ID: `{state['run_id']}`", f"- Controller session: `{state['controller_session_id'] or '-'}`",
+                 f"- Executor session: `{state['executor_session_id'] or '-'}`",
+                 f"- Controller turns: {state['controller_turns']}/{self.contract['budgets']['controller_turns']}",
+                 f"- Executor turns: {state['executor_turns']}/{self.contract['budgets']['executor_turns']}",
+                 f"- Reviewer calls: {state['reviewer_calls']}/{self.contract['budgets']['reviewer_calls']}",
+                 f"- Check invocations: {state['check_invocations']}/{self.contract['budgets']['check_invocations']}",
+                 f"- Durable intents: {len(state.get('intents', []))}",
+                 f"- Unresolved intents: {sum(item['status'] in ('intended', 'started', 'reconciliation_required') for item in state.get('intents', []))}", ""]
+        for checkpoint in state["checkpoints"]:
+            lines.append(f"## Checkpoint {checkpoint['number']}: {checkpoint['name']}")
+            lines.append("")
+            for attempt in checkpoint["attempts"]:
+                lines.append(f"- Attempt {attempt['number']}: **{attempt['decision']}**; evidence: `{attempt['evidence']}`")
+                if attempt.get("correction"):
+                    lines.append(f"  Correction: {attempt['correction']}")
+            lines.append("")
+        secure_write(os.path.join(self.state_dir, "report.md"), "\n".join(lines))
+
+    def save(self):
+        self.state["updated_at"] = utcnow()
+        atomic_json(self.state_path, self.state)
+        self.report()
+
+    def finish_initialization(self):
+        saved_contract = os.path.join(self.state_dir, "contract.json")
+        contract_matches = False
+        if os.path.exists(saved_contract):
+            with open(saved_contract, "rb") as stream:
+                contract_matches = stream.read() == self.contract_bytes
+        if not contract_matches and load_json(self.state_path)["contract_sha256"] != self.contract_sha256:
+            raise ContractError("saved contract.json differs from the contract being resumed")
+        if not contract_matches:
+            atomic_write(saved_contract, self.contract_bytes.decode("utf-8"))
+        original_secret_ledger = os.path.join(self.state_dir, "original-secrets.json")
+        trusted_ledgers = self.state.setdefault("secret_ledger_sha256", {})
+        if os.path.exists(self.baseline_path):
+            self.baseline = load_json(self.baseline_path)
+            if not os.path.isfile(original_secret_ledger) or not isinstance(trusted_ledgers.get("original"), str):
+                raise DeliveryError("trusted original secret metadata is missing after interrupted initialization; "
+                                    "refusing to establish it from the current repository")
+        else:
+            if os.path.lexists(original_secret_ledger):
+                raise DeliveryError("original secret metadata exists without its initialization baseline")
+            self.baseline = preflight(self.contract, self.state_dir)
+            trusted_ledgers["original"] = sha256_file(original_secret_ledger)
+            self.save()
+        self.guard_secret_file("original", "initialization")
+        saved = load_json(os.path.join(self.state_dir, "preflight.json"))
+        expected_git = {key: saved[key] for key in GIT_STATE_KEYS}
+        if snapshot_tree(self.source_repository) != self.baseline or git_state(self.source_repository) != expected_git:
+            raise DeliveryError("source repository changed during interrupted initialization")
+        if os.path.isdir(self.repository):
+            shutil.rmtree(self.repository)
+        copy_repository_tree(self.source_repository, self.repository, self.baseline)
+        reject_git_symlinks(self.repository)
+        copied = snapshot_tree(self.repository)
+        copied_root = git_output(self.repository, ["rev-parse", "--show-toplevel"]).strip()
+        if os.path.realpath(copied_root) != self.repository:
+            raise DeliveryError("isolated Git commands resolve outside the copied repository")
+        copied_status, copied_dirty = git_status(self.repository)
+        conflicts = sorted(path for path in copied_dirty if allowed(path, self.contract["allowed_writes"]))
+        if conflicts:
+            raise ContractError("allowed_writes acquired pre-existing changes during preflight; clean or preserve them first: "
+                                + ", ".join(conflicts))
+        if copied != self.baseline or copied_status != saved["status"] or git_state(self.repository) != expected_git:
+            raise DeliveryError("source repository changed while the isolated workspace was being copied")
+        workspace_secret_ledger = os.path.join(self.state_dir, "workspace-secrets.json")
+        atomic_json(workspace_secret_ledger, secret_metadata(self.repository))
+        trusted_ledgers["workspace"] = sha256_file(workspace_secret_ledger)
+        self.save()
+        self.guard_secret_files("initialization")
+        atomic_json(os.path.join(self.state_dir, "applied.json"), self.baseline)
+        self.state["phase"] = "plan"
+        self.state["status"] = "ready"
+        self.save()
+        self.event("preflight", head=saved["head"])
+
+    def recover_reconciliation_journals(self):
+        for saved_intent in list(self.state.get("intents", [])):
+            if saved_intent.get("status") not in ("intended", "started", "reconciliation_required"):
+                continue
+            directory = os.path.join(self.state_dir, saved_intent["directory"])
+            journal_path = os.path.join(directory, "reconciliation.json")
+            if not os.path.isfile(journal_path):
+                continue
+            journal = load_json(journal_path)
+            reconcile_intent_unlocked(self.state_dir, saved_intent["intent_id"],
+                                      os.path.join(directory, "reconciliation-observation.json"), journal["decision"])
+            self.state = load_json(self.state_path)
+
+    def initialize(self):
+        global WALL_DEADLINE
+        if os.path.exists(self.state_path):
+            saved = load_json(self.state_path)
+            if saved.get("schema_version") != SCHEMA_VERSION:
+                raise DeliveryError("migration_required: unfinished schema 1 runs are read-only until an explicit schema 2 migration")
+            if saved["contract_sha256"] != self.contract_sha256 or saved["repository"] != self.source_repository:
+                raise ContractError("contract or repository differs from the saved run")
+            self.state = saved
+            deadline = datetime.datetime.fromisoformat(saved["wall_deadline_at"]).timestamp()
+            WALL_DEADLINE = time.monotonic() + max(0, deadline - time.time())
+            self.prepare_homes()
+            if self.state["phase"] == "initializing":
+                self.finish_initialization()
+                return
+            if not os.path.exists(self.baseline_path) or not os.path.isdir(self.repository):
+                raise DeliveryError("saved run has no baseline.json or isolated workspace")
+            self.baseline = load_json(self.baseline_path)
+            self.guard_secret_files("recovery")
+            self.recover_reconciliation_journals()
+            if self.state["status"] == "running":
+                self.state["status"] = "interrupted"
+                self.event("recovered_after_launcher_exit")
+                self.save()
+            return
+        if self.confirmed_sha256 != self.contract_sha256:
+            raise ContractError("a new run requires --confirm-contract-sha256 from a successful validate result")
+        self.prepare_homes()
+        created = datetime.datetime.now(datetime.timezone.utc)
+        self.state = {
+            "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
+            "run_id": created.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:12],
+            "created_at": created.isoformat(),
+            "wall_deadline_at": datetime.datetime.fromtimestamp(time.time() + self.contract["budgets"]["wall_seconds"],
+                                                               datetime.timezone.utc).isoformat(),
+            "updated_at": utcnow(), "repository": self.source_repository,
+            "contract_path": self.contract_path, "contract_sha256": self.contract_sha256,
+            "status": "running", "phase": "initializing", "controller_session_id": None,
+            "executor_session_id": None, "executor_started": False,
+            "controller_turns": 0, "executor_turns": 0, "reviewer_calls": 0, "check_invocations": 0,
+            "check_history": [], "external_check_intents": [], "controller_intents": [], "reviewer_intents": [],
+            "intents": [], "next_intent_id": 1, "check_usage": {}, "reviewer_thread_ids": [],
+            "reviewer_usage": {reviewer["id"]: 0 for reviewer in self.contract["reviewers"]},
+            "checkpoints": [], "current_checkpoint": 0, "pending_instruction": None, "pending_correction": None,
+            "active_attempt": None, "pending_completion": False, "pending_controller_decision": None,
+            "pending_owner_action": None, "read_only_turn": None, "backup_history": [],
+            "secret_ledger_sha256": {},
+        }
+        self.save()
+        atomic_write(os.path.join(self.state_dir, "contract.json"), self.contract_bytes.decode("utf-8"))
+        self.finish_initialization()
+
+    def remaining_seconds(self):
+        global WALL_DEADLINE
+        deadline = datetime.datetime.fromisoformat(self.state["wall_deadline_at"]).timestamp()
+        remaining = deadline - time.time()
+        if WALL_DEADLINE is not None:
+            remaining = min(remaining, WALL_DEADLINE - time.monotonic())
+        if remaining <= 0:
+            raise DeliveryError("wall-clock budget exhausted")
+        WALL_DEADLINE = time.monotonic() + remaining
+        return max(0.001, remaining)
+
+    def check_budget(self, kind):
+        budgets = self.contract["budgets"]
+        self.remaining_seconds()
+        key = kind + "_turns" if kind in ("controller", "executor") else "reviewer_calls"
+        used = self.state[key]
+        if used >= budgets[key]:
+            raise DeliveryError(f"budget exhausted: {key} ({used}/{budgets[key]})")
+
+    def intent_for(self, directory):
+        relative = relative_path(directory, self.state_dir) if os.path.isabs(directory) else directory
+        return next((item for item in self.state.setdefault("intents", []) if item["directory"] == relative), None)
+
+    def retry_allowed(self, directory):
+        intent = self.intent_for(directory)
+        return intent is not None and intent.get("status") == "reconciled" \
+            and intent.get("reconciliation", {}).get("decision") == "allow_retry"
+
+    def sync_intents(self):
+        for intent in self.state.setdefault("intents", []):
+            process_path = os.path.join(self.state_dir, intent["directory"], "process.json")
+            if os.path.isfile(process_path) and intent["status"] not in ("reconciled", "completed", "failed"):
+                result = load_json(process_path)
+                if intent["kind"] == "controller" and "controller_identity" not in result and "usage" not in result:
+                    continue
+                self.complete_intent(intent, result, save=False)
+
+    def usage_reconciled(self, intent, result):
+        usage = result.get("usage")
+        if not intent.get("paid"):
+            return {"availability": "not_applicable", "input_tokens": None, "output_tokens": None,
+                    "total_tokens": None, "cost_usd": None}
+        if not isinstance(usage, dict):
+            return {"availability": "unknown", "input_tokens": None, "output_tokens": None,
+                    "total_tokens": None, "cost_usd": None}
+        actual = {"availability": "known"}
+        for key in ("input_tokens", "output_tokens", "total_tokens"):
+            value = usage.get(key)
+            actual[key] = value if type(value) is int and value >= 0 else None
+        if actual["total_tokens"] is None and actual["input_tokens"] is not None and actual["output_tokens"] is not None:
+            actual["total_tokens"] = actual["input_tokens"] + actual["output_tokens"]
+        cost = usage.get("cost_usd")
+        actual["cost_usd"] = None
+        if isinstance(cost, (str, int, float)) and not isinstance(cost, bool):
+            try:
+                parsed_cost = decimal.Decimal(str(cost))
+                if parsed_cost.is_finite() and parsed_cost >= 0:
+                    actual["cost_usd"] = str(cost)
+            except decimal.InvalidOperation:
+                pass
+        if any(actual[key] is None for key in ("input_tokens", "output_tokens", "total_tokens", "cost_usd")):
+            actual["availability"] = "partial"
+        return actual
+
+    def complete_intent(self, intent, result, save=True):
+        intent["status"] = "completed" if result.get("exit_code") == 0 else "failed"
+        intent["completed_at"] = utcnow()
+        intent["actual"] = self.usage_reconciled(intent, result)
+        intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
+        intent["exit_code"] = result.get("exit_code")
+        self.update_intent_index(intent)
+        if save:
+            self.save()
+
+    def usage_total(self, key):
+        total = decimal.Decimal(0)
+        unknown = False
+        for intent in self.state.setdefault("intents", []):
+            if not intent.get("paid"):
+                continue
+            reserved = intent.get("reserved", {})
+            actual = intent.get("actual", {})
+            if intent["status"] in ("intended", "started", "reconciliation_required"):
+                value = reserved.get("estimated_tokens" if key != "cost_usd" else "estimated_cost_usd")
+            else:
+                value = actual.get(key)
+            if value is None:
+                if intent["status"] not in ("intended", "started", "reconciliation_required") \
+                        and intent.get("actual", {}).get("availability") != "not_applicable":
+                    unknown = True
+                continue
+            total += decimal.Decimal(value)
+        return total, unknown
+
+    def intent_index_path(self):
+        return os.path.splitext(self.shared_lock_path(create=False))[0] + "-intents.json"
+
+    def update_intent_index(self, intent):
+        path = self.intent_index_path()
+        index = load_json(path) if os.path.isfile(path) else {"intents": []}
+        action = intent.get("action")
+        if action is None and intent["kind"] == "check":
+            action = canonical_action(intent["kind"], intent["name"], intent["argv"])
+        action_sha256 = hashlib.sha256(action.encode("utf-8")).hexdigest() if action is not None else None
+        record = {"repository": self.source_repository, "action": action, "action_sha256": action_sha256,
+                  "state_dir": self.state_dir,
+                  "run_id": self.state["run_id"], "intent_id": intent["intent_id"], "kind": intent["kind"],
+                  "name": intent["name"], "status": intent["status"],
+                  "decision": intent.get("reconciliation", {}).get("decision"), "updated_at": utcnow()}
+        entries = [item for item in index.get("intents", [])
+                   if not (item.get("state_dir") == self.state_dir and item.get("intent_id") == intent["intent_id"])]
+        entries.append(record)
+        atomic_json(path, {"intents": entries})
+
+    def guard_cross_run_intent(self, kind, name, argv, spec=None):
+        path = self.intent_index_path()
+        if not os.path.isfile(path):
+            return
+        index = load_json(path)
+        action = canonical_action(kind, name, argv) if kind == "check" \
+            else role_action(kind, name, spec) if spec is not None else None
+        action_sha256 = hashlib.sha256(action.encode("utf-8")).hexdigest() if action is not None else None
+
+        def matches(item):
+            if item.get("state_dir") == self.state_dir:
+                return False
+            if item.get("kind") != kind or item.get("name") != name:
+                return False
+            if item.get("action") is not None:
+                return item["action"] == action
+            if kind == "check":
+                return item.get("action_sha256") == action_sha256
+            return True
+
+        conflict = next((item for item in index.get("intents", [])
+                         if matches(item)
+                         and (item.get("status") in ("intended", "started", "reconciliation_required")
+                              or item.get("status") == "reconciled"
+                              and item.get("decision") == "keep_stopped")), None)
+        if conflict:
+            raise DeliveryError(f"equivalent external action is unresolved in {conflict['state_dir']} "
+                                f"at intent {conflict['intent_id']}; reconcile it before a new run")
+
+    def admit_call(self, kind, name, directory, argv, binding, external=True):
+        self.sync_intents()
+        unresolved = [item for item in self.state["intents"] if item.get("paid")
+                      and item["status"] in ("intended", "started", "reconciliation_required")]
+        self.remaining_seconds()
+        spec = None
+        if kind in ("controller", "executor"):
+            self.check_budget(kind)
+        elif kind == "reviewer":
+            self.check_budget("reviewer")
+            reviewer = next(item for item in self.contract["reviewers"] if item["id"] == name)
+            if self.state["reviewer_usage"].get(name, 0) >= reviewer["max_calls"]:
+                raise DeliveryError(f"reviewer budget exhausted: {name}")
+        elif kind == "check":
+            if self.state["check_invocations"] >= self.contract["budgets"]["check_invocations"]:
+                raise DeliveryError("budget exhausted: check_invocations")
+            check = next(item for item in self.contract["definition_of_done"]["checks"] if item["id"] == name)
+            if self.state["check_usage"].get(name, 0) >= check.get("max_calls", 1000):
+                raise DeliveryError(f"check budget exhausted: {name}")
+            spec = check
+        if kind not in ("controller", "executor", "reviewer", "check"):
+            raise DeliveryError(f"unsupported durable intent kind: {kind}")
+        if kind in ("controller", "executor"):
+            spec = self.contract[kind]
+        elif kind == "reviewer":
+            spec = next(item for item in self.contract["reviewers"] if item["id"] == name)
+        paid = external and (kind != "check" or "estimated_tokens" in spec or "estimated_cost_usd" in spec)
+        if paid:
+            unknown_usage = next((item for item in self.state["intents"] if item.get("paid")
+                                  and item["status"] not in ("intended", "started", "reconciliation_required")
+                                  and item.get("actual", {}).get("availability") == "unknown"), None)
+            if unknown_usage is not None:
+                raise DeliveryError(f"actual usage is unreconciled for paid intent {unknown_usage['intent_id']}; "
+                                    "no further paid call is admitted")
+        self.guard_cross_run_intent(kind, name, argv, spec)
+        if unresolved and external:
+            raise DeliveryError(f"owner reconciliation is required for unresolved external intent "
+                                f"{unresolved[0]['intent_id']}; no new external call will be made")
+        estimated = spec.get("estimated_tokens", 0) if spec else 0
+        budgets = self.contract["budgets"]
+        for budget_key, usage_key in (("max_total_tokens", "total_tokens"), ("max_input_tokens", "input_tokens"),
+                                      ("max_output_tokens", "output_tokens")):
+            if budget_key not in budgets or not paid:
+                continue
+            used, unknown = self.usage_total(usage_key)
+            if unknown:
+                raise DeliveryError(f"actual usage is unreconciled with {budget_key}; no further paid call is admitted")
+            if used + decimal.Decimal(estimated) > decimal.Decimal(budgets[budget_key]):
+                raise DeliveryError(f"budget exhausted before paid call: {budget_key}")
+        if "max_cost_usd" in budgets and paid:
+            used, unknown = self.usage_total("cost_usd")
+            estimate = spec.get("estimated_cost_usd") if spec else None
+            if unknown or estimate is None:
+                raise DeliveryError("actual or estimated cost is unknown; no further paid call is admitted")
+            if used + decimal.Decimal(estimate) > decimal.Decimal(budgets["max_cost_usd"]):
+                raise DeliveryError("budget exhausted before paid call: max_cost_usd")
+        intent = {"intent_id": self.state["next_intent_id"], "kind": kind, "name": name,
+                  "directory": relative_path(directory, self.state_dir), "argv": argv, "binding": binding,
+                  "action": role_action(kind, name, spec) if kind != "check" else canonical_action(kind, name, argv),
+                  "external": external, "paid": paid, "status": "intended", "created_at": utcnow(),
+                  "estimated": {"estimated_tokens": estimated,
+                                "estimated_cost_usd": spec.get("estimated_cost_usd") if spec else None},
+                  "reserved": {"estimated_tokens": estimated if paid else 0,
+                               "estimated_cost_usd": spec.get("estimated_cost_usd") if spec and paid else None},
+                  "actual": {"availability": "pending", "input_tokens": None, "output_tokens": None,
+                             "total_tokens": None, "cost_usd": None}}
+        self.state["next_intent_id"] += 1
+        self.state["intents"].append(intent)
+        if kind in ("controller", "executor"):
+            self.state[kind + "_turns"] += 1
+        elif kind == "reviewer":
+            self.state["reviewer_calls"] += 1
+            self.state["reviewer_usage"][name] += 1
+        elif kind == "check":
+            self.state["check_invocations"] += 1
+            self.state["check_usage"][name] = self.state["check_usage"].get(name, 0) + 1
+        self.save()
+        self.update_intent_index(intent)
+        return intent
+
+    def guard_git(self):
+        saved = load_json(os.path.join(self.state_dir, "preflight.json"))
+        expected = {key: saved[key] for key in GIT_STATE_KEYS}
+        current = git_state(self.repository)
+        if current != expected:
+            raise DeliveryError(f"Git state changed during the run: expected {expected}, got {current}")
+
+    def protected_state_hashes(self):
+        paths = ["contract.json", "preflight.json", "baseline.json", "applied.json",
+                 "original-secrets.json", "workspace-secrets.json"]
+        if self.state.get("current_evidence"):
+            paths.append(self.state["current_evidence"])
+        return {path: optional_sha256_file(os.path.join(self.state_dir, path)) for path in paths}
+
+    def guard_secret_file(self, label, actor):
+        root = self.source_repository if label == "original" else self.repository
+        ledger_path = os.path.join(self.state_dir, label + "-secrets.json")
+        expected_hash = self.state.get("secret_ledger_sha256", {}).get(label)
+        if not isinstance(expected_hash, str) or optional_sha256_file(ledger_path) != expected_hash:
+            raise DeliveryError(f"{actor} changed or removed the {label} secret metadata ledger; "
+                                "its result is not accepted")
+        expected = load_json(ledger_path)
+        if secret_metadata(root) != expected:
+            raise DeliveryError(f"{actor} changed {label} secret-file metadata; its result is not accepted")
+
+    def guard_secret_files(self, actor):
+        for label in ("original", "workspace"):
+            self.guard_secret_file(label, actor)
+
+    def guard_unchanged(self, before, actor):
+        self.guard_git()
+        self.guard_secret_files(actor)
+        current = snapshot_tree(self.repository)
+        changes = changed_paths(before, current)
+        if changes:
+            raise DeliveryError(f"{actor} changed the repository despite its read-only role: " + ", ".join(changes))
+        turn = self.state.get("read_only_turn") or {}
+        if turn.get("protected_state") and self.protected_state_hashes() != turn["protected_state"]:
+            raise DeliveryError(f"{actor} changed protected state evidence; its result is not accepted")
+        expected_original = load_json(os.path.join(self.state_dir, "applied.json"))
+        if snapshot_tree(self.source_repository) != expected_original:
+            raise DeliveryError(f"{actor} changed the original repository; its result is not accepted")
+        return current
+
+    def begin_read_only(self, actor, before):
+        self.state["read_only_turn"] = {
+            "actor": actor,
+            "tree_sha256": hashlib.sha256(json_text(before).encode("utf-8")).hexdigest(),
+            "protected_state": self.protected_state_hashes(),
+        }
+        self.save()
+
+    def end_read_only(self):
+        self.state["read_only_turn"] = None
+        self.save()
+
+    def verify_interrupted_read_only(self):
+        if self.state["read_only_turn"] is None:
+            return
+        current = snapshot_tree(self.repository)
+        current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
+        actor = self.state["read_only_turn"]["actor"]
+        if current_hash != self.state["read_only_turn"]["tree_sha256"]:
+            raise DeliveryError(f"{actor} changed the workspace before interruption; refusing to use that evidence")
+        self.guard_unchanged(current, actor)
+        self.end_read_only()
+
+    def retain_backup(self, path, old):
+        active = self.state["active_attempt"]
+        journal = active["apply_backups"].get(path)
+        if journal is None:
+            return
+        source = os.path.join(self.source_repository, journal["source"])
+        retained = os.path.join(self.state_dir, journal["retained"])
+        parent_fd, source_name = open_parent(self.source_repository, source)
+        try:
+            temporary = source_name + ".new"
+            if old is not None:
+                os.makedirs(os.path.dirname(retained), mode=0o700, exist_ok=True)
+                if os.path.lexists(retained):
+                    if path_record(retained) != old:
+                        raise DeliveryError(f"retained apply backup has unexpected content: {path}")
+                elif path_lexists(source_name, parent_fd):
+                    rename_noreplace(source_name, retained, parent_fd, None)
+                else:
+                    raise DeliveryError(f"apply backup is missing before retention: {path}")
+            if path_lexists(temporary, parent_fd):
+                self.quarantine_apply_path(parent_fd, temporary, path)
+            if path_lexists(source_name, parent_fd):
+                self.quarantine_apply_path(parent_fd, source_name, path)
+        finally:
+            os.close(parent_fd)
+        if old is not None:
+            active["retained_backups"][path] = journal["retained"]
+            record = {"checkpoint": self.state["current_checkpoint"], "attempt": active["number"],
+                      "path": path, "backup": journal["retained"]}
+            if record not in self.state["backup_history"]:
+                self.state["backup_history"].append(record)
+        active["apply_backups"].pop(path, None)
+
+    def quarantine_apply_path(self, parent_fd, name, path):
+        directory = os.path.join(self.state_dir, "apply-history")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        target = os.path.join(directory, uuid.uuid4().hex + ".rollback")
+        rename_noreplace(name, target, parent_fd, None)
+        self.event("apply_rollback_quarantined", path=path, retained=relative_path(target, self.state_dir))
+
+    def apply_path(self, path, current, applied, original):
+        active = self.state["active_attempt"]
+        source = os.path.join(self.repository, path)
+        destination = os.path.join(self.source_repository, path)
+        desired = current.get(path)
+        old = applied.get(path)
+        parent_fd, name = open_parent(self.source_repository, destination)
+        published_identity = None
+        prepared_identity = None
+        created_directory_identity = None
+        journal = None
+        backup_name = None
+        temporary = None
+        moved_original = False
+        original_in_backup = False
+        exchange_attempted = False
+        deletion_completed = False
+        try:
+            if not parent_is_current(self.source_repository, destination, parent_fd):
+                raise DeliveryError(f"accepted parent directory moved or was replaced before apply: {path}")
+            journal = active["apply_backups"].get(path)
+            backup_name = os.path.basename(journal["source"]) if journal else None
+            if journal:
+                retained = os.path.join(self.state_dir, journal["retained"])
+                if old is not None and not path_lexists(backup_name, parent_fd) and not os.path.lexists(retained) \
+                        and original.get(path) != old:
+                    raise DeliveryError(f"both apply backup copies are missing: {path}")
+                if not path_lexists(backup_name, parent_fd) and os.path.lexists(retained) \
+                        and path_record(retained) != old:
+                    raise DeliveryError(f"retained backup differs from the expected original version: {path}")
+                if path_lexists(backup_name, parent_fd) and path_record(backup_name, parent_fd) != old:
+                    if journal.get("exchange") and not path_lexists(name, parent_fd):
+                        raise DeliveryError(f"owner removed an exchanged target; its backup was preserved: {path}")
+                    if not path_lexists(name, parent_fd):
+                        rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                        raise DeliveryError(f"newer owner content was restored from the apply backup; accepted changes were not applied: {path}")
+                    raise DeliveryError(f"apply backup differs from the expected original version: {path}")
+            if journal and (original.get(path) not in (old, desired)
+                            or journal.get("publication_attempted") and original.get(path) != desired
+                            or journal.get("deletion_attempted") and desired is None and original.get(path) == old):
+                raise DeliveryError(f"original target contains a newer owner version; it was not replaced: {path}")
+            if original.get(path) != desired:
+                if original.get(path) != old and not journal:
+                    raise DeliveryError(f"original path changed concurrently; it was not overwritten: {path}")
+                if desired is not None and desired["type"] == "dir":
+                    intent = active["directory_intents"].get(path)
+                    if intent is None:
+                        intent = {"temporary": ".supervised-delivery-" + uuid.uuid4().hex + ".directory",
+                                  "publication_attempted": False}
+                        active["directory_intents"][path] = intent
+                        self.save()
+                    temporary_directory = intent["temporary"]
+                    if not path_lexists(temporary_directory, parent_fd):
+                        os.mkdir(temporary_directory, 0o700, dir_fd=parent_fd)
+                    directory_fd = os.open(temporary_directory, os.O_RDONLY | os.O_DIRECTORY
+                                           | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+                    try:
+                        os.fchmod(directory_fd, desired["mode"])
+                    finally:
+                        os.close(directory_fd)
+                    if path_record(temporary_directory, parent_fd) != desired:
+                        raise DeliveryError(f"prepared directory differs from the accepted version: {path}")
+                    if not parent_is_current(self.source_repository, destination, parent_fd):
+                        raise DeliveryError(f"accepted parent directory moved before directory publication: {path}")
+                    self.remaining_seconds()
+                    directory_stat = os.stat(temporary_directory, dir_fd=parent_fd, follow_symlinks=False)
+                    intent["publication_attempted"] = True
+                    self.save()
+                    rename_noreplace(temporary_directory, name, parent_fd, parent_fd)
+                    created_directory_identity = (directory_stat.st_dev, directory_stat.st_ino)
+                else:
+                    if journal is None:
+                        backup = os.path.join(os.path.dirname(path),
+                                              ".supervised-delivery-" + uuid.uuid4().hex + ".backup")
+                        retained = os.path.join("apply-history", uuid.uuid4().hex + ".backup")
+                        active["apply_backups"][path] = {"source": backup, "retained": retained, "old": old,
+                                                        "exchange": old is not None and desired is not None,
+                                                        "publication_attempted": False, "deletion_attempted": False}
+                        journal = active["apply_backups"][path]
+                        backup_name = os.path.basename(backup)
+                        self.save()
+                    temporary = backup_name + ".new"
+                    if desired is not None:
+                        if desired["type"] != "file":
+                            raise DeliveryError(f"only regular file changes can be applied: {path}")
+                        if path_lexists(temporary, parent_fd):
+                            self.quarantine_apply_path(parent_fd, temporary, path)
+                        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                     0o600, dir_fd=parent_fd)
+                        prepared_stat = os.fstat(fd)
+                        prepared_identity = (prepared_stat.st_dev, prepared_stat.st_ino)
+                        with os.fdopen(fd, "wb") as output, open(source, "rb") as source_file:
+                            shutil.copyfileobj(source_file, output)
+                            os.fchmod(output.fileno(), desired["mode"])
+                            output.flush()
+                            os.fsync(output.fileno())
+                        prepared_stat = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+                        prepared_identity = (prepared_stat.st_dev, prepared_stat.st_ino)
+                        if path_record(temporary, parent_fd) != desired:
+                            raise DeliveryError(f"prepared file differs from the accepted version; nothing was published: {path}")
+                    if not journal.get("exchange"):
+                        if old is not None and not path_lexists(name, parent_fd) and not path_lexists(backup_name, parent_fd):
+                            raise DeliveryError(f"original path disappeared before its backup was created: {path}")
+                        if path_lexists(name, parent_fd) and path_lexists(backup_name, parent_fd):
+                            destination_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                            backup_stat = os.stat(backup_name, dir_fd=parent_fd, follow_symlinks=False)
+                            if (destination_stat.st_dev, destination_stat.st_ino) == (backup_stat.st_dev, backup_stat.st_ino) \
+                                    and path_record(name, parent_fd) == old:
+                                self.quarantine_apply_path(parent_fd, backup_name, path)
+                            else:
+                                raise DeliveryError(f"refusing to replace an existing apply backup: {path}")
+                        self.remaining_seconds()
+                        actual_original = path_record(name, parent_fd)
+                        if old is None and actual_original is not None and actual_original["type"] != "file":
+                            raise DeliveryError(f"concurrent non-file path was not moved into a backup: {path}")
+                        if path_lexists(name, parent_fd) or (old is not None and not path_lexists(backup_name, parent_fd)):
+                            if not parent_is_current(self.source_repository, destination, parent_fd):
+                                raise DeliveryError(f"accepted parent directory moved before backup: {path}")
+                            if desired is None:
+                                journal["deletion_target_fingerprint"] = path_fingerprint(name, parent_fd)
+                                journal["deletion_attempted"] = True
+                                self.save()
+                            moved_original = True
+                            original_in_backup = True
+                            rename_noreplace(name, backup_name, parent_fd, parent_fd)
+                            deletion_completed = desired is None
+                            if path_record(backup_name, parent_fd) != old:
+                                try:
+                                    rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                                except FileExistsError:
+                                    pass
+                                raise DeliveryError(f"original path changed at apply time; its content was preserved: {path}")
+                        if desired is not None:
+                            if not parent_is_current(self.source_repository, destination, parent_fd):
+                                raise DeliveryError(f"accepted parent directory moved before file publication: {path}")
+                            self.remaining_seconds()
+                            journal["publication_attempted"] = True
+                            self.save()
+                            rename_noreplace(temporary, name, parent_fd, parent_fd)
+                            published_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                            published_identity = (published_stat.st_dev, published_stat.st_ino)
+                    elif path_lexists(name, parent_fd) and path_lexists(temporary, parent_fd):
+                        if not parent_is_current(self.source_repository, destination, parent_fd):
+                            raise DeliveryError(f"accepted parent directory moved before file exchange: {path}")
+                        self.remaining_seconds()
+                        journal["exchange_target_identity"] = path_identity(name, parent_fd)
+                        journal["exchange_prepared_identity"] = path_identity(temporary, parent_fd)
+                        journal["publication_attempted"] = True
+                        self.save()
+                        moved_original = True
+                        exchange_attempted = True
+                        rename_exchange(name, temporary, parent_fd, parent_fd)
+                        published_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                        published_identity = (published_stat.st_dev, published_stat.st_ino)
+                        if path_record(temporary, parent_fd) != old:
+                            if path_record(name, parent_fd) == desired:
+                                self.quarantine_apply_path(parent_fd, temporary, path)
+                            elif not path_lexists(backup_name, parent_fd):
+                                rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
+                            raise DeliveryError(f"original path changed at apply time; concurrent content was preserved: {path}")
+                        rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
+                    if path_record(name, parent_fd) != desired:
+                        raise DeliveryError(f"accepted path changed during apply; concurrent content was preserved: {path}")
+                    original_in_backup = False
+            if not parent_is_current(self.source_repository, destination, parent_fd):
+                raise DeliveryError(f"accepted parent directory moved or was replaced during apply: {path}")
+            intent = active["directory_intents"].get(path)
+            if intent and path_lexists(intent["temporary"], parent_fd):
+                if path_record(intent["temporary"], parent_fd) != desired:
+                    raise DeliveryError(f"stale prepared directory has unexpected content: {path}")
+                self.quarantine_apply_path(parent_fd, intent["temporary"], path)
+            if desired is None:
+                applied.pop(path, None)
+            else:
+                applied[path] = desired
+            atomic_json(os.path.join(self.state_dir, "applied.json"), applied)
+            if journal:
+                self.retain_backup(path, old)
+            active["directory_intents"].pop(path, None)
+            self.save()
+        except BaseException:
+            if journal and journal.get("deletion_attempted") and not deletion_completed \
+                    and path_record(name, parent_fd) == old \
+                    and journal.get("deletion_target_fingerprint") == path_fingerprint(name, parent_fd):
+                journal["deletion_attempted"] = False
+                journal.pop("deletion_target_fingerprint", None)
+                self.save()
+            if not parent_is_current(self.source_repository, destination, parent_fd):
+                if published_identity is not None and path_lexists(name, parent_fd):
+                    current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (current_stat.st_dev, current_stat.st_ino) == published_identity:
+                        self.quarantine_apply_path(parent_fd, name, path)
+                if created_directory_identity is not None and path_lexists(name, parent_fd):
+                    current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (current_stat.st_dev, current_stat.st_ino) == created_directory_identity:
+                        self.quarantine_apply_path(parent_fd, name, path)
+                if moved_original and not path_lexists(name, parent_fd):
+                    if path_lexists(backup_name, parent_fd):
+                        rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                        if journal and journal.get("deletion_attempted") and desired is None \
+                                and path_record(name, parent_fd) == old:
+                            journal["deletion_attempted"] = False
+                            journal.pop("deletion_target_fingerprint", None)
+                            self.save()
+                    elif journal and journal.get("exchange") and path_lexists(temporary, parent_fd):
+                        rename_noreplace(temporary, name, parent_fd, parent_fd)
+                    elif journal and os.path.lexists(os.path.join(self.state_dir, journal["retained"])) \
+                            and path_record(os.path.join(self.state_dir, journal["retained"])) == old:
+                        os.link(os.path.join(self.state_dir, journal["retained"]), name,
+                                dst_dir_fd=parent_fd, follow_symlinks=False)
+            if exchange_attempted and journal and path_lexists(temporary, parent_fd):
+                if path_record(temporary, parent_fd) != old and path_record(name, parent_fd) == desired:
+                    self.quarantine_apply_path(parent_fd, temporary, path)
+                elif path_record(name, parent_fd) != old and not path_lexists(backup_name, parent_fd):
+                    rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
+            intent = active["directory_intents"].get(path)
+            if intent and path_lexists(intent["temporary"], parent_fd) \
+                    and not (intent.get("publication_attempted") and not path_lexists(name, parent_fd)):
+                self.quarantine_apply_path(parent_fd, intent["temporary"], path)
+            if prepared_identity is not None and path_lexists(temporary, parent_fd):
+                prepared_stat = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+                if (prepared_stat.st_dev, prepared_stat.st_ino) == prepared_identity \
+                        and not (journal.get("publication_attempted") and path_record(name, parent_fd) == old):
+                    self.quarantine_apply_path(parent_fd, temporary, path)
+            if original_in_backup and not path_lexists(name, parent_fd):
+                if path_lexists(backup_name, parent_fd):
+                    rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                    if journal and journal.get("deletion_attempted") and desired is None \
+                            and path_record(name, parent_fd) == old:
+                        journal["deletion_attempted"] = False
+                        journal.pop("deletion_target_fingerprint", None)
+                        self.save()
+                elif journal and os.path.lexists(os.path.join(self.state_dir, journal["retained"])) \
+                        and path_record(os.path.join(self.state_dir, journal["retained"])) == old:
+                    os.link(os.path.join(self.state_dir, journal["retained"]), name,
+                            dst_dir_fd=parent_fd, follow_symlinks=False)
+            raise
+        finally:
+            os.close(parent_fd)
+
+    def recover_apply_journal(self, applied):
+        active = self.state["active_attempt"]
+        for path, journal in active["apply_backups"].items():
+            destination = os.path.join(self.source_repository, path)
+            parent_fd, name = open_parent(self.source_repository, destination)
+            try:
+                backup_name = os.path.basename(journal["source"])
+                temporary = backup_name + ".new"
+                desired = active["accepted_records"].get(path)
+                if journal.get("deletion_attempted") and desired is None \
+                        and not path_lexists(backup_name, parent_fd) and path_record(name, parent_fd) == journal.get("old") \
+                        and journal.get("deletion_target_fingerprint") is not None:
+                    if path_fingerprint(name, parent_fd) == journal["deletion_target_fingerprint"]:
+                        journal["deletion_attempted"] = False
+                        journal.pop("deletion_target_fingerprint", None)
+                        self.save()
+                if journal.get("old") is None and journal.get("publication_attempted") \
+                        and not path_lexists(name, parent_fd):
+                    if path_lexists(temporary, parent_fd):
+                        journal["publication_attempted"] = False
+                        self.save()
+                    else:
+                        raise DeliveryError(f"published new file is missing after interruption; owner deletion is preserved: {path}")
+                exchange_confirmed = path_identity(name, parent_fd) == journal.get("exchange_prepared_identity") is not None \
+                    and path_identity(temporary, parent_fd) == journal.get("exchange_target_identity") is not None
+                if journal.get("exchange") and journal.get("publication_attempted") and not exchange_confirmed \
+                        and path_record(name, parent_fd) == journal.get("old") and path_record(temporary, parent_fd) == desired:
+                    journal["publication_attempted"] = False
+                    self.save()
+                if path_lexists(temporary, parent_fd):
+                    if journal.get("exchange") and exchange_confirmed \
+                            and path_record(temporary, parent_fd) != journal.get("old"):
+                        self.quarantine_apply_path(parent_fd, temporary, path)
+                        raise DeliveryError(f"owner content changed after exchange; both versions are preserved, "
+                                            f"and the current target was not replaced: {path}")
+                    elif journal.get("exchange") and not path_lexists(backup_name, parent_fd) \
+                            and (not path_lexists(name, parent_fd) or path_record(name, parent_fd) == desired):
+                        rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
+                    else:
+                        self.quarantine_apply_path(parent_fd, temporary, path)
+                retained = os.path.join(self.state_dir, journal["retained"])
+                if not path_lexists(backup_name, parent_fd) and os.path.lexists(retained):
+                    continue
+                if applied.get(path) != desired and not path_lexists(name, parent_fd):
+                    if not path_lexists(backup_name, parent_fd):
+                        continue
+                    backup_record = path_record(backup_name, parent_fd)
+                    if journal.get("exchange") or (desired is None and backup_record == journal.get("old")):
+                        continue
+                    rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                    if backup_record != journal.get("old"):
+                        raise DeliveryError(f"newer owner content was restored from the apply backup; "
+                                            f"accepted changes were not applied: {path}")
+            finally:
+                os.close(parent_fd)
+        for path, intent in active["directory_intents"].items():
+            destination = os.path.join(self.source_repository, path)
+            parent_fd, name = open_parent(self.source_repository, destination)
+            try:
+                if intent.get("publication_attempted") and not path_lexists(name, parent_fd):
+                    if path_lexists(intent["temporary"], parent_fd):
+                        intent["publication_attempted"] = False
+                        self.save()
+                    else:
+                        raise DeliveryError(f"published new directory is missing after interruption; "
+                                            f"owner deletion is preserved: {path}")
+                elif path_lexists(intent["temporary"], parent_fd):
+                    self.quarantine_apply_path(parent_fd, intent["temporary"], path)
+            finally:
+                os.close(parent_fd)
+
+    def apply_accepted(self, evidence_hash):
+        self.guard_secret_files("apply")
+        active = self.state["active_attempt"]
+        active.setdefault("apply_backups", {})
+        active.setdefault("retained_backups", {})
+        active.setdefault("directory_intents", {})
+        applied = load_json(os.path.join(self.state_dir, "applied.json"))
+        self.recover_apply_journal(applied)
+        current = snapshot_tree(self.repository)
+        current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
+        if current_hash != evidence_hash:
+            raise DeliveryError("accepted workspace changed after evidence verification; nothing was applied")
+        self.remaining_seconds()
+        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        self.guard_git()
+        saved = load_json(os.path.join(self.state_dir, "preflight.json"))
+        expected_git = {key: saved[key] for key in GIT_STATE_KEYS}
+        if git_state(self.source_repository) != expected_git:
+            raise DeliveryError("original repository Git state changed before accepted changes could be applied")
+        for path, journal in list(active["apply_backups"].items()):
+            desired = current.get(path)
+            destination = os.path.join(self.source_repository, path)
+            if applied.get(path) == desired and path_record(destination) == desired:
+                self.retain_backup(path, journal.get("old"))
+            elif applied.get(path) == desired:
+                raise DeliveryError(f"journaled path no longer matches its accepted version: {path}")
+            elif journal.get("old") is None and journal.get("publication_attempted") \
+                    and path_record(destination) == desired:
+                applied[path] = desired
+                atomic_json(os.path.join(self.state_dir, "applied.json"), applied)
+                self.retain_backup(path, None)
+            elif not os.path.lexists(os.path.join(self.source_repository, journal["source"])) \
+                    and os.path.lexists(os.path.join(self.state_dir, journal["retained"])):
+                if path_record(destination) != desired:
+                    raise DeliveryError(f"owner changed a retained journaled path after publication: {path}")
+                if desired is None:
+                    applied.pop(path, None)
+                else:
+                    applied[path] = desired
+                atomic_json(os.path.join(self.state_dir, "applied.json"), applied)
+                self.retain_backup(path, journal.get("old"))
+        self.save()
+        paths = changed_paths(applied, current)
+        for path in paths:
+            old = applied.get(path)
+            desired = current.get(path)
+            if desired is not None and desired["type"] not in ("file", "dir"):
+                raise DeliveryError(f"only regular files and new directories can be applied: {path}")
+            if desired is not None and desired["type"] == "dir" and old is not None:
+                raise DeliveryError(f"replacement by a directory is not supported: {path}")
+            if old is not None and old["type"] == "dir":
+                raise DeliveryError(f"deleting or replacing an existing directory is not supported: {path}")
+        raw_original = snapshot_tree(self.source_repository)
+        for journal in active["apply_backups"].values():
+            raw_original.pop(journal["source"], None)
+            raw_original.pop(journal["source"] + ".new", None)
+        for path, intent in active["directory_intents"].items():
+            raw_original.pop(os.path.join(os.path.dirname(path), intent["temporary"]), None)
+        for path in paths:
+            if path not in active["apply_backups"] \
+                    and raw_original.get(path) not in (applied.get(path), current.get(path)):
+                raise DeliveryError(f"original target changed before apply; nothing was written for it: {path}")
+        for path in paths:
+            raw_original = snapshot_tree(self.source_repository)
+            original = dict(raw_original)
+            for journal in active["apply_backups"].values():
+                original.pop(journal["source"], None)
+                original.pop(journal["source"] + ".new", None)
+            for intent_path, intent in active["directory_intents"].items():
+                original.pop(os.path.join(os.path.dirname(intent_path), intent["temporary"]), None)
+            for other in set(original) | set(applied) | set(current):
+                if other not in paths and original.get(other) != applied.get(other):
+                    raise DeliveryError(f"original worktree changed during the run: {other}")
+            self.remaining_seconds()
+            self.guard_secret_files("apply")
+            self.apply_path(path, current, applied, original)
+        if active["apply_backups"]:
+            raise DeliveryError("apply journal still contains backups")
+        self.guard_secret_files("apply")
+        if snapshot_tree(self.source_repository) != current:
+            raise DeliveryError("applied worktree does not match the accepted isolated snapshot")
+        if git_state(self.source_repository) != expected_git:
+            raise DeliveryError("original repository Git state changed during apply; inspect the applied paths and owner changes")
+        self.remaining_seconds()
+        self.event("accepted_changes_applied", checkpoint=self.state["current_checkpoint"])
+
+    def template(self, name):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", name)
+        with open(path, encoding="utf-8") as stream:
+            return stream.read()
+
+    def validate_controller_response(self, response, phase):
+        action = response.get("action")
+        expected = {"execute", "needs_authorization"} if phase == "plan" else {"accept", "reject", "fail", "needs_authorization"}
+        if not isinstance(action, str) or action not in expected:
+            raise DeliveryError(f"controller action {action!r} is invalid for phase {phase}")
+        if action == "execute":
+            if not isinstance(response.get("checkpoint"), str) or not response["checkpoint"].strip() \
+                    or not isinstance(response.get("instruction"), str) or not response["instruction"].strip():
+                raise DeliveryError("execute response needs non-empty checkpoint and instruction")
+            if not isinstance(response.get("final"), bool) \
+                    or not isinstance(response.get("checks"), list) or not response["checks"] \
+                    or not isinstance(response.get("artifacts"), list):
+                raise DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
+            if not all(isinstance(item, str) for item in response["checks"] + response["artifacts"]):
+                raise DeliveryError("stage checks/artifacts must contain strings")
+            check_ids = {check["id"] for check in self.contract["definition_of_done"]["checks"]}
+            artifacts = set(self.contract["definition_of_done"].get("artifacts", []))
+            if len(set(response["checks"])) != len(response["checks"]) or not set(response["checks"]) <= check_ids \
+                    or not set(response["artifacts"]) <= artifacts:
+                raise DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
+            if response["final"] and (set(response["checks"]) != check_ids or set(response["artifacts"]) != artifacts):
+                raise DeliveryError("a final stage must select every definition-of-done check and artifact")
+            supplied = response.get("required_changes")
+            manifest = []
+            if supplied is not None:
+                if not isinstance(supplied, list) or not supplied:
+                    raise DeliveryError("required_changes, when supplied, must be a non-empty list")
+                paths = set()
+                for item in supplied:
+                    if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                        raise DeliveryError("each required_changes item needs a path")
+                    path = item["path"]
+                    try:
+                        validate_repository_path(path, "required_changes path")
+                    except ContractError as exc:
+                        raise DeliveryError(f"required_changes path is invalid: {path}") from exc
+                    if secret_file_path(path) or not allowed(path, self.contract["allowed_writes"]):
+                        raise DeliveryError(f"required_changes path is secret or outside allowed_writes: {path}")
+                    if path in paths or self.baseline.get(path, {}).get("type") in ("dir", "dirlink", "link"):
+                        raise DeliveryError(f"required_changes path is duplicated or not a regular-file path: {path}")
+                    paths.add(path)
+                    must_change = item.get("must_change", True)
+                    required_strings = item.get("required_strings", [])
+                    forbidden_strings = item.get("forbidden_strings", [])
+                    if type(must_change) is not bool or not isinstance(required_strings, list) \
+                            or not isinstance(forbidden_strings, list) \
+                            or any(not isinstance(value, str) or not value for value in required_strings + forbidden_strings) \
+                            or ("required_strings" in item and not required_strings) \
+                            or set(required_strings) & set(forbidden_strings) \
+                            or (not must_change and not required_strings and not forbidden_strings):
+                        raise DeliveryError(f"required_changes item is empty or contradictory: {path}")
+                    manifest.append({"path": path, "must_change": must_change,
+                                     "required_strings": required_strings, "forbidden_strings": forbidden_strings})
+            if supplied is not None:
+                response["required_changes"] = manifest
+            self.state["planned_required_changes"] = manifest
+        if action == "reject" and (not isinstance(response.get("correction"), str) or not response["correction"].strip()):
+            raise DeliveryError("reject response needs a precise non-empty correction")
+        if action == "fail" and (not isinstance(response.get("reason"), str) or not response["reason"].strip()):
+            raise DeliveryError("fail response needs a non-empty reason")
+        if action == "accept" and not isinstance(response.get("done"), bool):
+            raise DeliveryError("accept response needs boolean done")
+        if action == "needs_authorization" \
+                and (not isinstance(response.get("required_action"), str) or not response["required_action"].strip()):
+            raise DeliveryError("needs_authorization response needs the exact required_action")
+
+    def guard_controller_interruptions(self):
+        for intent in self.state.setdefault("controller_intents", []):
+            if self.retry_allowed(intent["directory"]):
+                continue
+            if not os.path.isfile(os.path.join(self.state_dir, intent["directory"], "process.json")):
+                raise DeliveryError("a previous controller exit status is unknown after interruption; "
+                                    "owner reconciliation is required and no new external call will be made")
+        turns = os.path.join(self.state_dir, "turns")
+        if not os.path.exists(turns):
+            return
+        with os.scandir(turns) as entries:
+            for entry in entries:
+                if entry.name.startswith("controller-") and entry.is_dir(follow_symlinks=False) \
+                        and os.path.lexists(os.path.join(entry.path, "started")) \
+                        and not self.retry_allowed(entry.path) \
+                        and not os.path.isfile(os.path.join(entry.path, "process.json")):
+                    raise DeliveryError("a previous controller exit status is unknown after interruption; "
+                                        "owner reconciliation is required and no new external call will be made")
+
+    def controller_turn(self, phase, evidence=None, evidence_sha256=None):
+        self.guard_controller_interruptions()
+        number = self.state["controller_turns"] + 1
+        directory = os.path.join(self.state_dir, "turns", f"controller-{number:04d}")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        binding = self.controller_binding(phase, evidence_sha256)
+        atomic_json(os.path.join(directory, "request.json"), binding)
+        details = {"phase": phase, "checkpoint": self.state["current_checkpoint"],
+                   "checkpoints": self.state["checkpoints"]}
+        if evidence is not None:
+            details["evidence"] = evidence
+        prompt = render(self.template("controller.md"), {
+            "contract": json_text(self.role_contract()), "state_dir": self.state_dir,
+            "phase": phase, "context": json_text(details),
+        })
+        prompt = redact_text(prompt)
+        prompt_path = os.path.join(directory, "prompt.txt")
+        secure_write(prompt_path, prompt)
+        controller = self.contract["controller"]
+        command = list(controller["command"])
+        if self.state["controller_session_id"]:
+            command += ["-S", self.state["controller_session_id"]]
+        else:
+            profile_path = os.path.join(self.state_dir, "controller-agent.md")
+            secure_write(profile_path, "---\nname: supervised-delivery-read-only\n"
+                         "description: Read-only evidence controller\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                         "disallowedTools:\n  - Shell\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
+                         "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only the supplied evidence and repository.\n")
+            command += ["--agent-file", profile_path]
+        command += ["-p", prompt_argument(prompt, prompt_path, "Kimi controller"),
+                    "--output-format", "stream-json", "--add-dir", self.state_dir,
+                    "--model", controller["model"]]
+        intent = self.admit_call("controller", "", directory, command, binding)
+        self.state.setdefault("controller_intents", []).append(
+            {"number": number, "intent_id": intent["intent_id"],
+             "directory": relative_path(directory, self.state_dir), "binding": binding})
+        self.state["status"] = "running"
+        self.save()
+        before = snapshot_tree(self.repository)
+        self.begin_read_only("controller", before)
+
+        def mark_started():
+            intent["status"] = "started"
+            self.save()
+
+        result = run_process(command, self.repository, os.path.join(directory, "stdout.jsonl"),
+                             os.path.join(directory, "stderr.log"), self.remaining_seconds(),
+                             lock_fd=self.repository_lock.stream.fileno(), on_start=mark_started,
+                             start_marker=os.path.join(directory, "started"), home=controller["home"])
+        result.update({"argv": command, "cwd": self.repository, "stdout": relative_path(directory, self.state_dir) + "/stdout.jsonl",
+                       "stderr": relative_path(directory, self.state_dir) + "/stderr.log"})
+        result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.jsonl"))
+        result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+        atomic_json(os.path.join(directory, "process.json"), result)
+        self.guard_unchanged(before, "controller")
+        self.end_read_only()
+        if result["exit_code"] == 127:
+            raise DeliveryError(f"Kimi controller CLI could not start; see {directory}")
+        try:
+            with open(os.path.join(directory, "stdout.jsonl"), "rb") as stream:
+                stdout_bytes = stream.read()
+            if hashlib.sha256(stdout_bytes).hexdigest() != result["stdout_sha256"]:
+                raise DeliveryError("Kimi stdout changed after its process record; the decision is discarded")
+            session_id, response = parse_kimi_bytes(stdout_bytes)
+            identity, usage = verify_kimi_session(session_id, controller)
+            result["controller_identity"] = identity
+            result["usage"] = usage
+            atomic_json(os.path.join(directory, "process.json"), result)
+            self.complete_intent(intent, result)
+        except DeliveryError as exc:
+            if result["timed_out"]:
+                raise DeliveryError(f"Kimi controller timed out without a resumable response; see {directory}") from exc
+            raise
+        response = redact_value(response)
+        if self.state["controller_session_id"] and session_id != self.state["controller_session_id"]:
+            raise DeliveryError("Kimi resumed a different controller session")
+        self.state["controller_session_id"] = session_id
+        if result["exit_code"] != 0:
+            raise DeliveryError(f"Kimi controller CLI failed with exit {result['exit_code']}; see {directory}")
+        self.validate_controller_response(response, phase)
+        if self.controller_binding(phase) != binding:
+            raise DeliveryError("controller input evidence changed during the turn; its decision was not saved")
+        atomic_json(os.path.join(directory, "decision.json"), {"session_id": session_id, "response": response})
+        self.state["pending_controller_decision"] = {"binding": binding, "response": response}
+        self.event("controller_decision", phase=phase, action=response["action"], log=relative_path(directory, self.state_dir))
+        self.save()
+        return response
+
+    def controller_binding(self, phase, evidence_sha256=None):
+        active = self.state["active_attempt"]
+        evidence_path = os.path.join(self.state_dir, self.state["current_evidence"]) \
+            if phase == "evaluate" else None
+        return {"phase": phase, "checkpoint": self.state["current_checkpoint"],
+                "attempt": active["number"] if active else None,
+                "evidence": self.state.get("current_evidence") if phase == "evaluate" else None,
+                "evidence_sha256": (evidence_sha256 or sha256_file(evidence_path)) if evidence_path else None}
+
+    def verified_saved_controller_decision(self, directory, phase):
+        saved_decision = load_json(os.path.join(directory, "decision.json"))
+        session_id = saved_decision.get("session_id") if isinstance(saved_decision, dict) else None
+        response = saved_decision.get("response") if isinstance(saved_decision, dict) else None
+        if not valid_id(session_id, "kimi") or not isinstance(response, dict):
+            raise DeliveryError("saved controller decision needs a session ID and JSON object response")
+        process = load_json(os.path.join(directory, "process.json"))
+        stdout_path = os.path.join(directory, "stdout.jsonl")
+        with open(stdout_path, "rb") as stream:
+            stdout_bytes = stream.read()
+        if process.get("exit_code") != 0 or not isinstance(process.get("stdout_sha256"), str) \
+                or not isinstance(process.get("stderr_sha256"), str) \
+                or hashlib.sha256(stdout_bytes).hexdigest() != process["stdout_sha256"] \
+                or sha256_file(os.path.join(directory, "stderr.log")) != process["stderr_sha256"]:
+            raise DeliveryError("saved controller process or logs are invalid for its decision")
+        recorded_session, recorded_response = parse_kimi_bytes(stdout_bytes)
+        recorded_response = redact_value(recorded_response)
+        self.validate_controller_response(recorded_response, phase)
+        if recorded_session != session_id or recorded_response != response:
+            raise DeliveryError("saved controller decision does not match its hashed process output")
+        identity, usage = verify_kimi_session(session_id, self.contract["controller"])
+        if process.get("controller_identity", {}).get("identity_sha256") != identity["identity_sha256"] \
+                or process.get("usage") != usage:
+            raise DeliveryError("saved controller identity or usage changed after its decision")
+        return session_id, response
+
+    def controller_decision(self, phase, evidence=None, evidence_sha256=None):
+        binding = self.controller_binding(phase, evidence_sha256)
+        pending = self.state.get("pending_controller_decision")
+        if pending is None:
+            intent = next((item for item in reversed(self.state.setdefault("controller_intents", []))
+                           if item.get("binding") == binding and not self.retry_allowed(item["directory"])), None)
+            if intent is not None:
+                directory = os.path.join(self.state_dir, intent["directory"])
+                request_path = os.path.join(directory, "request.json")
+                if os.path.isfile(request_path) and load_json(request_path) != binding:
+                    raise DeliveryError("saved controller request does not match its pre-start intent")
+                decision_path = os.path.join(directory, "decision.json")
+                if os.path.isfile(decision_path):
+                    session_id, response = self.verified_saved_controller_decision(directory, phase)
+                else:
+                    process_path = os.path.join(directory, "process.json")
+                    stdout_path = os.path.join(directory, "stdout.jsonl")
+                    if os.path.isfile(process_path):
+                        process = load_json(process_path)
+                        with open(stdout_path, "rb") as stream:
+                            stdout_bytes = stream.read()
+                        if process.get("exit_code") != 0:
+                            raise DeliveryError("saved controller process failed without a decision; inspect its logs")
+                        if not isinstance(process.get("stdout_sha256"), str) \
+                                or not isinstance(process.get("stderr_sha256"), str) \
+                                or hashlib.sha256(stdout_bytes).hexdigest() != process["stdout_sha256"] \
+                                or sha256_file(os.path.join(directory, "stderr.log")) != process["stderr_sha256"]:
+                            raise DeliveryError("saved controller output changed after interruption; its decision is not recovered")
+                    else:
+                        raise DeliveryError("controller exit status is unknown after interruption; "
+                                            "owner reconciliation is required and the external call will not be repeated")
+                    session_id, response = parse_kimi_bytes(stdout_bytes)
+                    identity, usage = verify_kimi_session(session_id, self.contract["controller"])
+                    if "controller_identity" not in process and "usage" not in process:
+                        process["controller_identity"] = identity
+                        process["usage"] = usage
+                        atomic_json(process_path, process)
+                        durable_intent = self.intent_for(directory)
+                        if durable_intent is None:
+                            raise DeliveryError("saved controller process has no durable intent")
+                        self.complete_intent(durable_intent, process, save=False)
+                    elif process.get("controller_identity", {}).get("identity_sha256") != identity["identity_sha256"] \
+                            or process.get("usage") != usage:
+                        raise DeliveryError("saved controller identity or usage changed during recovery")
+                    response = redact_value(response)
+                    self.validate_controller_response(response, phase)
+                    atomic_json(decision_path, {"session_id": session_id, "response": response})
+                if self.state["controller_session_id"] and session_id != self.state["controller_session_id"]:
+                    raise DeliveryError("saved controller decision belongs to a different session")
+                self.state["controller_session_id"] = session_id
+                self.state["pending_controller_decision"] = {"binding": binding, "response": response}
+                self.save()
+                return response
+            return self.controller_turn(phase, evidence, evidence_sha256)
+        if pending.get("binding") != binding or not isinstance(pending.get("response"), dict):
+            raise DeliveryError("saved controller decision does not match the current checkpoint and evidence")
+        directory = os.path.join(self.state_dir, "turns", f"controller-{self.state['controller_turns']:04d}")
+        request_path = os.path.join(directory, "request.json")
+        if os.path.isfile(request_path) and load_json(request_path) != binding:
+            raise DeliveryError("pending controller decision does not match its saved request")
+        session_id, response = self.verified_saved_controller_decision(directory, phase)
+        if response != pending["response"] or session_id != self.state["controller_session_id"]:
+            raise DeliveryError("pending controller decision does not match its hashed process output")
+        return response
+
+    def executor_turn(self, checkpoint, instruction, correction):
+        attempt_number = len(checkpoint["attempts"]) + 1
+        attempt_dir = os.path.join("checkpoints", f"{checkpoint['number']:04d}", f"attempt-{attempt_number:02d}")
+        directory = os.path.join(self.state_dir, attempt_dir, f"executor-turn-{self.state['executor_turns'] + 1:04d}")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        manifest = checkpoint.get("required_changes")
+        if manifest is None:
+            manifest = self.state.pop("planned_required_changes", [])
+            checkpoint["required_changes"] = manifest
+        atomic_json(os.path.join(self.state_dir, attempt_dir, "required-changes.json"), manifest)
+        self.state["active_attempt"] = {
+            "number": attempt_number, "directory": attempt_dir, "required_changes": manifest,
+            "required_change_results": None, "required_change_failures": [],
+            "executor_log": relative_path(directory, self.state_dir),
+            "executor_stdout_sha256": None, "executor_stderr_sha256": None, "executor_process": None,
+            "executor_failure": "executor turn did not return", "checks": [], "artifacts": [], "reviews": [],
+            "evidence_revision": 0, "evidence": None, "evidence_sha256": None, "evidence_tree_sha256": None,
+            "apply_backups": {}, "retained_backups": {}, "directory_intents": {}, "check_rounds": 1,
+            "accepted_records": None,
+        }
+        prompt = render(self.template("executor.md"), {
+            "contract": json_text(self.role_contract()), "checkpoint": checkpoint["name"],
+            "instruction": instruction, "correction": correction or "None.",
+        })
+        prompt = redact_text(prompt)
+        prompt_path = os.path.join(directory, "prompt.txt")
+        secure_write(prompt_path, prompt)
+        executor = self.contract["executor"]
+        command = list(executor["command"])
+        resumed = self.state["executor_started"]
+        if resumed:
+            if not self.state["executor_session_id"]:
+                raise DeliveryError("cannot resume Codex before its assigned thread ID was persisted")
+            command += ["resume", self.state["executor_session_id"]]
+        command += ["--model", executor["model"], "-c", f'model_reasoning_effort="{executor["effort"]}"',
+                    "-c", f'model_provider="{executor["provider"]}"',
+                    "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
+                    "--strict-config"]
+        if resumed:
+            command += ["-c", 'sandbox_mode="workspace-write"']
+        else:
+            command += ["--sandbox", "workspace-write", "-C", self.repository, "--color", "never"]
+        last_message = os.path.join(directory, "last-message.txt")
+        output_path = os.path.join(directory, "last-message.fifo")
+        command += ["--json", "--output-last-message", output_path, "-"]
+        binding = {"checkpoint": checkpoint["number"], "attempt": attempt_number,
+                   "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+        intent = self.admit_call("executor", "", directory, command, binding)
+        self.state["status"] = "running"
+        self.save()
+
+        def mark_started():
+            self.state["executor_started"] = True
+            intent["status"] = "started"
+            self.save()
+
+        with FileLock(os.path.join(self.state_dir, "executor.lock")):
+            result = run_process(command, self.repository, os.path.join(directory, "stdout.json"),
+                                 os.path.join(directory, "stderr.log"), self.remaining_seconds(), stdin_text=prompt,
+                                 lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
+                                 start_marker=os.path.join(directory, "started"), home=executor["home"])
+        message = redact_malformed_text(result.pop("aux_output").decode("utf-8", errors="replace"))
+        secure_write(last_message, message)
+        result.update({"argv": command, "cwd": self.repository, "stdout": relative_path(directory, self.state_dir) + "/stdout.json",
+                       "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
+                       "last_message": relative_path(last_message, self.state_dir)})
+        result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.json"))
+        result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+        result["last_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        atomic_json(os.path.join(directory, "process.json"), result)
+        self.complete_executor_turn(checkpoint, directory, result)
+
+    def complete_executor_turn(self, checkpoint, directory, result):
+        expected_stdout = relative_path(directory, self.state_dir) + "/stdout.json"
+        expected_stderr = relative_path(directory, self.state_dir) + "/stderr.log"
+        if result.get("cwd") != self.repository or result.get("stdout") != expected_stdout \
+                or result.get("stderr") != expected_stderr or not isinstance(result.get("argv"), list):
+            raise DeliveryError("saved executor process does not match the active attempt")
+        self.guard_secret_files("executor")
+        if not isinstance(result.get("stdout_sha256"), str) or not isinstance(result.get("stderr_sha256"), str) \
+                or sha256_file(os.path.join(directory, "stdout.json")) != result["stdout_sha256"] \
+                or sha256_file(os.path.join(directory, "stderr.log")) != result["stderr_sha256"]:
+            raise DeliveryError("executor output changed after its process record; refusing to recover it")
+        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        self.guard_git()
+        active = self.state["active_attempt"]
+        required_results = evaluate_required_changes(active["required_changes"], self.baseline, self.repository)
+        active["required_change_results"] = required_results
+        active["required_change_failures"] = [item["path"] + ": " + item["reason"] for item in required_results if not item["pass"]]
+        result["required_changes"] = required_results
+        result["required_changes_ok"] = not active["required_change_failures"]
+        if result["exit_code"] == 127:
+            raise DeliveryError(f"Codex executor CLI could not start; see {directory}")
+        failure = None
+        if result["timed_out"]:
+            failure = "Codex executor timed out; evidence covers the actual partial workspace"
+        else:
+            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
+                stdout_bytes = stream.read()
+            if hashlib.sha256(stdout_bytes).hexdigest() != result["stdout_sha256"]:
+                raise DeliveryError("executor stdout changed before its result was interpreted")
+            try:
+                with open(os.path.join(directory, "last-message.txt"), "rb") as stream:
+                    message_bytes = stream.read()
+            except OSError as exc:
+                raise DeliveryError("Codex last-message file is unreadable") from exc
+            if hashlib.sha256(message_bytes).hexdigest() != result.get("last_message_sha256"):
+                raise DeliveryError("Codex last-message changed after its process record; refusing to recover it")
+            session_id, response = parse_codex_bytes(stdout_bytes, message_bytes)
+            if self.state["executor_session_id"] and session_id != self.state["executor_session_id"]:
+                raise DeliveryError("Codex resumed a different executor thread")
+            self.state["executor_session_id"] = session_id
+            result["executor_response"] = redact_value(response)
+            result["usage"] = response.get("usage")
+            result["rollout_identity"] = verify_codex_rollout(session_id, self.contract["executor"], self.repository)
+            if result["exit_code"] != 0:
+                failure = f"Codex CLI exited {result['exit_code']}"
+            if response["is_error"]:
+                failure = (failure + "; " if failure else "") + "Codex stream contains turn.failed/error"
+            if failure is None and not response["completed"]:
+                failure = "Codex stream needs exactly one turn.completed event"
+            if failure is None and result["rollout_identity"]["status"] != "verified":
+                failure = "Codex rollout identity could not be verified"
+        active["executor_stdout_sha256"] = result["stdout_sha256"]
+        active["executor_stderr_sha256"] = result["stderr_sha256"]
+        active["executor_process"] = copy.deepcopy(result)
+        active["executor_failure"] = failure
+        atomic_json(os.path.join(directory, "process.json"), result)
+        intent = self.intent_for(directory)
+        if intent is not None:
+            self.complete_intent(intent, result, save=False)
+        self.state["phase"] = "checks"
+        self.save()
+        self.event("executor_turn", checkpoint=checkpoint["number"], attempt=active["number"],
+                   exit_code=result["exit_code"], resumed="resume" in result["argv"], changed_paths=changes,
+                   required_changes_ok=result["required_changes_ok"])
+
+    def invalidate_active_evidence(self):
+        active = self.state["active_attempt"]
+        self.state["pending_controller_decision"] = None
+        active["evidence_revision"] += 1
+        active["checks"] = []
+        active["artifacts"] = []
+        active["reviews"] = []
+        active["evidence"] = None
+        active["evidence_sha256"] = None
+        active["evidence_tree_sha256"] = None
+
+    def validate_saved_check(self, check_id, result, directory=None):
+        if not isinstance(result, dict) or result.get("id") != check_id \
+                or not isinstance(result.get("exit_code"), int) \
+                or not isinstance(result.get("stdout_sha256"), str) \
+                or not isinstance(result.get("stderr_sha256"), str):
+            raise DeliveryError(f"saved external check {check_id} result is invalid; "
+                                "owner reconciliation is required; refusing to repeat it")
+        if directory is None:
+            if not isinstance(result.get("stdout"), str):
+                raise DeliveryError(f"saved external check {check_id} result is invalid; "
+                                "owner reconciliation is required; refusing to repeat it")
+            directory = os.path.join(self.state_dir, os.path.dirname(result["stdout"]))
+        ensure_inside(directory, self.state_dir, "saved external check")
+        expected_stdout = relative_path(os.path.join(directory, "stdout.log"), self.state_dir)
+        expected_stderr = relative_path(os.path.join(directory, "stderr.log"), self.state_dir)
+        if result.get("stdout") != expected_stdout or result.get("stderr") != expected_stderr \
+                or optional_sha256_file(os.path.join(directory, "stdout.log")) != result["stdout_sha256"] \
+                or optional_sha256_file(os.path.join(directory, "stderr.log")) != result["stderr_sha256"]:
+            raise DeliveryError(f"saved external check {check_id} logs are missing or changed; refusing to repeat it")
+        process_path = os.path.join(directory, "process.json")
+        if not os.path.isfile(process_path) or load_json(process_path) != result:
+            raise DeliveryError(f"saved external check {check_id} process record is missing or changed; refusing to repeat it")
+
+    def checks_turn(self, checkpoint):
+        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        self.guard_git()
+        active = self.state["active_attempt"]
+        attempt_dir = os.path.join(self.state_dir, active["directory"])
+        external_ids = {check["id"] for check in self.contract["definition_of_done"]["checks"]
+                        if check.get("external_call", True)}
+        history = self.state.setdefault("check_history", [])
+        for saved in history:
+            if saved.get("id") in external_ids:
+                self.validate_saved_check(saved["id"], saved)
+        intents = self.state.setdefault("external_check_intents", [])
+        history_changed = False
+        for intent in intents:
+            if intent.get("id") not in external_ids or self.retry_allowed(intent["directory"]):
+                continue
+            directory = os.path.join(self.state_dir, intent["directory"])
+            ensure_inside(directory, self.state_dir, "external check intent")
+            expected_stdout = relative_path(os.path.join(directory, "stdout.log"), self.state_dir)
+            saved = next((item for item in history if item.get("stdout") == expected_stdout), None)
+            if saved is not None:
+                if any(saved.get(key) != intent[key] for key in ("id", "argv", "cwd", "round", "before_tree_sha256")):
+                    raise DeliveryError(f"saved external check {intent['id']} does not match its pre-start intent")
+                continue
+            process_path = os.path.join(directory, "process.json")
+            if not os.path.isfile(process_path):
+                raise DeliveryError(f"external check {intent['id']} has no saved result for its pre-start intent; "
+                                    "owner reconciliation is required; refusing to repeat it")
+            result = load_json(process_path)
+            self.validate_saved_check(intent["id"], result, directory)
+            if any(result.get(key) != intent[key] for key in ("id", "argv", "cwd", "round", "before_tree_sha256")):
+                raise DeliveryError(f"saved external check {intent['id']} does not match its pre-start intent")
+            history.append(copy.deepcopy(result))
+            history_changed = True
+        checks_directory = os.path.join(attempt_dir, "checks")
+        if os.path.isdir(checks_directory):
+            with os.scandir(checks_directory) as entries:
+                for entry in entries:
+                    check_id = entry.name.rsplit("-turn-", 1)[0]
+                    if check_id in external_ids and entry.is_dir(follow_symlinks=False) \
+                            and not self.retry_allowed(entry.path) and os.path.isfile(os.path.join(entry.path, "started")):
+                        process_path = os.path.join(entry.path, "process.json")
+                        if not os.path.isfile(process_path):
+                            raise DeliveryError(f"external check {check_id} was interrupted without a saved result; "
+                                                "owner reconciliation is required; refusing to repeat it")
+                        result = load_json(process_path)
+                        self.validate_saved_check(check_id, result, entry.path)
+                        if not any(saved.get("stdout") == result.get("stdout") for saved in history):
+                            history.append(copy.deepcopy(result))
+                            history_changed = True
+        if history_changed:
+            self.save()
+        if active["checks"]:
+            current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+            if current_hash != active["checks"][-1]["tree_sha256"]:
+                active["check_rounds"] += 1
+                if active["check_rounds"] > 2:
+                    raise DeliveryError("definition-of-done checks did not converge on one tree after two rounds")
+                self.invalidate_active_evidence()
+                active = self.state["active_attempt"]
+                self.event("check_evidence_invalidated", checkpoint=checkpoint["number"])
+                self.save()
+        completed = {result["id"] for result in active["checks"]}
+        selected = {check["id"]: check for check in self.contract["definition_of_done"]["checks"]}
+        for check_id in checkpoint["checks"]:
+            if check_id in completed:
+                continue
+            check = selected[check_id]
+            cwd = os.path.realpath(os.path.join(self.repository, check.get("cwd", ".")))
+            ensure_inside(cwd, self.repository, "check cwd")
+            if self.state["check_invocations"]:
+                previous_directory = os.path.join(attempt_dir, "checks",
+                                                  f"{check_id}-turn-{self.state['check_invocations']:04d}")
+                previous = os.path.join(previous_directory, "process.json")
+                if not os.path.isfile(previous) and check.get("external_call", True) \
+                        and not self.retry_allowed(previous_directory) \
+                        and os.path.isfile(os.path.join(previous_directory, "started")):
+                    raise DeliveryError(f"external check {check_id} was interrupted without a saved result; "
+                                        "owner reconciliation is required; refusing to repeat it")
+                if os.path.isfile(previous):
+                    result = load_json(previous)
+                    current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+                    if result.get("id") == check_id and result.get("argv") == check["command"] \
+                            and result.get("cwd") == cwd and result.get("tree_sha256") == current_hash \
+                            and result.get("round") == active["check_rounds"] \
+                            and isinstance(result.get("before_tree_sha256"), str) \
+                            and isinstance(result.get("stdout_sha256"), str) \
+                            and isinstance(result.get("stderr_sha256"), str) \
+                            and isinstance(result.get("exit_code"), int):
+                        active["checks"].append(result)
+                        self.save()
+                        continue
+            invocation = self.state["check_invocations"] + 1
+            directory = os.path.join(attempt_dir, "checks", f"{check_id}-turn-{invocation:04d}")
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            check_before_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+            binding = {"round": active["check_rounds"], "before_tree_sha256": check_before_hash, "cwd": cwd}
+            intent = self.admit_call("check", check_id, directory, check["command"], binding,
+                                     external=check.get("external_call", True))
+            if check.get("external_call", True):
+                intents.append({"id": check_id, "intent_id": intent["intent_id"],
+                                "directory": relative_path(directory, self.state_dir),
+                                "argv": check["command"], "cwd": cwd, "round": active["check_rounds"],
+                                "before_tree_sha256": check_before_hash})
+            self.save()
+
+            def mark_started():
+                intent["status"] = "started"
+                self.save()
+
+            check_home = os.path.join(self.state_dir, "check-home")
+            os.makedirs(check_home, mode=0o700, exist_ok=True)
+            result = run_process(check["command"], cwd, os.path.join(directory, "stdout.log"),
+                                 os.path.join(directory, "stderr.log"),
+                                 min(check.get("timeout_seconds", 300), self.remaining_seconds()),
+                                 lock_fd=self.repository_lock.stream.fileno(), on_start=mark_started,
+                                 start_marker=os.path.join(directory, "started"), home=check_home)
+            enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+            self.guard_git()
+            self.guard_secret_files(f"check {check_id}")
+            result.update({"id": check_id, "argv": check["command"], "cwd": cwd, "round": active["check_rounds"],
+                           "stdout": relative_path(directory, self.state_dir) + "/stdout.log",
+                           "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
+                           "before_tree_sha256": check_before_hash,
+                           "tree_sha256": hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()})
+            result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.log"))
+            result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+            if intent["paid"]:
+                result["usage"] = external_check_usage(os.path.join(directory, "stdout.log"))
+            atomic_json(os.path.join(directory, "process.json"), result)
+            self.complete_intent(intent, result, save=False)
+            active["checks"].append(result)
+            if check.get("external_call", True):
+                history.append(copy.deepcopy(result))
+            self.save()
+        artifacts = []
+        for path in checkpoint["artifacts"]:
+            absolute = os.path.realpath(os.path.join(self.repository, path))
+            ensure_inside(absolute, self.repository, "artifact")
+            item = {"path": path, "exists": os.path.isfile(absolute)}
+            if item["exists"]:
+                item["sha256"] = sha256_file(absolute)
+            artifacts.append(item)
+        active["artifacts"] = artifacts
+        final_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+        if any(result["before_tree_sha256"] != final_hash or result["tree_sha256"] != final_hash
+               for result in active["checks"]):
+            active["check_rounds"] += 1
+            if active["check_rounds"] > 2:
+                raise DeliveryError("definition-of-done checks changed the tree and did not converge after two rounds")
+            self.invalidate_active_evidence()
+            self.event("mixed_check_trees_invalidated", checkpoint=checkpoint["number"])
+            self.save()
+            return
+        active["evidence_tree_sha256"] = final_hash
+        if self.write_evidence(checkpoint) is None:
+            return
+        self.state["phase"] = "review" if self.base_ok(active) else "evaluate"
+        self.save()
+
+    def base_ok(self, active):
+        return isinstance(active.get("executor_process"), dict) and not active["executor_failure"] \
+            and (active["executor_process"].get("rollout_identity") or {}).get("status") == "verified" \
+            and not active.get("required_change_failures") \
+            and all(x["exit_code"] == 0 for x in active["checks"]) \
+            and all(x["exists"] for x in active["artifacts"])
+
+    def evidence_process(self, result):
+        item = copy.deepcopy(result)
+        for stream_name in ("stdout", "stderr"):
+            if item.get(stream_name):
+                digest_key = stream_name + "_sha256"
+                actual = sha256_file(os.path.join(self.state_dir, item[stream_name]))
+                if item.get(digest_key) is not None and item[digest_key] != actual:
+                    raise DeliveryError("a process log changed after its result was recorded")
+                item[digest_key] = actual
+        return item
+
+    def verify_evidence_logs(self, evidence):
+        references = [
+            (os.path.join(self.state_dir, evidence["executor_log"], "stdout.json"), evidence["executor_stdout_sha256"]),
+            (os.path.join(self.state_dir, evidence["executor_log"], "stderr.log"), evidence["executor_stderr_sha256"]),
+            (os.path.join(self.state_dir, evidence["executor_log"], "process.json"), evidence["executor_process_sha256"]),
+        ]
+        for item in evidence["checks"] + evidence["reviews"]:
+            for stream_name in ("stdout", "stderr"):
+                expected_key = stream_name + "_sha256"
+                if expected_key not in item:
+                    raise DeliveryError("published evidence lacks a process log hash")
+                references.append((os.path.join(self.state_dir, item[stream_name]), item[expected_key]))
+        for path, expected in references:
+            if optional_sha256_file(path) != expected:
+                raise DeliveryError(f"process log content changed after evidence publication: {relative_path(path, self.state_dir)}")
+
+    def verify_acceptance_identities(self, evidence):
+        rollout = evidence.get("rollout_identity") or {}
+        current = verify_codex_rollout(rollout.get("thread_id"), self.contract["executor"], self.repository)
+        if current.get("status") != "verified" or current.get("identity_sha256") != rollout.get("identity_sha256"):
+            raise DeliveryError("accepted executor rollout identity is missing or changed")
+        reviewers = {reviewer["id"]: reviewer for reviewer in self.contract["reviewers"]}
+        for review in evidence.get("reviews", []):
+            if review["id"] in reviewers:
+                self.verify_saved_reviewer_identity(review, reviewers[review["id"]])
+
+    def write_evidence(self, checkpoint):
+        active = self.state["active_attempt"]
+        current = snapshot_tree(self.repository)
+        current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
+        if current_hash != active["evidence_tree_sha256"]:
+            self.invalidate_active_evidence()
+            self.state["phase"] = "checks"
+            self.event("evidence_tree_changed_during_review", checkpoint=checkpoint["number"])
+            self.save()
+            return None
+        status, _ = git_status(self.repository)
+        changes = changed_paths(self.baseline, current)
+        revision = active["evidence_revision"] + 1
+        path = os.path.join(self.state_dir, active["directory"], f"evidence-{revision:02d}.json")
+        executor_process_path = os.path.join(self.state_dir, active["executor_log"], "process.json")
+        executor_stdout_hash = active["executor_stdout_sha256"]
+        executor_stderr_hash = active["executor_stderr_sha256"]
+        saved_executor_process = active["executor_process"]
+        if (saved_executor_process is not None) != os.path.isfile(executor_process_path):
+            raise DeliveryError("executor process record is missing or appeared after interruption recovery")
+        executor_process_hash = None
+        if saved_executor_process is not None:
+            with open(executor_process_path, "rb") as stream:
+                executor_process_bytes = stream.read()
+            executor_process_hash = hashlib.sha256(executor_process_bytes).hexdigest()
+            try:
+                executor_process = json.loads(executor_process_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise DeliveryError("executor process record is not valid UTF-8 JSON") from exc
+            if executor_process != saved_executor_process:
+                raise DeliveryError("executor process record changed after its completion")
+        if optional_sha256_file(os.path.join(self.state_dir, active["executor_log"], "stdout.json")) \
+                != executor_stdout_hash \
+                or optional_sha256_file(os.path.join(self.state_dir, active["executor_log"], "stderr.log")) \
+                != executor_stderr_hash:
+            raise DeliveryError("executor logs changed after interruption recovery")
+        required_results = evaluate_required_changes(
+            active.get("required_changes", checkpoint.get("required_changes", [])), self.baseline, self.repository)
+        active["required_change_results"] = required_results
+        active["required_change_failures"] = [
+            item["path"] + ": " + item["reason"] for item in required_results if not item["pass"]]
+        evidence = {
+            "checkpoint": checkpoint["number"], "attempt": active["number"],
+            "executor_failure": active["executor_failure"], "executor_log": active["executor_log"],
+            "executor_stdout_sha256": executor_stdout_hash,
+            "executor_stderr_sha256": executor_stderr_hash,
+            "executor_process_sha256": executor_process_hash,
+            "required_changes": required_results,
+            "rollout_identity": (active.get("executor_process") or {}).get("rollout_identity"),
+            "checks": [self.evidence_process(item) for item in active["checks"]],
+            "artifacts": active["artifacts"], "reviews": [self.evidence_process(item) for item in active["reviews"]],
+            "git_status": status, "git_state": git_state(self.repository),
+            "tree_sha256": active["evidence_tree_sha256"],
+            "changed_paths": [{"path": path, "before": self.baseline.get(path), "after": current.get(path)} for path in changes],
+            "diff_stat": git_output(self.repository, ["diff", "--stat", "HEAD"]),
+            "diff_numstat": git_output(self.repository, ["diff", "--numstat", "HEAD"]),
+        }
+        evidence["failures"] = ([active["executor_failure"]] if active["executor_failure"] else []) \
+            + list(active.get("required_change_failures", [])) \
+            + [f"check {x['id']} exited {x['exit_code']}" for x in active["checks"] if x["exit_code"] != 0] \
+            + [f"artifact missing: {x['path']}" for x in active["artifacts"] if not x["exists"]]
+        for review in active["reviews"]:
+            if review["exit_code"] != 0:
+                evidence["failures"].append(f"reviewer {review['id']} exited {review['exit_code']}")
+            if review["verdict_error"]:
+                evidence["failures"].append(f"reviewer {review['id']} verdict invalid: {review['verdict_error']}")
+            elif review["verdict"]["verdict"] == "reject":
+                evidence["failures"].append(f"reviewer {review['id']} rejected: {review['verdict']['summary']}")
+        evidence["deterministic_ok"] = self.base_ok(active) \
+            and len(active["reviews"]) == len(self.contract["reviewers"]) \
+            and all(x["exit_code"] == 0 and not x["verdict_error"] and x["verdict"]["verdict"] == "pass"
+                    for x in active["reviews"])
+        base_hash = hashlib.sha256(json_text(self.reviewer_evidence(evidence)).encode("utf-8")).hexdigest()
+        for review in active["reviews"]:
+            if review["verdict"] is not None and review["verdict"].get("evidence_sha256") != base_hash:
+                raise DeliveryError("evidence content or log hashes changed after an independent review")
+        if (evidence.get("rollout_identity") or {}).get("status") == "verified":
+            self.verify_acceptance_identities(evidence)
+        evidence_text = json_text(evidence)
+        if len(evidence_text.encode("utf-8")) > MAX_EVIDENCE_BYTES:
+            raise DeliveryError("persisted evidence exceeds its size limit")
+        atomic_write_noreplace(path, evidence_text)
+        active["evidence"] = relative_path(path, self.state_dir)
+        active["evidence_revision"] = revision
+        active["evidence_sha256"] = hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()
+        self.state["current_evidence"] = active["evidence"]
+        return evidence
+
+    def reviewer_evidence(self, evidence):
+        base = copy.deepcopy(evidence)
+        base["reviews"] = []
+        base["failures"] = ([base["executor_failure"]] if base["executor_failure"] else []) \
+            + [item["path"] + ": " + item["reason"] for item in base.get("required_changes", []) if not item["pass"]] \
+            + [f"check {item['id']} exited {item['exit_code']}" for item in base["checks"] if item["exit_code"] != 0] \
+            + [f"artifact missing: {item['path']}" for item in base["artifacts"] if not item["exists"]]
+        base["deterministic_ok"] = False
+        return base
+
+    def guard_reviewer_interruptions(self, reviewer_id):
+        for intent in self.state.setdefault("reviewer_intents", []):
+            if intent.get("id") == reviewer_id and not self.retry_allowed(intent["directory"]) \
+                    and not os.path.isfile(os.path.join(self.state_dir, intent["directory"], "process.json")):
+                raise DeliveryError(f"reviewer {reviewer_id} exit status is unknown after interruption; "
+                                    "owner reconciliation is required and the external call will not be repeated: "
+                                    + intent["directory"])
+        checkpoints_directory = os.path.join(self.state_dir, "checkpoints")
+        for saved_directory, _, files in os.walk(checkpoints_directory, followlinks=False, onerror=raise_walk_error):
+            if os.path.basename(os.path.dirname(saved_directory)) == "reviews" \
+                    and os.path.basename(saved_directory).startswith(reviewer_id + "-turn-") \
+                    and not self.retry_allowed(saved_directory) \
+                    and "started" in files and "process.json" not in files:
+                raise DeliveryError(f"reviewer {reviewer_id} exit status is unknown after interruption; "
+                                    "owner reconciliation is required and the external call will not be repeated: "
+                                    + relative_path(saved_directory, self.state_dir))
+
+    def validate_reviewer_verdict(self, candidate, current_evidence, checkpoint, attempt, evidence_digest):
+        if type(candidate.get("checkpoint")) is not int or type(candidate.get("attempt")) is not int \
+                or candidate.get("checkpoint") != checkpoint["number"] or candidate.get("attempt") != attempt \
+                or candidate.get("evidence_sha256") != evidence_digest:
+            raise DeliveryError("reviewer verdict is tied to a different checkpoint, attempt or evidence hash")
+        if candidate.get("verdict") not in ("pass", "reject") \
+                or not isinstance(candidate.get("summary"), str) or not candidate["summary"].strip() \
+                or not isinstance(candidate.get("findings"), list) \
+                or not isinstance(candidate.get("observations"), list):
+            raise DeliveryError("reviewer verdict needs verdict, summary, findings and observations")
+        if candidate["verdict"] == "pass" and candidate["findings"]:
+            raise DeliveryError("a passing reviewer verdict cannot contain findings")
+        if candidate["verdict"] == "reject" and not candidate["findings"]:
+            raise DeliveryError("a rejecting reviewer verdict must contain findings")
+        if candidate["verdict"] == "pass" and not candidate["observations"]:
+            raise DeliveryError("a passing reviewer verdict needs concrete observations")
+        valid_references = {f"check:{item['id']}" for item in current_evidence["checks"]} \
+            | {f"artifact:{item['path']}" for item in current_evidence["artifacts"]} \
+            | {f"file:{item['path']}" for item in current_evidence["changed_paths"]}
+        for observation in candidate["observations"]:
+            if not isinstance(observation, dict) or not isinstance(observation.get("reference"), str) \
+                    or observation["reference"] not in valid_references \
+                    or not isinstance(observation.get("detail"), str) or not observation["detail"].strip():
+                raise DeliveryError("reviewer observation must reference a current check, artifact or changed file")
+
+    def verify_saved_reviewer_identity(self, result, reviewer):
+        thread_id = result.get("thread_id")
+        if not valid_id(thread_id, "codex"):
+            raise DeliveryError(f"saved reviewer {reviewer['id']} has no valid thread identity")
+        identity = verify_codex_rollout(thread_id, reviewer, self.repository)
+        recorded = result.get("reviewer_identity", {})
+        if identity.get("status") != "verified" or recorded.get("identity_sha256") != identity.get("identity_sha256") \
+                or recorded.get("thread_id") != thread_id:
+            raise DeliveryError(f"saved reviewer {reviewer['id']} identity is missing, ambiguous or changed")
+        verdict = result.get("verdict")
+        if isinstance(verdict, dict) and (verdict.get("thread_id") != thread_id
+                                         or verdict.get("identity_sha256") != identity["identity_sha256"]):
+            raise DeliveryError(f"saved reviewer {reviewer['id']} verdict is not bound to its verified identity")
+        if thread_id not in self.state["reviewer_thread_ids"]:
+            self.state["reviewer_thread_ids"].append(thread_id)
+        return identity
+
+    def review_turn(self, reviewer, checkpoint, attempt, evidence_path):
+        reviewer_id = reviewer["id"]
+        with open(evidence_path, "rb") as stream:
+            evidence_bytes = stream.read()
+        if hashlib.sha256(evidence_bytes).hexdigest() != self.state["active_attempt"]["evidence_sha256"]:
+            raise DeliveryError("published evidence changed before reviewer input was prepared")
+        evidence = json.loads(evidence_bytes.decode("utf-8"))
+        self.verify_evidence_logs(evidence)
+        base_text = json_text(self.reviewer_evidence(evidence))
+        base_hash = hashlib.sha256(base_text.encode("utf-8")).hexdigest()
+        for previous in self.state["active_attempt"]["reviews"]:
+            if previous["verdict"] is not None and previous["verdict"].get("evidence_sha256") != base_hash:
+                raise DeliveryError("evidence content or log hashes changed between independent reviewers")
+        usage = self.state["reviewer_usage"][reviewer_id]
+        if usage:
+            directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{usage:02d}")
+            process_path = os.path.join(directory, "process.json")
+            if os.path.isfile(process_path):
+                result = load_json(process_path)
+                verdict = result.get("verdict")
+                expected_hash = base_hash
+                input_path = os.path.join(directory, "evidence-input.json")
+                input_matches = os.path.isfile(input_path) and sha256_file(input_path) == expected_hash
+                if not isinstance(result.get("stdout_sha256"), str) \
+                        or not isinstance(result.get("stderr_sha256"), str) \
+                        or sha256_file(os.path.join(directory, "stdout.log")) != result["stdout_sha256"] \
+                        or sha256_file(os.path.join(directory, "stderr.log")) != result["stderr_sha256"]:
+                    raise DeliveryError(f"saved reviewer {reviewer_id} log hashes are missing or changed")
+                self.verify_saved_reviewer_identity(result, reviewer)
+                if result.get("id") == reviewer_id and input_matches:
+                    if verdict is None and isinstance(result.get("verdict_error"), str):
+                        return result
+                    if isinstance(verdict, dict):
+                        try:
+                            self.validate_reviewer_verdict(verdict, json.loads(base_text), checkpoint, attempt,
+                                                           expected_hash)
+                        except DeliveryError as exc:
+                            result["verdict"] = None
+                            result["verdict_error"] = str(exc)
+                        return result
+                bound_hash = verdict.get("evidence_sha256") if isinstance(verdict, dict) else None
+                if input_matches or not os.path.isfile(input_path) or not isinstance(bound_hash, str) \
+                        or bound_hash == base_hash:
+                    raise DeliveryError(f"saved reviewer {reviewer_id} process is invalid; refusing to repeat it")
+        self.guard_reviewer_interruptions(reviewer_id)
+        invocation = usage + 1
+        directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{invocation:02d}")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        input_path = os.path.join(directory, "evidence-input.json")
+        input_text = base_text
+        secure_write(input_path, input_text)
+        evidence_digest = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+        current_evidence = load_json(input_path)
+        prompt = render(self.template("reviewer.md"), {
+            "contract": json_text(self.role_contract()), "requirements": reviewer["requirements"],
+            "evidence_path": input_path, "state_dir": self.state_dir,
+            "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
+            "checkpoint_number": str(checkpoint["number"]),
+            "attempt": str(attempt), "evidence_hash": evidence_digest,
+        })
+        prompt = redact_text(prompt)
+        prompt_path = os.path.join(directory, "prompt.txt")
+        secure_write(prompt_path, prompt)
+        output_path = os.path.join(directory, "verdict.fifo")
+        command = list(reviewer["command"]) + [
+            "--model", reviewer["model"], "-c", f'model_reasoning_effort="{reviewer["effort"]}"',
+            "-c", f'model_provider="{reviewer["provider"]}"', "-c", 'sandbox_workspace_write.network_access=false',
+            "--ignore-user-config", "--ignore-rules", "--strict-config", "--color", "never",
+            "--sandbox", "read-only", "-C", self.repository, "--json", "--output-last-message", output_path, "-",
+        ]
+        binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
+        intent = self.admit_call("reviewer", reviewer_id, directory, command, binding)
+        self.state.setdefault("reviewer_intents", []).append(
+            {"id": reviewer_id, "intent_id": intent["intent_id"],
+             "directory": relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
+        self.save()
+        before = snapshot_tree(self.repository)
+        self.begin_read_only(f"reviewer {reviewer_id}", before)
+
+        def mark_started():
+            intent["status"] = "started"
+            self.save()
+
+        result = run_process(command, self.repository, os.path.join(directory, "stdout.log"),
+                             os.path.join(directory, "stderr.log"),
+                             min(reviewer.get("timeout_seconds", 600), self.remaining_seconds()), prompt,
+                             lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
+                             start_marker=os.path.join(directory, "started"), home=reviewer["home"])
+        if not os.path.isfile(input_path) or sha256_file(input_path) != evidence_digest:
+            raise DeliveryError(f"reviewer {reviewer_id} evidence input changed during the call; its verdict is discarded")
+        self.guard_unchanged(before, f"reviewer {reviewer_id}")
+        self.end_read_only()
+        verdict = None
+        verdict_error = None
+        aux_output = result.pop("aux_output", b"")
+        try:
+            with open(os.path.join(directory, "stdout.log"), "rb") as stream:
+                stdout_bytes = stream.read()
+            if result.get("output_truncated"):
+                thread_id, response = parse_codex_bytes(stdout_bytes, b"")
+                result["usage"] = response.get("usage")
+                raise DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
+            try:
+                thread_id, response = parse_codex_bytes(stdout_bytes, aux_output)
+            except DeliveryError:
+                thread_id, response = parse_codex_bytes(stdout_bytes, b"")
+                result["usage"] = response.get("usage")
+                raise
+            result["usage"] = response.get("usage")
+            if thread_id in self.state["reviewer_thread_ids"] or thread_id == self.state.get("executor_session_id"):
+                raise DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
+            identity = verify_codex_rollout(thread_id, reviewer, self.repository)
+            if identity.get("status") != "verified":
+                raise DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
+            if result["exit_code"] == 0 and (response["is_error"] or not response["completed"]):
+                raise DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Codex turn")
+            aux_text = aux_output.decode("utf-8")
+            if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", aux_text):
+                raise DeliveryError("reviewer verdict contains private key material and was discarded")
+            candidate = redact_value(parse_json_document(aux_text, f"reviewer {reviewer_id}"))
+            self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
+            try:
+                accepted_identity = verify_codex_rollout(thread_id, reviewer, self.repository)
+            except DeliveryError as exc:
+                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance") from exc
+            if accepted_identity.get("identity_sha256") != identity["identity_sha256"]:
+                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance")
+            candidate["thread_id"] = thread_id
+            candidate["identity_sha256"] = identity["identity_sha256"]
+            self.state["reviewer_thread_ids"].append(thread_id)
+            verdict = candidate
+            result["thread_id"] = thread_id
+            result["reviewer_identity"] = identity
+            result["usage"] = response.get("usage")
+        except (DeliveryError, UnicodeDecodeError) as exc:
+            verdict = None
+            verdict_error = str(exc)
+            if "thread_id" in locals() and isinstance(thread_id, str):
+                result["thread_id"] = thread_id
+                try:
+                    result["reviewer_identity"] = verify_codex_rollout(thread_id, reviewer, self.repository)
+                except DeliveryError:
+                    pass
+        result.update({"id": reviewer_id, "argv": command, "cwd": self.repository,
+                       "stdout": relative_path(directory, self.state_dir) + "/stdout.log",
+                       "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
+                       "verdict": verdict, "verdict_error": verdict_error})
+        result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.log"))
+        result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+        atomic_json(os.path.join(directory, "process.json"), result)
+        self.complete_intent(intent, result, save=False)
+        self.event("reviewer_turn", reviewer=reviewer_id, exit_code=result["exit_code"],
+                   verdict=verdict["verdict"] if verdict else "invalid", log=relative_path(directory, self.state_dir))
+        self.save()
+        return result
+
+    def review_phase(self, checkpoint):
+        active = self.state["active_attempt"]
+        evidence_path = os.path.join(self.state_dir, active["evidence"])
+        if sha256_file(evidence_path) != active["evidence_sha256"]:
+            raise DeliveryError("published evidence changed before independent review")
+        current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+        if current_hash != active["evidence_tree_sha256"]:
+            self.invalidate_active_evidence()
+            self.state["phase"] = "checks"
+            self.event("review_evidence_invalidated", checkpoint=checkpoint["number"])
+            self.save()
+            return
+        completed = {review["id"] for review in active["reviews"]}
+        for reviewer in self.contract["reviewers"]:
+            if reviewer["id"] in completed:
+                continue
+            evidence_path = os.path.join(self.state_dir, active["evidence"])
+            review = self.review_turn(reviewer, checkpoint, active["number"], evidence_path)
+            active["reviews"].append(review)
+            if self.write_evidence(checkpoint) is None:
+                return
+            self.save()
+        if self.write_evidence(checkpoint) is None:
+            return
+        self.state["phase"] = "evaluate"
+        self.save()
+
+    def correction_for(self, evidence, response):
+        if response.get("action") == "fail":
+            active = self.state["active_attempt"]
+            unmet = [item for item in evidence.get("required_changes", []) if not item["pass"]]
+            detail = response["reason"]
+            if unmet:
+                detail += "; unmet required_changes: " + "; ".join(item["path"] + ": " + item["reason"] for item in unmet)
+            attempt = {"number": active["number"], "decision": "failed", "evidence": self.state["current_evidence"],
+                       "evidence_sha256": active["evidence_sha256"], "tree_sha256": evidence["tree_sha256"],
+                       "correction": detail, "unmet_items": unmet}
+            self.state["checkpoints"][-1]["attempts"].append(attempt)
+            self.state.update({"pending_controller_decision": None, "pending_correction": None,
+                               "phase": "failed", "status": "failed"})
+            self.event("checkpoint_failed", checkpoint=self.state["current_checkpoint"], reason=detail)
+            self.save()
+            raise DeliveryError(detail)
+        if response.get("action") == "reject":
+            return response["correction"]
+        failures = "; ".join(evidence["failures"]) or "controller accepted without a verified executor attempt"
+        evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
+        return f"The checkpoint was rejected by deterministic verification. Inspect {evidence_path} and its logs. " \
+               "Correct exactly these failures in the same stage, then rerun the relevant checks: " + failures
+
+    def finish_accepted(self):
+        if self.state["pending_completion"]:
+            self.state["status"] = "completed"
+            self.state["phase"] = "completed"
+        else:
+            self.state["phase"] = "plan"
+            self.state["status"] = "ready"
+        self.state["pending_instruction"] = None
+        self.state["pending_correction"] = None
+        self.state["active_attempt"] = None
+        self.save()
+
+    def cleanup_stale_fifos(self):
+        for intent in self.state.get("intents", []):
+            for name in ("last-message.fifo", "verdict.fifo"):
+                path = os.path.join(self.state_dir, intent["directory"], name)
+                ensure_inside(path, self.state_dir, "stale verdict FIFO")
+                if not os.path.lexists(path):
+                    continue
+                if not stat.S_ISFIFO(os.lstat(path).st_mode):
+                    raise DeliveryError(f"transient verdict path is not a FIFO: {path}")
+                os.unlink(path)
+
+    def run_state_machine(self):
+        if self.state["phase"] == "completed" or self.state["status"] == "completed":
+            return 0
+        if self.state["status"] == "failed":
+            raise DeliveryError("saved run is failed; inspect report.md and logs before starting a new run")
+        if self.state["status"] == "awaiting_reconciliation":
+            raise DeliveryError("run remains stopped by the owner's reconciliation decision")
+        self.sync_intents()
+        self.cleanup_stale_fifos()
+        if self.state["phase"] == "awaiting_owner" or self.state["status"] == "awaiting_owner":
+            return 5
+        self.verify_interrupted_read_only()
+        if self.state["phase"] == "executor" and self.state["active_attempt"] is not None \
+                and self.retry_allowed(self.state["active_attempt"]["executor_log"]):
+            self.state["active_attempt"] = None
+        if self.state["phase"] == "executor" and self.state["active_attempt"] is not None:
+            enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+            self.guard_git()
+            marker = os.path.join(self.state_dir, self.state["active_attempt"]["executor_log"], "started")
+            if os.path.isfile(marker):
+                with open(marker, encoding="utf-8") as stream:
+                    launch_state = stream.read()
+                if launch_state == "started\n":
+                    self.state["executor_started"] = True
+                elif not self.state["executor_started"]:
+                    raise DeliveryError("first executor spawn was interrupted before acknowledgement; "
+                                        "owner reconciliation is required before choosing a new or resumed session")
+            active = self.state["active_attempt"]
+            directory = os.path.join(self.state_dir, active["executor_log"])
+            process_path = os.path.join(directory, "process.json")
+            if os.path.isfile(process_path):
+                self.complete_executor_turn(checkpoint=self.state["checkpoints"][-1], directory=directory,
+                                            result=load_json(process_path))
+                self.event("executor_completion_recovered_without_repeating_stage")
+            else:
+                intent = self.intent_for(directory)
+                if intent is not None and intent.get("status") in ("intended", "started", "reconciliation_required"):
+                    raise DeliveryError(f"executor intent {intent['intent_id']} has an unknown outcome; "
+                                        "owner reconciliation is required before any further call")
+                for name in ("last-message.fifo", "last-message.txt"):
+                    try:
+                        os.unlink(os.path.join(directory, name))
+                    except FileNotFoundError:
+                        pass
+                stdout_path = os.path.join(directory, "stdout.json")
+                if os.path.isfile(stdout_path) and not self.state["executor_session_id"]:
+                    try:
+                        with open(stdout_path, "rb") as stream:
+                            partial_events = [json.loads(line) for line in stream.read().decode("utf-8").splitlines() if line.strip()]
+                        started = [event for event in partial_events if isinstance(event, dict) and event.get("type") == "thread.started"]
+                        if len(started) == 1:
+                            thread_id = started[0].get("thread_id")
+                            if str(uuid.UUID(thread_id)) == thread_id.lower():
+                                self.state["executor_session_id"] = thread_id
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, AttributeError):
+                        pass
+                active["executor_failure"] = \
+                    "previous executor turn was interrupted; evidence covers the actual partial workspace"
+                active["required_change_results"] = evaluate_required_changes(
+                    active.get("required_changes", self.state["checkpoints"][-1].get("required_changes", [])), self.baseline, self.repository)
+                active["required_change_failures"] = [item["path"] + ": " + item["reason"]
+                    for item in active["required_change_results"] if not item["pass"]]
+                active["executor_stdout_sha256"] = optional_sha256_file(os.path.join(directory, "stdout.json"))
+                active["executor_stderr_sha256"] = optional_sha256_file(os.path.join(directory, "stderr.log"))
+                self.state["phase"] = "checks"
+                self.event("executor_interruption_recovered_without_repeating_stage")
+            self.save()
+        self.state["status"] = "running"
+        self.save()
+        while True:
+            phase = self.state["phase"]
+            if phase == "plan":
+                decision = self.controller_decision("plan")
+                self.state["pending_controller_decision"] = None
+                if decision["action"] == "needs_authorization":
+                    self.state["pending_owner_action"] = decision["required_action"]
+                    self.state["phase"] = "awaiting_owner"
+                    self.state["status"] = "awaiting_owner"
+                    self.event("owner_authorization_required", action=decision["required_action"])
+                    self.save()
+                    return 5
+                number = self.state["current_checkpoint"] + 1
+                checkpoint = {"number": number, "name": decision["checkpoint"], "instruction": decision["instruction"],
+                              "final": decision["final"], "checks": decision["checks"], "artifacts": decision["artifacts"],
+                              "attempts": []}
+                next_state = copy.deepcopy(self.state)
+                next_state["checkpoints"].append(checkpoint)
+                next_state.update({"current_checkpoint": number, "pending_instruction": decision["instruction"],
+                                   "pending_correction": None, "phase": "executor"})
+                self.state = next_state
+                self.save()
+                continue
+            checkpoint = self.state["checkpoints"][-1]
+            if phase == "applying":
+                applied = load_json(os.path.join(self.state_dir, "applied.json"))
+                self.recover_apply_journal(applied)
+                accepted_attempt = checkpoint["attempts"][-1]
+                if accepted_attempt.get("decision") != "accepted" \
+                        or accepted_attempt.get("number") != self.state["active_attempt"]["number"] \
+                        or accepted_attempt.get("evidence") != self.state["current_evidence"] \
+                        or not isinstance(accepted_attempt.get("evidence_sha256"), str) \
+                        or not isinstance(accepted_attempt.get("tree_sha256"), str):
+                    raise DeliveryError("applying state has no matching accepted attempt")
+                evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
+                with open(evidence_path, "rb") as stream:
+                    evidence_bytes = stream.read()
+                if hashlib.sha256(evidence_bytes).hexdigest() != accepted_attempt["evidence_sha256"]:
+                    raise DeliveryError("accepted evidence changed after the controller decision; nothing was applied")
+                try:
+                    evidence = json.loads(evidence_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise DeliveryError("accepted evidence is not valid UTF-8 JSON") from exc
+                self.verify_evidence_logs(evidence)
+                if (evidence.get("rollout_identity") or {}).get("status") != "verified":
+                    raise DeliveryError("accepted evidence lacks verified Codex rollout identity; nothing was applied")
+                self.verify_acceptance_identities(evidence)
+                if evidence["tree_sha256"] != accepted_attempt["tree_sha256"]:
+                    raise DeliveryError("accepted evidence names a different workspace tree; nothing was applied")
+                self.apply_accepted(accepted_attempt["tree_sha256"])
+                self.finish_accepted()
+                if self.state["status"] == "completed":
+                    return 0
+                continue
+            if phase == "executor":
+                self.executor_turn(checkpoint, self.state["pending_instruction"], self.state["pending_correction"])
+                continue
+            if phase == "checks":
+                self.checks_turn(checkpoint)
+                continue
+            if phase == "review":
+                self.review_phase(checkpoint)
+                continue
+            if phase == "evaluate":
+                active = self.state["active_attempt"]
+                evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
+                with open(evidence_path, "rb") as stream:
+                    evidence_bytes = stream.read()
+                evidence_sha256 = hashlib.sha256(evidence_bytes).hexdigest()
+                if evidence_sha256 != active["evidence_sha256"]:
+                    raise DeliveryError("published evidence changed before controller evaluation")
+                try:
+                    evidence = json.loads(evidence_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise DeliveryError("published evidence is not valid UTF-8 JSON") from exc
+                self.verify_evidence_logs(evidence)
+                current = snapshot_tree(self.repository)
+                current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
+                if current_hash != evidence["tree_sha256"]:
+                    self.invalidate_active_evidence()
+                    self.state["phase"] = "checks"
+                    self.event("stale_evidence_invalidated", checkpoint=checkpoint["number"])
+                    self.save()
+                    continue
+                decision = self.controller_decision("evaluate", evidence, evidence_sha256)
+                if sha256_file(evidence_path) != evidence_sha256:
+                    raise DeliveryError("evidence changed during controller evaluation; its decision was not applied")
+                self.verify_evidence_logs(evidence)
+                if decision["action"] == "needs_authorization":
+                    required_action = decision["required_action"]
+                    next_state = copy.deepcopy(self.state)
+                    next_state["checkpoints"][-1]["attempts"].append(
+                        {"number": active["number"], "decision": "awaiting_owner",
+                         "evidence": self.state["current_evidence"], "required_action": required_action})
+                    next_state.update({"pending_owner_action": required_action, "pending_controller_decision": None,
+                                       "phase": "awaiting_owner", "status": "awaiting_owner"})
+                    self.state = next_state
+                    self.event("owner_authorization_required", checkpoint=checkpoint["number"], action=required_action)
+                    self.save()
+                    return 5
+                accepted = decision["action"] == "accept" and evidence["deterministic_ok"] \
+                    and (evidence.get("rollout_identity") or {}).get("status") == "verified"
+                if accepted and decision["done"] and not checkpoint["final"]:
+                    raise DeliveryError("controller declared completion for a non-final stage")
+                self.state["pending_controller_decision"] = None
+                attempt = {"number": active["number"], "decision": "accepted" if accepted else "rejected",
+                           "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
+                           "tree_sha256": evidence["tree_sha256"]}
+                if accepted:
+                    next_state = copy.deepcopy(self.state)
+                    next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
+                    next_state["checkpoints"][-1]["attempts"].append(attempt)
+                    next_state.update({"pending_completion": decision["done"], "phase": "applying"})
+                    self.state = next_state
+                    self.event("checkpoint_accepted", checkpoint=checkpoint["number"], attempt=attempt["number"])
+                else:
+                    correction = self.correction_for(evidence, decision)
+                    attempt["correction"] = correction
+                    next_state = copy.deepcopy(self.state)
+                    next_state["checkpoints"][-1]["attempts"].append(attempt)
+                    next_state.update({"active_attempt": None, "pending_correction": correction,
+                                       "phase": "executor", "status": "awaiting_correction"})
+                    self.state = next_state
+                    self.event("checkpoint_rejected", checkpoint=checkpoint["number"], attempt=attempt["number"],
+                               correction=correction)
+                self.save()
+                continue
+            raise DeliveryError(f"unknown saved phase: {phase}")
+
+    def shared_lock_path(self, create=True):
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        directory = os.path.join(home, ".local", "state", "supervised-delivery", "locks")
+        if create:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        identity = hashlib.sha256(self.source_repository.encode("utf-8", "surrogateescape")).hexdigest()
+        return os.path.join(directory, identity + ".lock")
+
+    def run(self):
+        with FileLock(self.shared_lock_path()) as repository_lock:
+            self.repository_lock = repository_lock
+            with FileLock(os.path.join(self.state_dir, "run.lock")) as run_lock:
+                self.run_lock = run_lock
+                try:
+                    self.initialize()
+                    return self.run_state_machine()
+                except KeyboardInterrupt:
+                    error = Interrupted("interrupted while the launcher was active")
+                    if self.state is not None:
+                        if self.state.get("phase") == "completed" or self.state.get("status") == "completed":
+                            self.state.update({"phase": "completed", "status": "completed"})
+                        elif self.state.get("phase") == "awaiting_owner" or self.state.get("status") == "awaiting_owner":
+                            self.state.update({"phase": "awaiting_owner", "status": "awaiting_owner"})
+                        else:
+                            self.state["status"] = "interrupted"
+                        self.event("interrupted", reason=str(error))
+                        self.save()
+                    raise error
+                except (Interrupted, DeliveryError) as exc:
+                    if isinstance(exc, Interrupted) and self.state is not None:
+                        try:
+                            self.verify_interrupted_read_only()
+                        except DeliveryError as violation:
+                            self.state["status"] = "failed"
+                            self.event("failed", reason=str(violation))
+                            self.save()
+                            raise violation
+                    if self.state is not None and self.state["status"] != "completed":
+                        self.state["status"] = "interrupted" if isinstance(exc, Interrupted) else "failed"
+                        self.event("interrupted" if isinstance(exc, Interrupted) else "failed", reason=str(exc))
+                        self.save()
+                    raise
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    if self.state is not None:
+                        self.state["status"] = "failed"
+                        try:
+                            self.event("failed", reason=str(exc))
+                            self.save()
+                        except OSError:
+                            pass
+                    raise DeliveryError(f"local file or process operation failed: {exc}") from exc
+
+
+def executable_path(command):
+    executable = command[0]
+    if os.path.isabs(executable):
+        return executable if os.path.isfile(executable) and os.access(executable, os.X_OK) else None
+    return shutil.which(executable, path=clean_environment().get("PATH"))
+
+
+def validate_cli(spec, kind):
+    path = executable_path(spec["command"])
+    if path is None:
+        raise ContractError(f"required {kind} executable is unavailable: {spec['command'][0]}")
+    if offline_fake_enabled():
+        if len(spec["command"]) < 2 or not os.path.isfile(spec["command"][1]):
+            raise ContractError(f"offline fake {kind} launcher is unavailable")
+        return {"path": path, "version": "offline-fake", "capabilities": ["fixture"]}
+    completed = local_process([path, "--version"], timeout=5)
+    version = completed.stdout.decode("utf-8", "replace").strip()
+    help_command = [path, "--help"] if kind == "controller" else [path, "exec", "--help"]
+    help_text = local_process(help_command, timeout=5).stdout.decode("utf-8", "replace")
+    required = ["--prompt", "--session", "--agent-file", "stream-json"] if kind == "controller" else [
+        "--sandbox", "read-only", "workspace-write", "--ignore-user-config", "--ignore-rules", "--json",
+        "--output-last-message",
+    ]
+    missing = [capability for capability in required if capability not in help_text]
+    if missing:
+        raise ContractError(f"{kind} CLI lacks required capabilities: {', '.join(missing)}")
+    if kind != "controller":
+        resume_help = local_process([path, "exec", "resume", "--help"], timeout=5).stdout.decode("utf-8", "replace")
+        resume_required = ["--model", "--strict-config", "--ignore-user-config", "--ignore-rules",
+                           "--json", "--output-last-message"]
+        missing = [capability for capability in resume_required if capability not in resume_help]
+        if missing:
+            raise ContractError(f"{kind} CLI resume lacks required capabilities: {', '.join(missing)}")
+        required += ["resume:" + capability for capability in resume_required]
+    home = spec["home"]
+    if not os.path.isdir(home) or os.path.islink(home) or os.stat(home).st_mode & 0o077 or not os.listdir(home):
+        raise ContractError(f"{kind} home must be a nonempty owner-only isolated directory")
+    return {"path": path, "version": version, "capabilities": required}
+
+
+def schema2_migration_candidate(source):
+    candidate = copy.deepcopy(source)
+    candidate["schema_version"] = SCHEMA_VERSION
+    missing = []
+    for role in ("controller", "executor"):
+        spec = candidate.get(role, {})
+        for key in ("model", "provider", "home", "estimated_tokens"):
+            if key not in spec:
+                missing.append(f"{role}.{key}")
+    for index, reviewer in enumerate(candidate.get("reviewers", [])):
+        for key in ("model", "provider", "home", "estimated_tokens", "effort", "max_calls"):
+            if key not in reviewer:
+                missing.append(f"reviewers[{index}].{key}")
+    if "check_invocations" not in candidate.get("budgets", {}):
+        missing.append("budgets.check_invocations")
+    for index, check in enumerate(candidate.get("definition_of_done", {}).get("checks", [])):
+        if "max_calls" not in check:
+            missing.append(f"definition_of_done.checks[{index}].max_calls")
+    candidate_bytes = json_text(candidate).encode("utf-8")
+    return {"valid": False, "migration_required": True, "schema_version": 1,
+            "target_schema_version": SCHEMA_VERSION, "missing_fields": missing,
+            "candidate": candidate, "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
+            "error": "complete the schema 2 security, identity and budget decisions, then validate the new raw contract"}
+
+
+def validate_dry_run(contract_path, state_dir):
+    global WALL_DEADLINE
+    if sys.platform not in ("darwin", "linux") or not (3, 9) <= sys.version_info[:2] < (3, 14):
+        raise ContractError("supported runtime is macOS/Linux with Python 3.9 through 3.13")
+    path = os.path.realpath(os.path.abspath(contract_path))
+    with open(path, "rb") as stream:
+        contract_bytes = stream.read()
+    try:
+        source = json.loads(contract_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ContractError("contract must be valid UTF-8 JSON") from exc
+    requested_wall = source.get("budgets", {}).get("wall_seconds", 86400) if isinstance(source, dict) else 86400
+    WALL_DEADLINE = time.monotonic() + (requested_wall if type(requested_wall) is int and requested_wall > 0 else 86400)
+    if isinstance(source, dict) and source.get("schema_version") == 1:
+        result = schema2_migration_candidate(source)
+        result["contract_sha256"] = hashlib.sha256(contract_bytes).hexdigest()
+        result.update({"spawned_roles": 0, "spawned_checks": 0, "product_writes": 0, "state_writes": 0})
+        return result
+    contract = validate_contract(source, os.path.dirname(path))
+    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+    if same_or_inside(canonical_state, contract["repository"]):
+        raise ContractError("state directory must be outside the target repository")
+    if os.path.lexists(canonical_state):
+        if os.path.islink(canonical_state) or not os.path.isdir(canonical_state):
+            raise ContractError("state directory must be a real directory")
+        existing = set(os.listdir(canonical_state)) - {"run.lock", "executor.lock"}
+        if existing:
+            raise ContractError("validate for a new run needs an empty dedicated state directory")
+    parent = canonical_state
+    while not os.path.exists(parent):
+        next_parent = os.path.dirname(parent)
+        if next_parent == parent:
+            raise ContractError("state directory has no existing parent")
+        parent = next_parent
+    if os.stat(parent).st_dev != os.stat(contract["repository"]).st_dev:
+        raise ContractError("state directory and repository must be on the same filesystem")
+    specs = [contract["controller"], contract["executor"]] + contract["reviewers"]
+    validate_home_boundaries([spec["home"] for spec in specs], contract["repository"], canonical_state)
+    _, inspection = inspect_repository(contract)
+    status = inspection["status"]
+    binaries = {"controller": validate_cli(contract["controller"], "controller"),
+                "executor": validate_cli(contract["executor"], "executor")}
+    for reviewer in contract["reviewers"]:
+        binaries["reviewer:" + reviewer["id"]] = validate_cli(reviewer, "reviewer")
+    for check in contract["definition_of_done"]["checks"]:
+        if executable_path(check["command"]) is None:
+            raise ContractError(f"required check executable is unavailable: {check['id']}")
+    planned = []
+    for kind, name, spec, maximum in [
+        ("controller", "", contract["controller"], contract["budgets"]["controller_turns"]),
+        ("executor", "", contract["executor"], contract["budgets"]["executor_turns"]),
+    ]:
+        planned.append({"kind": kind, "name": name, "max_calls": maximum, "action": role_action(kind, name, spec)})
+    for reviewer in contract["reviewers"]:
+        planned.append({"kind": "reviewer", "name": reviewer["id"],
+                        "max_calls": min(reviewer["max_calls"], contract["budgets"]["reviewer_calls"]),
+                        "action": role_action("reviewer", reviewer["id"], reviewer)})
+    for check in contract["definition_of_done"]["checks"]:
+        planned.append({"kind": "check", "name": check["id"],
+                        "max_calls": min(check.get("max_calls", 1000), contract["budgets"]["check_invocations"]),
+                        "external_call": check.get("external_call", True),
+                        "action": canonical_action("check", check["id"], check["command"])})
+    validator = object.__new__(Delivery)
+    validator.source_repository = contract["repository"]
+    validator.state_dir = canonical_state
+    for kind, name, spec in [("controller", "", contract["controller"]),
+                             ("executor", "", contract["executor"])] + [
+                                 ("reviewer", reviewer["id"], reviewer) for reviewer in contract["reviewers"]]:
+        if spec.get("external_call", True):
+            validator.guard_cross_run_intent(kind, name, spec["command"], spec)
+    for check in contract["definition_of_done"]["checks"]:
+        if check.get("external_call", True):
+            validator.guard_cross_run_intent("check", check["id"], check["command"])
+    return {"valid": True, "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
+            "contract_sha256": hashlib.sha256(contract_bytes).hexdigest(), "repository": contract["repository"],
+            "state_dir": canonical_state, "git_status": status, "binaries": binaries, "planned_calls": planned,
+            "maximum_counts": {key: contract["budgets"][key]
+                               for key in ("controller_turns", "executor_turns", "reviewer_calls", "check_invocations")},
+            "spawned_roles": 0, "spawned_checks": 0, "product_writes": 0, "state_writes": 0}
+
+
+def legacy_role_directories(state_dir, state, kind):
+    directories = []
+    if kind == "controller":
+        root = os.path.join(state_dir, "turns")
+        if os.path.isdir(root):
+            directories = [os.path.join(root, name) for name in os.listdir(root)
+                           if name.startswith("controller-") and os.path.isdir(os.path.join(root, name))]
+    else:
+        root = os.path.join(state_dir, "checkpoints")
+        for directory, _, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
+            name = os.path.basename(directory)
+            selected = kind == "executor" and name.startswith("executor-turn-") \
+                or kind == "reviewer" and "-turn-" in name and os.path.basename(os.path.dirname(directory)) == "reviews" \
+                or kind == "check" and "-turn-" in name and os.path.basename(os.path.dirname(directory)) == "checks"
+            if selected and ("started" in files or "process.json" in files):
+                directories.append(directory)
+    return sorted(set(directories))
+
+
+def migrate_legacy_intents(state_dir, state, contract):
+    intents = []
+    seen = set()
+
+    def add(kind, name, directory, binding=None, argv=None, external=True):
+        relative = relative_path(directory, state_dir)
+        if relative in seen:
+            return
+        seen.add(relative)
+        process_path = os.path.join(directory, "process.json")
+        process = load_json(process_path) if os.path.isfile(process_path) else None
+        spec = contract.get(kind) if kind in ("controller", "executor") else None
+        if kind == "reviewer":
+            spec = next((item for item in contract["reviewers"] if item["id"] == name), None)
+        elif kind == "check":
+            spec = next((item for item in contract["definition_of_done"]["checks"] if item["id"] == name), None)
+        paid = external and (kind in ("controller", "executor", "reviewer")
+                             or spec is not None and ("estimated_tokens" in spec or "estimated_cost_usd" in spec))
+        estimated = spec.get("estimated_tokens", 0) if spec else 0
+        estimated_cost = spec.get("estimated_cost_usd") if spec else None
+        unresolved = process is None
+        status = "started" if unresolved else "completed" if process.get("exit_code") == 0 else "failed"
+        intent = {"intent_id": len(intents) + 1, "kind": kind, "name": name, "directory": relative,
+                  "argv": process.get("argv", []) if process else (argv or []), "binding": binding or {},
+                  "external": external, "paid": paid, "status": status, "created_at": state["created_at"],
+                  "estimated": {"estimated_tokens": estimated, "estimated_cost_usd": estimated_cost},
+                  "reserved": {"estimated_tokens": estimated if unresolved and paid else 0,
+                               "estimated_cost_usd": estimated_cost if unresolved and paid else None},
+                  "actual": {"availability": "pending", "input_tokens": None, "output_tokens": None,
+                             "total_tokens": None, "cost_usd": None}, "legacy": True}
+        if process is not None:
+            if paid:
+                process = copy.deepcopy(process)
+                usage = recover_legacy_usage(kind, directory, process, spec)
+                if usage is not None:
+                    process["usage"] = usage
+            intent["actual"] = Delivery.usage_reconciled(None, intent, process)
+            intent["exit_code"] = process.get("exit_code")
+            intent["completed_at"] = state["updated_at"]
+        intents.append(intent)
+
+    controller_bindings = {saved["directory"]: saved.get("binding", {})
+                           for saved in state.get("controller_intents", [])}
+    for kind in ("controller", "executor"):
+        for directory in legacy_role_directories(state_dir, state, kind):
+            relative = relative_path(directory, state_dir)
+            add(kind, "", directory, controller_bindings.get(relative))
+    for saved in state.get("reviewer_intents", []):
+        directory = os.path.join(state_dir, saved["directory"])
+        binding = {"evidence_sha256": saved.get("evidence_sha256")}
+        match = re.search(r"(?:^|/)checkpoints/(\d+)-[^/]+/attempt-(\d+)/reviews/", saved["directory"])
+        if match:
+            binding.update({"checkpoint": int(match.group(1)), "attempt": int(match.group(2))})
+        add("reviewer", saved["id"], directory, binding, saved.get("argv"))
+    for directory in legacy_role_directories(state_dir, state, "reviewer"):
+        name = os.path.basename(directory).rsplit("-turn-", 1)[0]
+        add("reviewer", name, directory)
+    for saved in state.get("external_check_intents", []):
+        add("check", saved["id"], os.path.join(state_dir, saved["directory"]),
+            {key: saved.get(key) for key in ("round", "before_tree_sha256", "cwd")}, saved.get("argv"))
+    return intents
+
+
+def migrate_secret_ledgers(instance):
+    baseline_path = os.path.join(instance.state_dir, "baseline.json")
+    preflight_path = os.path.join(instance.state_dir, "preflight.json")
+    if not os.path.isfile(baseline_path) or not os.path.isfile(preflight_path) or not os.path.isdir(instance.repository):
+        raise DeliveryError("schema 1 migration needs its saved baseline, preflight and initialized workspace")
+    baseline = load_json(baseline_path)
+    applied_path = os.path.join(instance.state_dir, "applied.json")
+    applied = load_json(applied_path) if os.path.isfile(applied_path) else baseline
+    saved = load_json(preflight_path)
+    expected_git = {key: saved[key] for key in GIT_STATE_KEYS}
+    if snapshot_tree(instance.source_repository) != applied or git_state(instance.source_repository) != expected_git:
+        raise DeliveryError("original repository differs from the schema 1 applied baseline; secret migration is not safe")
+    enforce_allowed(instance.repository, baseline, instance.contract["allowed_writes"])
+    if git_state(instance.repository) != expected_git:
+        raise DeliveryError("workspace Git state differs from the schema 1 baseline; secret migration is not safe")
+    digests = {}
+    for label, root in (("original", instance.source_repository), ("workspace", instance.repository)):
+        metadata = secret_metadata(root)
+        path = os.path.join(instance.state_dir, label + "-secrets.json")
+        if os.path.lexists(path):
+            if os.path.islink(path) or not os.path.isfile(path) or load_json(path) != metadata:
+                raise DeliveryError(f"existing {label} secret metadata does not match the migration baseline")
+        else:
+            atomic_write_noreplace(path, json_text(metadata))
+        digest = hashlib.sha256(json_text(metadata).encode("utf-8")).hexdigest()
+        if sha256_file(path) != digest:
+            raise DeliveryError(f"cannot establish the {label} secret metadata migration digest")
+        digests[label] = digest
+    return digests
+
+
+def migrate_state(contract_path, state_dir, confirmed_sha256):
+    contract_path = os.path.realpath(os.path.abspath(contract_path))
+    with open(contract_path, "rb") as stream:
+        contract_bytes = stream.read()
+    contract_sha256 = hashlib.sha256(contract_bytes).hexdigest()
+    if confirmed_sha256 != contract_sha256:
+        raise ContractError("migration requires --confirm-contract-sha256 from a successful validate result")
+    try:
+        source = json.loads(contract_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ContractError("migration contract must be valid UTF-8 JSON") from exc
+    contract = validate_contract(source, os.path.dirname(contract_path))
+    canonical_state = os.path.realpath(os.path.abspath(state_dir))
+    state_path = os.path.join(canonical_state, "state.json")
+    old_contract_path = os.path.join(canonical_state, "contract.json")
+    current_state = load_json(state_path)
+    if current_state.get("schema_version") == SCHEMA_VERSION \
+            and current_state.get("contract_sha256") == contract_sha256 \
+            and sha256_file(old_contract_path) == contract_sha256:
+        journal_path = os.path.join(canonical_state, "migration", "journal.json")
+        if os.path.isfile(journal_path):
+            journal = load_json(journal_path)
+            if journal.get("new_contract_sha256") != contract_sha256 \
+                    or journal.get("new_state_sha256") != sha256_file(state_path):
+                raise DeliveryError("migration journal does not match the saved schema 2 state")
+            if journal.get("status") == "prepared":
+                journal["status"] = "completed"
+                journal["completed_at"] = utcnow()
+                atomic_json(journal_path, journal)
+            elif journal.get("status") != "completed":
+                raise DeliveryError("migration journal has an invalid status")
+        return {"migrated": False, "idempotent": True, "schema_version": SCHEMA_VERSION}
+    instance = Delivery(contract_path, canonical_state, confirmed_sha256)
+    instance.prepare_homes()
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    locks = os.path.join(home, ".local", "state", "supervised-delivery", "locks")
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    identity = hashlib.sha256(contract["repository"].encode("utf-8", "surrogateescape")).hexdigest()
+    with FileLock(os.path.join(locks, identity + ".lock")):
+        with FileLock(os.path.join(canonical_state, "run.lock")):
+            migration_dir = os.path.join(canonical_state, "migration")
+            state_backup = os.path.join(migration_dir, "state-v1.json")
+            contract_backup = os.path.join(migration_dir, "contract-v1.json")
+            journal_path = os.path.join(migration_dir, "journal.json")
+            backups_exist = os.path.isfile(state_backup) and os.path.isfile(contract_backup)
+            if backups_exist:
+                with open(state_backup, "rb") as stream:
+                    old_state_bytes = stream.read()
+                with open(contract_backup, "rb") as stream:
+                    old_contract_bytes = stream.read()
+            else:
+                if os.path.lexists(state_backup) or os.path.lexists(contract_backup):
+                    raise DeliveryError("incomplete schema 1 migration backup requires owner inspection")
+                with open(state_path, "rb") as stream:
+                    old_state_bytes = stream.read()
+                with open(old_contract_path, "rb") as stream:
+                    old_contract_bytes = stream.read()
+            old_state = json.loads(old_state_bytes.decode("utf-8"))
+            if old_state.get("schema_version") != 1:
+                raise DeliveryError("only unfinished schema 1 state can be migrated")
+            if old_state.get("phase") == "completed" or old_state.get("status") == "completed":
+                raise ContractError("completed schema 1 state is status-readable and needs no migration")
+            if old_state.get("repository") != contract["repository"]:
+                raise ContractError("migration repository differs from the saved run")
+            journal = {"from_schema": 1, "to_schema": SCHEMA_VERSION,
+                       "old_state_sha256": hashlib.sha256(old_state_bytes).hexdigest(),
+                       "old_contract_sha256": hashlib.sha256(old_contract_bytes).hexdigest(),
+                       "new_contract_sha256": contract_sha256}
+            saved_journal = load_json(journal_path) if os.path.isfile(journal_path) else None
+            if saved_journal is not None and any(saved_journal.get(key) != value for key, value in journal.items()):
+                raise DeliveryError("migration journal conflicts with this owner-confirmed migration")
+            os.makedirs(migration_dir, mode=0o700, exist_ok=True)
+            if not backups_exist:
+                atomic_write_noreplace(state_backup, old_state_bytes.decode("utf-8"))
+                atomic_write_noreplace(contract_backup, old_contract_bytes.decode("utf-8"))
+            state = copy.deepcopy(old_state)
+            intents = migrate_legacy_intents(canonical_state, state, contract)
+            secret_ledgers = migrate_secret_ledgers(instance)
+            state.update({"schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
+                          "contract_path": contract_path, "contract_sha256": contract_sha256,
+                          "intents": intents, "next_intent_id": len(intents) + 1,
+                          "reviewer_thread_ids": [], "check_usage": {}, "secret_ledger_sha256": secret_ledgers})
+            for directory in legacy_role_directories(canonical_state, state, "check"):
+                name = os.path.basename(directory).rsplit("-turn-", 1)[0]
+                state["check_usage"][name] = state["check_usage"].get(name, 0) + 1
+            old_created = datetime.datetime.fromisoformat(state["created_at"])
+            old_deadline = old_created + datetime.timedelta(seconds=86400)
+            try:
+                old_contract = json.loads(old_contract_bytes.decode("utf-8"))
+                old_deadline = old_created + datetime.timedelta(seconds=old_contract["budgets"]["wall_seconds"])
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                pass
+            new_deadline = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+                seconds=contract["budgets"]["wall_seconds"])
+            state["wall_deadline_at"] = min(old_deadline, new_deadline).isoformat()
+            if state.get("status") == "running":
+                state["status"] = "interrupted"
+            active = state.get("active_attempt")
+            if active is not None:
+                active["reviews"] = []
+                active["evidence"] = None
+                active["evidence_sha256"] = None
+                active["evidence_tree_sha256"] = None
+                state["current_evidence"] = None
+                state["pending_controller_decision"] = None
+                state["phase"] = "checks"
+            journal.update({"new_state_sha256": hashlib.sha256(json_text(state).encode("utf-8")).hexdigest(),
+                            "status": "prepared", "created_at": utcnow()})
+            if saved_journal is not None and saved_journal.get("new_state_sha256") not in (
+                    None, journal["new_state_sha256"]):
+                raise DeliveryError("migration journal contains a different migrated state")
+            instance.state = state
+            for intent in intents:
+                if intent["status"] in ("intended", "started", "reconciliation_required"):
+                    instance.update_intent_index(intent)
+            atomic_json(journal_path, journal)
+            atomic_json(state_path, state)
+            atomic_write(old_contract_path, contract_bytes.decode("utf-8"))
+            journal["status"] = "completed"
+            journal["completed_at"] = utcnow()
+            atomic_json(journal_path, journal)
+            return {"migrated": True, "idempotent": False, "schema_version": SCHEMA_VERSION,
+                    "intents_preserved": len(intents), "unresolved_intents": sum(
+                        item["status"] in ("intended", "started", "reconciliation_required") for item in intents)}
+
+
+def validate_reconciled_process(instance, intent, process):
+    if not isinstance(process, dict) or type(process.get("exit_code")) is not int \
+            or process.get("argv") != intent["argv"]:
+        raise DeliveryError("observation process result does not match the durable intent")
+    directory = os.path.join(instance.state_dir, intent["directory"])
+    names = {"controller": ("stdout.jsonl", "stderr.log"), "executor": ("stdout.json", "stderr.log"),
+             "reviewer": ("stdout.log", "stderr.log"), "check": ("stdout.log", "stderr.log")}
+    stdout_name, stderr_name = names[intent["kind"]]
+    expected_stdout = intent["directory"] + "/" + stdout_name
+    expected_stderr = intent["directory"] + "/" + stderr_name
+    if process.get("stdout") != expected_stdout or process.get("stderr") != expected_stderr \
+            or optional_sha256_file(os.path.join(directory, stdout_name)) != process.get("stdout_sha256") \
+            or optional_sha256_file(os.path.join(directory, stderr_name)) != process.get("stderr_sha256"):
+        raise DeliveryError("observation log paths or hashes do not match the durable evidence")
+    expected_cwd = intent.get("binding", {}).get("cwd", instance.repository)
+    if process.get("cwd") != expected_cwd:
+        raise DeliveryError("observation process cwd differs from the durable intent")
+    kind = intent["kind"]
+    if process["exit_code"] != 0:
+        return
+    with open(os.path.join(directory, stdout_name), "rb") as stream:
+        stdout = stream.read()
+    if kind == "controller":
+        session_id, response = parse_kimi_bytes(stdout)
+        response = redact_value(response)
+        instance.validate_controller_response(response, intent["binding"]["phase"])
+        identity, usage = verify_kimi_session(session_id, instance.contract["controller"])
+        if process.get("controller_identity", {}).get("identity_sha256") != identity["identity_sha256"] \
+                or process.get("usage") != usage:
+            raise DeliveryError("reconciled controller identity or usage differs from runtime evidence")
+    elif kind == "executor":
+        message_path = os.path.join(directory, "last-message.txt")
+        with open(message_path, "rb") as stream:
+            message = stream.read()
+        if hashlib.sha256(message).hexdigest() != process.get("last_message_sha256"):
+            raise DeliveryError("reconciled executor last-message hash differs")
+        thread_id, response = parse_codex_bytes(stdout, message)
+        if instance.state.get("executor_session_id") not in (None, thread_id):
+            raise DeliveryError("reconciled executor thread differs from the assigned session")
+        rollout = verify_codex_rollout(thread_id, instance.contract["executor"], instance.repository)
+        if rollout.get("status") != "verified" \
+                or process.get("rollout_identity", {}).get("identity_sha256") != rollout["identity_sha256"] \
+                or process.get("usage") != response.get("usage") or not response["completed"] or response["is_error"]:
+            raise DeliveryError("reconciled executor response or rollout identity is invalid")
+    elif kind == "reviewer":
+        reviewer = next(item for item in instance.contract["reviewers"] if item["id"] == intent["name"])
+        verdict = process.get("verdict")
+        if not isinstance(verdict, dict):
+            raise DeliveryError("accepted reviewer reconciliation needs a structured verdict")
+        thread_id, response = parse_codex_bytes(stdout, json_text(verdict).encode("utf-8"))
+        if process.get("thread_id") != thread_id or thread_id == instance.state.get("executor_session_id") \
+                or thread_id in instance.state.get("reviewer_thread_ids", []):
+            raise DeliveryError("reconciled reviewer thread is mismatched or reused")
+        input_path = os.path.join(directory, "evidence-input.json")
+        if sha256_file(input_path) != intent["binding"]["evidence_sha256"]:
+            raise DeliveryError("reconciled reviewer evidence input differs")
+        instance.validate_reviewer_verdict(verdict, load_json(input_path),
+                                           {"number": intent["binding"]["checkpoint"]}, intent["binding"]["attempt"],
+                                           intent["binding"]["evidence_sha256"])
+        if response.get("usage") != process.get("usage") or not response["completed"] or response["is_error"]:
+            raise DeliveryError("reconciled reviewer Codex response is invalid")
+        instance.verify_saved_reviewer_identity(process, reviewer)
+    elif kind == "check":
+        if process.get("id") != intent["name"] or not isinstance(process.get("tree_sha256"), str) \
+                or not isinstance(process.get("before_tree_sha256"), str):
+            raise DeliveryError("reconciled check lacks its tree binding")
+        if intent.get("paid") and process.get("usage") != external_check_usage(os.path.join(directory, stdout_name)):
+            raise DeliveryError("reconciled metered check usage differs from its stdout JSON object")
+
+
+def reconcile_intent_unlocked(state_dir, intent_id, observation_path, decision):
+    canonical_state = os.path.realpath(os.path.abspath(state_dir))
+    state_path = os.path.join(canonical_state, "state.json")
+    state = load_json(state_path)
+    if state.get("schema_version") != SCHEMA_VERSION:
+        raise DeliveryError("reconciliation requires schema 2 state")
+    intent = next((item for item in state.get("intents", []) if item.get("intent_id") == intent_id), None)
+    if intent is None:
+        raise DeliveryError(f"unknown durable intent: {intent_id}")
+    if decision not in ("accept_result", "record_failure", "allow_retry", "keep_stopped"):
+        raise ContractError("decision must be accept_result, record_failure, allow_retry or keep_stopped")
+    if os.path.getsize(observation_path) > MAX_CAPTURE_BYTES:
+        raise DeliveryError("observation exceeds its size limit")
+    observation = load_json(observation_path)
+    check_no_secrets(observation, "observation")
+    outcome = observation.get("observed_outcome") if isinstance(observation, dict) else None
+    if outcome not in ("completed", "failed", "not_started", "ambiguous"):
+        raise ContractError("observation.observed_outcome must be completed, failed, not_started or ambiguous")
+    valid_decisions = {"completed": {"accept_result", "record_failure", "keep_stopped"},
+                       "failed": {"record_failure", "keep_stopped"},
+                       "not_started": {"allow_retry", "keep_stopped"},
+                       "ambiguous": {"keep_stopped"}}
+    if decision not in valid_decisions[outcome]:
+        raise ContractError(f"decision {decision} is invalid for observed outcome {outcome}")
+    with open(observation_path, "rb") as stream:
+        observation_bytes = stream.read()
+    observation_hash = hashlib.sha256(observation_bytes).hexdigest()
+    previous = intent.get("reconciliation")
+    if previous:
+        if previous.get("observation_sha256") != observation_hash or previous.get("decision") != decision:
+            raise DeliveryError("durable intent already has a conflicting reconciliation")
+        return {"reconciled": True, "idempotent": True, "intent_id": intent_id, "decision": decision}
+    if intent.get("status") not in ("intended", "started", "reconciliation_required"):
+        raise DeliveryError("only an unresolved durable intent can be reconciled")
+    contract_path = os.path.join(canonical_state, "contract.json")
+    instance = Delivery(contract_path, canonical_state)
+    instance.state = state
+    instance.baseline = load_json(os.path.join(canonical_state, "baseline.json"))
+    process = observation.get("process")
+    process_path = os.path.join(canonical_state, intent["directory"], "process.json")
+    if decision in ("accept_result", "record_failure"):
+        if outcome == "not_started" or not isinstance(process, dict):
+            raise ContractError("a completed/failed observation needs a process result")
+        if decision == "accept_result" and (outcome != "completed" or process.get("exit_code") != 0):
+            raise ContractError("accept_result requires a completed process with exit code zero")
+        if decision == "record_failure" and process.get("exit_code") == 0:
+            raise ContractError("record_failure requires a nonzero process exit code")
+        validate_reconciled_process(instance, intent, process)
+        if os.path.isfile(process_path) and load_json(process_path) != process:
+            raise DeliveryError("a different process result is already persisted for the durable intent")
+    journal_directory = os.path.join(canonical_state, intent["directory"])
+    os.makedirs(journal_directory, mode=0o700, exist_ok=True)
+    journal_path = os.path.join(journal_directory, "reconciliation.json")
+    saved_observation_path = os.path.join(journal_directory, "reconciliation-observation.json")
+    journal = {"intent_id": intent_id, "decision": decision, "observation_sha256": observation_hash}
+    if os.path.isfile(journal_path):
+        if load_json(journal_path) != journal or sha256_file(saved_observation_path) != observation_hash:
+            raise DeliveryError("durable reconciliation journal conflicts with the owner observation")
+    else:
+        atomic_write(saved_observation_path, observation_bytes.decode("utf-8"))
+        atomic_json(journal_path, journal)
+    if decision == "allow_retry":
+        intent["actual"] = {"availability": "not_applicable", "input_tokens": None, "output_tokens": None,
+                            "total_tokens": None, "cost_usd": None}
+        intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
+    if decision in ("accept_result", "record_failure"):
+        atomic_json(process_path, process)
+        intent["actual"] = instance.usage_reconciled(intent, process)
+        intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
+        intent["exit_code"] = process["exit_code"]
+    intent["status"] = "reconciled"
+    intent["reconciliation"] = {"decision": decision, "observed_outcome": outcome,
+                                "observation_sha256": observation_hash, "observation": redact_value(observation),
+                                "recorded_at": utcnow()}
+    state["status"] = "awaiting_reconciliation" if decision == "keep_stopped" else "ready"
+    instance.update_intent_index(intent)
+    instance.event("intent_reconciled", intent_id=intent_id, decision=decision, observed_outcome=outcome)
+    instance.save()
+    return {"reconciled": True, "idempotent": False, "intent_id": intent_id, "decision": decision,
+            "status": state["status"]}
+
+
+def reconcile_intent(state_dir, intent_id, observation_path, decision):
+    canonical_state = os.path.realpath(os.path.abspath(state_dir))
+    state = load_json(os.path.join(canonical_state, "state.json"))
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    locks = os.path.join(home, ".local", "state", "supervised-delivery", "locks")
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    identity = hashlib.sha256(state["repository"].encode("utf-8", "surrogateescape")).hexdigest()
+    with FileLock(os.path.join(locks, identity + ".lock")):
+        with FileLock(os.path.join(canonical_state, "run.lock")):
+            return reconcile_intent_unlocked(canonical_state, intent_id, observation_path, decision)
+
+
+def print_status(state_dir, as_json=False):
+    state_path = os.path.join(os.path.realpath(os.path.abspath(state_dir)), "state.json")
+    state = load_json(state_path)
+    valid = isinstance(state, dict) and isinstance(state.get("status"), str) and isinstance(state.get("phase"), str) \
+        and isinstance(state.get("checkpoints"), list) \
+        and all(key in state and isinstance(state[key], (str, type(None)))
+                for key in ("controller_session_id", "executor_session_id")) \
+        and all(isinstance(checkpoint, dict) and isinstance(checkpoint.get("attempts"), list)
+                and all(isinstance(attempt, dict) and isinstance(attempt.get("decision"), str)
+                        for attempt in checkpoint["attempts"]) for checkpoint in state["checkpoints"])
+    if not valid:
+        raise DeliveryError("saved state has an invalid structure")
+    if as_json:
+        print(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        accepted = sum(1 for c in state["checkpoints"] for a in c["attempts"] if a["decision"] == "accepted")
+        rejected = sum(1 for c in state["checkpoints"] for a in c["attempts"] if a["decision"] == "rejected")
+        print(f"STATUS={state['status']}")
+        print(f"PHASE={state['phase']}")
+        print(f"CHECKPOINTS_ACCEPTED={accepted}")
+        print(f"CHECKPOINTS_REJECTED={rejected}")
+        print(f"CONTROLLER_SESSION={state['controller_session_id'] or '-'}")
+        print(f"EXECUTOR_SESSION={state['executor_session_id'] or '-'}")
+        print(f"UNRESOLVED_INTENTS={sum(item.get('status') in ('intended', 'started', 'reconciliation_required') for item in state.get('intents', []))}")
+        print(f"REPORT={os.path.join(os.path.dirname(state_path), 'report.md')}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Fresh Kimi controller, resumable Codex CLI executor, verified checkpoints")
+    parser.add_argument("--version", action="version", version=VERSION)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    run_parser = subparsers.add_parser("run", help="start or resume a delivery")
+    run_parser.add_argument("contract", help="delivery contract JSON")
+    run_parser.add_argument("--state-dir", required=True, help="persistent state outside the target repository")
+    run_parser.add_argument("--confirm-contract-sha256", help="digest emitted by validate for a new run")
+    validate_parser = subparsers.add_parser("validate", help="validate a contract without starting roles or checks")
+    validate_parser.add_argument("contract", help="delivery contract JSON")
+    validate_parser.add_argument("--state-dir", required=True)
+    validate_parser.add_argument("--json", action="store_true")
+    migrate_parser = subparsers.add_parser("migrate", help="migrate an unfinished schema 1 run with owner confirmation")
+    migrate_parser.add_argument("contract", help="completed schema 2 delivery contract JSON")
+    migrate_parser.add_argument("--state-dir", required=True)
+    migrate_parser.add_argument("--confirm-contract-sha256", required=True)
+    migrate_parser.add_argument("--json", action="store_true")
+    reconcile_parser = subparsers.add_parser("reconcile", help="record an owner-observed outcome without a new call")
+    reconcile_parser.add_argument("--state-dir", required=True)
+    reconcile_parser.add_argument("--intent-id", required=True, type=int)
+    reconcile_parser.add_argument("--observation", required=True)
+    reconcile_parser.add_argument("--decision", required=True)
+    reconcile_parser.add_argument("--json", action="store_true")
+    status_parser = subparsers.add_parser("status", help="read a saved delivery")
+    status_parser.add_argument("--state-dir", required=True)
+    status_parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    delivery = None
+    try:
+        if args.command == "status":
+            print_status(args.state_dir, args.json)
+            return 0
+        if args.command == "migrate":
+            result = migrate_state(args.contract, args.state_dir, args.confirm_contract_sha256)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
+                  else f"MIGRATED={str(result['migrated']).lower()}\nSCHEMA_VERSION={result['schema_version']}")
+            return 0
+        if args.command == "reconcile":
+            result = reconcile_intent(args.state_dir, args.intent_id, args.observation, args.decision)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
+                  else f"RECONCILED={result['intent_id']}\nDECISION={result['decision']}\nIDEMPOTENT={result['idempotent']}")
+            return 0
+        if args.command == "validate":
+            try:
+                result = validate_dry_run(args.contract, args.state_dir)
+            except (DeliveryError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                if args.json:
+                    print(json.dumps({"valid": False, "error": str(exc)}, ensure_ascii=True, sort_keys=True))
+                    return exc.exit_code if isinstance(exc, DeliveryError) else 3
+                raise
+            if args.json:
+                print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+            else:
+                print(f"VALID={str(result['valid']).lower()}\nCONTRACT_SHA256={result['contract_sha256']}")
+                if result["valid"]:
+                    print(f"PLANNED_CALLS={len(result['planned_calls'])}")
+                else:
+                    print("MIGRATION_REQUIRED=true")
+            return 0 if result["valid"] else 2
+        delivery = Delivery(args.contract, args.state_dir, args.confirm_contract_sha256)
+        code = delivery.run()
+    except Interrupted as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        return 130
+    except DeliveryError as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        return exc.exit_code
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f"ERROR local file or process operation failed: {exc}", file=sys.stderr)
+        return 3
+    print(f"STATE={delivery.state_path}")
+    print_status(delivery.state_dir)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

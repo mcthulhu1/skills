@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           cd "${1:-.}"
           # Plugins that are not submitted to the plugin directory (they may hold scripts).
-          GITHUB_ONLY="appsec-scan"
+          GITHUB_ONLY="appsec-scan supervised-delivery"
           fail=0
           err() { echo "ERROR $*"; fail=1; }
 
@@ -135,6 +135,26 @@ jobs:
           set -o pipefail
           python -m unittest discover -s tests/appsec-scan -p 'test_*.py' -v 2>&1 | tee unit.log
           grep -Eq '^Ran [1-9][0-9]* tests?' unit.log || { echo "no tests ran"; exit 1; }
+
+  supervised-delivery-unit:
+    # Launcher tests use temporary repositories and local fake CLIs: no network or model calls.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: supervised-delivery unit and fixture tests
+        shell: bash
+        run: |
+          set -o pipefail
+          PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests/supervised-delivery -p 'test_*.py' -v 2>&1 | tee supervised-unit.log
+          grep -Eq '^Ran [1-9][0-9]* tests?' supervised-unit.log || { echo "no tests ran"; exit 1; }
 
   appsec-integration:
     # scan.sh on fixture repositories, only with the test rules in tests/appsec-scan/rules (never the Semgrep registry)

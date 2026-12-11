@@ -1,0 +1,154 @@
+# Supervised delivery
+
+**A resumable, evidence-based controller/executor workflow for coding tasks.** A fresh Kimi controller plans and accepts checkpoints; one Codex CLI executor resumes for a concrete stage. The launcher runs the definition of done, starts fresh Codex reviewers with verified rollout identities, enforces durable budgets and applies only accepted changes.
+
+Discovery is supported for **Kimi Code** and **Claude Code**. Role support is deliberately limited to a Kimi controller, Codex executor and Codex reviewers; other harness and reviewer claims are deferred until identity and sandbox adapters have runtime evidence.
+
+## Guarantees and boundaries
+
+- **Explicit schema 2 contract:** repository, task, done commands, artifacts, allowed/forbidden actions, reviewer requirements, isolated CLI homes, model/provider/effort identities, total and per-call budgets, wall deadline and exact external authorizations.
+- **Protected preflight:** HEAD, branch, index/config and worktree state are recorded. Common secret files are neither read nor hashed. Content-free size/timestamp/inode metadata detects later changes, and independently persisted ledger digests prevent rebasing those records after a write. The private workspace contains empty placeholders for them. Existing dirty/untracked/ignored/symlinked paths cannot overlap allowed writes; validation applies the same complete inspection and CLI-home/repository/state disjointness checks.
+- **Accepted-only application:** acceptance is persisted before `applying`. Journaled backups, no-overwrite renames and existing-file exchanges protect concurrent owner edits and interrupted recovery. The launcher performs no original-worktree Git mutation.
+- **Verified executor and reviewer identity:** Codex rollout `session_meta`, latest turn context, model/provider/effort, cwd, originator and thread are checked. Reviewer threads are fresh and verdicts bind checkpoint, attempt, immutable evidence digest, thread and identity digest. Identity is rechecked at acceptance and apply.
+- **Separated Kimi wire and service identity:** the controller declares the wire `provider` separately from `service_type`, `service_vendor`, HTTPS `service_endpoint` and `model_alias`. The launcher checks the isolated Kimi model/provider configuration and verifies the saved session's model, alias and `thinkingEffort`; an OpenAI-compatible provider label is not treated as proof of the Moonshot/Kimi service. Spend attestation follows the declared service vendor.
+- **Enforced role configuration:** a generated Kimi profile permits Read/Grep/Glob only. Codex reviewers use `read-only`; the executor uses `workspace-write` with network disabled. Session, bypass, trust, remote/cloud, workspace-write and other weakening user flags fail before spawn. Tree, Git, original and protected-state checks remain defense in depth.
+- **Bounded execution:** controller/executor/reviewer/check limits include retries and recovery. Optional token/cost ceilings distinguish reserved, estimated and actual usage; unknown usage is not zero and blocks the next relevant paid call. Git helpers, stdout/stderr, verdict FIFOs and evidence have limits. The wall deadline covers initialization through apply and process groups are terminated and reaped.
+- **Durable recovery:** common intent records, atomic state, append-only events, role logs and revisioned evidence survive interruption and compaction. A known completed result recovers without repetition. An unknown controller, executor, reviewer or external-check outcome requires explicit owner reconciliation.
+- **Secret minimization:** child environments use an allowlist and CLI homes are isolated from repository/state. Output, prompts, corrections and reports are redacted as defense in depth. No credentials belong in contracts, prompts, source or tests.
+
+The launcher is not a general OS security sandbox. Kimi and Codex provide the enforced role boundaries; generated tools still execute local code. Codex `read-only` restricts writes but not reads to the workspace, and `workspace-write` can permit writes in shared temporary directories outside the repository. Authentication files, original/state write protection outside the CLI's writable roots and unusually named secret-bearing source files therefore require an owner-approved external OS sandbox. It must preserve trusted CLI authentication while denying generated tools credential access. Use trusted CLIs, repositories and contracts; run the entire launcher inside that sandbox for hostile workloads.
+
+## What it runs and sends
+
+The launcher runs the configured Kimi controller, Codex executor, fresh Codex reviewers and definition-of-done commands locally. Role prompts contain the task contract, repository/workspace paths, checkpoint instructions and relevant evidence. Reviewer and evaluation inputs can contain the diff, changed-path metadata, check results, artifacts, bounded process logs and prior verdicts. Those prompts and inputs are sent to the model providers explicitly identified in the contract; local checks are not model calls, and a check is externally authorized separately when `external_call` is true.
+
+Common secret files are not opened, copied with content or hashed. Only their paths and non-content metadata are retained for change detection, and workspace placeholders are empty. Child environments use an allowlist and role homes are separate. This does not make repository source, task text, paths or process output non-sensitive: inspect the contract and evidence before authorizing a provider call. Redaction is defense in depth, not a substitute for the external sandbox boundary described above.
+
+## Requirements
+
+- macOS or Linux, Python 3.9–3.13, Git and POSIX `flock`/process groups. CI covers Python 3.9, 3.10, 3.11, 3.12 and 3.13 on Ubuntu and macOS; every declared combination needs actual CI evidence.
+- Kimi Code with `-p`, `-S`, `--agent-file` and `stream-json`. Local command-shape baseline: Kimi 2.10.0; see the [command reference](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html).
+- Codex CLI with `exec`, `exec resume`, `--model`, `model_reasoning_effort`, both sandbox modes, `-C`, JSONL and `--output-last-message`. Local command-shape baseline: Codex 0.177.3; initial and resume capabilities are probed separately.
+- A standard repository with a local `.git` directory and no repository-local `core.worktree`. Linked worktrees and repositories containing symlinks are rejected. Every case variant of a nested `.git` segment is forbidden in declarations and actual changes; `.github` and `.gitignore` remain legitimate paths.
+- Existing owner-only, nonempty real CLI homes outside and disjoint from repository/state. Real paid runs also need a non-secret `provider_spend_limit` attestation and an actual provider-side spending limit.
+
+No Python packages are needed. The launcher never installs a missing CLI or dependency.
+
+## Isolated loading
+
+Kimi Code can load the skill directory for one invocation without global installation:
+
+```bash
+kimi --skills-dir /absolute/path/mcthulhu1-skills/plugins/supervised-delivery/skills
+```
+
+Claude Code can load the plugin for one session:
+
+```bash
+claude --plugin-dir /absolute/path/mcthulhu1-skills/plugins/supervised-delivery
+```
+
+For a normal Claude Code installation, use `claude plugin install supervised-delivery --marketplace mcthulhu1/skills`. Choose one installation route per host to avoid name conflicts. Runtime conflict probes showed that Kimi and Claude both resolve a duplicate `supervised-delivery` name to the first supplied entry; Claude still lists both session plugins. Discovery claims do not include other clients.
+
+## Validate and run
+
+Prepare [`contract.example.json`](skills/supervised-delivery/contract.example.json) outside the product repository. Validate its exact bytes and review the machine-readable plan with the owner:
+
+```bash
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  validate /absolute/path/delivery-contract.json --state-dir /absolute/path/delivery-state --json
+```
+
+The result includes resolved paths, CLI capabilities, planned calls, maximum counts and `contract_sha256`. Validation starts no role/check and performs no product/state write. Start only after owner confirmation of the complete contract:
+
+```bash
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  run /absolute/path/delivery-contract.json --state-dir /absolute/path/delivery-state \
+  --confirm-contract-sha256 <digest-from-validate>
+```
+
+Resume with the unchanged contract and state directory; no new confirmation is needed for an existing run. To inspect it after compaction:
+
+```bash
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  status --state-dir /absolute/path/delivery-state --json
+```
+
+`status` reads only persisted state. `report.md`, `events.jsonl`, `contract.json`, `turns/` and `checkpoints/` are the recovery handoff.
+
+### Exact external authorization
+
+Role actions include command, model, provider and effort as compact JSON; Kimi service type, vendor, endpoint and model alias are included when declared. Codex accepts `max` effort. Check actions include exact argv:
+
+```text
+controller:{"command":["kimi"],"model":"kimi-for-coding","provider":"openai","effort":"high","service_type":"kimi","service_vendor":"moonshot","service_endpoint":"https://api.kimi.ai/coding/v1","model_alias":"kimi-code/kimi-for-coding"}
+executor:{"command":["codex","exec"],"model":"gpt-6.3-astra","provider":"openai","effort":"medium"}
+reviewer:codex:{"command":["codex","exec"],"model":"gpt-6.3-astra","provider":"openai","effort":"medium"}
+check:remote-acceptance:["gh","run","view","123"]
+```
+
+Put the complete string in `authorized_external_actions`. Every role requires one. Checks require one unless explicitly `external_call:false`. The launcher generates model, sandbox, session and verdict arguments; reviewer commands do not contain `{output}`.
+
+A check with `estimated_tokens` or `estimated_cost_usd` is metered. It must write exactly one JSON object to stdout and no other stdout text, with a `usage` object such as:
+
+```json
+{"usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1,"cost_usd":"0.01"}}
+```
+
+The usage is persisted in the check's `process.json` and reconciled before another paid role/check is admitted. Missing or malformed usage is unknown, not zero, and blocks the next paid call even when no token/cost ceiling is configured. Token/cost estimates and configured ceilings must be positive finite values.
+
+### Reconcile an unknown outcome
+
+Find the unresolved `intent_id` in `status --json` and inspect its durable directory. Record the owner-observed outcome without making another call. Example `observation.json` for a proven unstarted action:
+
+```json
+{"observed_outcome":"not_started"}
+```
+
+Then permit its retry explicitly:
+
+```bash
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  reconcile --state-dir /absolute/path/delivery-state --intent-id 2 \
+  --observation /absolute/path/observation.json --decision allow_retry --json
+```
+
+A completed observation includes the full `process` result and uses `accept_result` only at exit zero. A known nonzero result uses `record_failure`. Accepted controller/executor/reviewer results pass the same parser, identity, log-hash and semantic checks as live results.
+
+For `{"observed_outcome":"ambiguous"}`, use `keep_stopped`. The run remains stopped and a cross-run intent index prevents an equivalent external action from silently starting in another state directory. Reconciliation is journaled and idempotent; conflicting observations fail. No role/check starts during reconciliation.
+
+Completed schema 1 state remains readable through `status`. For an unfinished schema 1 run, validate a complete v2 contract with a **separate empty validation state directory**, then use that validation digest to migrate the actual saved state:
+
+```bash
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  validate /absolute/path/delivery-contract-v2.json \
+  --state-dir /absolute/path/empty-migration-validation-state --json
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  migrate /absolute/path/delivery-contract-v2.json --state-dir /absolute/path/delivery-state \
+  --confirm-contract-sha256 <digest-from-that-validate> --json
+```
+
+Validation does not create the validation state directory. The migration state directory is nonempty by definition and must not be passed to new-run `validate`. Migration preserves evidence and unresolved actions and never reverse-applies an original change. It recovers available legacy usage from hash-bound Kimi session/Codex JSONL records without another provider call; unrecoverable usage remains unknown and blocks later paid calls. Because v1 stored no secret-content metadata, migration verifies the current original/workspace/Git state and establishes a new non-content secret baseline with trusted digests. It cannot retrospectively detect a same-mode secret edit made before that migration baseline. New invariants apply before another paid call.
+
+## Exit codes
+
+- `0`: all checkpoints accepted and completion declared.
+- `2`: invalid contract, unsafe state or failed precondition.
+- `3`: runtime/verification failure or exhausted budget.
+- `4`: another launcher holds a required lock.
+- `5`: exact owner authorization is required.
+- `130`: interruption after process-group cleanup and state persistence.
+
+## Development and tests
+
+From the repository root:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s tests/supervised-delivery -p 'test_*.py' -v
+claude plugin validate plugins/supervised-delivery --strict
+```
+
+Fixtures use temporary Git repositories and local fake CLIs with an executable guard against real agents. They cover rejected attempts, same-thread correction, fresh verified review, accepted-only application, resource limits, reconciliation and status-only recovery. They perform no paid/model call and do not substitute for real CLI, discovery, OS/Python matrix or independent-review evidence.
+
+Changes: [CHANGELOG.md](CHANGELOG.md). License: [MIT](LICENSE).
