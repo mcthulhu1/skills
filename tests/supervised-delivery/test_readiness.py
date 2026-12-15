@@ -934,6 +934,64 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertIn("controller_identity", process)
         self.assertIn("usage", process)
 
+    def test_reconcile_enriches_exact_legacy_controller_process_without_a_new_call(self):
+        real_atomic = delivery.atomic_json
+        interrupted = [False]
+
+        def interrupt_initial_process(path, value):
+            real_atomic(path, value)
+            if str(path).endswith("controller-0001/process.json") \
+                    and "controller_identity" not in value and "usage" not in value and not interrupted[0]:
+                interrupted[0] = True
+                raise KeyboardInterrupt()
+
+        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_initial_process):
+            with self.assertRaises(delivery.Interrupted):
+                self.fixture.run_in_process(FAKE_START_CORRECT="1")
+        self.assertTrue(interrupted[0])
+        process_path = self.fixture.state / "turns" / "controller-0001" / "process.json"
+        process = json.loads(process_path.read_text())
+        self.assertNotIn("controller_identity", process)
+        intent_id = self.fixture.saved()["intents"][0]["intent_id"]
+        result = self.fixture.reconcile(intent_id, "completed", "accept_result", process)
+        self.assertEqual(result["status"], "ready")
+        enriched = json.loads(process_path.read_text())
+        self.assertIn("controller_identity", enriched)
+        self.assertIn("usage", enriched)
+        self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
+        calls = self.fixture.calls("controller")
+        self.assertEqual(sum(any("CURRENT PHASE: plan\n" in argument for argument in call["argv"])
+                             for call in calls), 1)
+        self.assertEqual((self.fixture.repository / "result.txt").read_text(), "done\n")
+
+    def test_reconcile_enriches_exact_legacy_executor_process_without_a_new_call(self):
+        real_atomic = delivery.atomic_json
+        interrupted = [False]
+
+        def interrupt_executor_process(path, value):
+            real_atomic(path, value)
+            if "executor-turn-0001/process.json" in str(path) \
+                    and "rollout_identity" not in value and "usage" not in value and not interrupted[0]:
+                interrupted[0] = True
+                raise KeyboardInterrupt()
+
+        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_executor_process):
+            with self.assertRaises(delivery.Interrupted):
+                self.fixture.run_in_process(FAKE_START_CORRECT="1")
+        self.assertTrue(interrupted[0])
+        process_path = next(self.fixture.state.glob("checkpoints/*/*/executor-turn-0001/process.json"))
+        process = json.loads(process_path.read_text())
+        self.assertNotIn("rollout_identity", process)
+        intent_id = self.fixture.saved()["intents"][-1]["intent_id"]
+        result = self.fixture.reconcile(intent_id, "completed", "accept_result", process)
+        self.assertEqual(result["status"], "ready")
+        enriched = json.loads(process_path.read_text())
+        self.assertIn("rollout_identity", enriched)
+        self.assertIn("usage", enriched)
+        self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
+        self.assertEqual(len(self.fixture.calls("executor")), 1)
+        self.assertEqual((self.fixture.repository / "result.txt").read_text(), "done\n")
+
     def test_validate_uses_the_complete_repository_preflight(self):
         cases = ("symlink", "untracked", "assume-unchanged", "skip-worktree")
         for case in cases:
@@ -1092,27 +1150,33 @@ class ReadinessLogicTest(unittest.TestCase):
         session.mkdir(parents=True, exist_ok=True)
         home.chmod(0o700)
         home.joinpath("config.toml").write_text(
-            '[models."k3.1-pro"]\nprovider = "managed:kimi-code"\nmodel = "k3.1-pro"\n'
-            'max_context_size = 1048576\n\n'
             '[models."kimi-code/k3.1-pro"]\nprovider = "managed:kimi-code"\nmodel = "k3.1-pro"\n'
             'max_context_size = 1048576\n\n'
             '[providers."managed:kimi-code"]\ntype = "kimi"\n'
             f'base_url = "{endpoint}"\napi_key = "not-read-by-the-identity-check"\n')
-        session.joinpath("wire.jsonl").write_text(json.dumps({
-            "type": "llm.request", "session_id": "service", "model": "k3.1-pro", "provider": "openai",
-            "modelAlias": "kimi-code/k3.1-pro", "thinkingEffort": "high"}) + "\n")
+        wire = session / "agents" / "main"
+        wire.mkdir(parents=True, exist_ok=True)
+        wire.joinpath("wire.jsonl").write_text(json.dumps({
+            "type": "usage.record", "model": "kimi-code/k3.1-pro",
+            "usage": {"inputCacheCreation": 1, "inputCacheRead": 2, "inputOther": 3, "output": 4}}) + "\n")
+        logs = session / "logs"
+        logs.mkdir(exist_ok=True)
+        logs.joinpath("kimi-code.log").write_text(
+            "2026-12-15T00:00:00.000Z INFO  llm config  turnStep=0.1 "
+            "provider=openai model=k3.1-pro modelAlias=kimi-code/k3.1-pro thinkingEffort=high\n")
         return {"command": ["kimi"], "home": str(home), "model": "k3.1-pro", "provider": "openai", "effort": "high",
                 "model_alias": "kimi-code/k3.1-pro", "service_type": "kimi", "service_vendor": "moonshot",
                 "service_endpoint": endpoint}
 
     def test_kimi_wire_provider_is_separate_from_verified_service_identity(self):
         spec = self.kimi_service_fixture()
-        evidence, _ = delivery.verify_kimi_session("service", spec)
+        evidence, usage = delivery.verify_kimi_session("service", spec)
         self.assertEqual(evidence["provider"], "openai")
         self.assertEqual(evidence["service"], {"type": "kimi", "vendor": "moonshot",
                                                "endpoint": "https://api.kimi.ai/coding/v1",
                                                "model_alias": "kimi-code/k3.1-pro"})
         self.assertEqual(evidence["effort"], "high")
+        self.assertEqual(usage, {"input_tokens": 6, "output_tokens": 4, "total_tokens": 10, "cost_usd": None})
 
     def test_kimi_service_endpoint_alias_and_thinking_effort_fail_closed(self):
         spec = self.kimi_service_fixture()
@@ -1121,13 +1185,14 @@ class ReadinessLogicTest(unittest.TestCase):
         with self.assertRaisesRegex(delivery.DeliveryError, "service endpoint differs"):
             delivery.verify_kimi_session("service", spec)
         spec = self.kimi_service_fixture()
-        wire = pathlib.Path(spec["home"]) / "sessions" / "fixture" / "session-service" / "wire.jsonl"
-        record = json.loads(wire.read_text())
+        log = pathlib.Path(spec["home"]) / "sessions" / "fixture" / "session-service" / "logs" / "kimi-code.log"
+        original = log.read_text()
         for key, value in (("modelAlias", "other-alias"), ("thinkingEffort", "low")):
-            record[key] = value
-            wire.write_text(json.dumps(record) + "\n")
+            previous = "kimi-code/k3.1-pro" if key == "modelAlias" else "high"
+            log.write_text(original.replace(f"{key}={previous}", f"{key}={value}"))
             with self.subTest(key=key), self.assertRaises(delivery.DeliveryError):
                 delivery.verify_kimi_session("service", spec)
+        log.write_text(original)
 
     def test_service_identity_changes_require_new_exact_authorization(self):
         spec = self.kimi_service_fixture()
@@ -1148,6 +1213,26 @@ class ReadinessLogicTest(unittest.TestCase):
         codex["command"] = ["codex", "exec"]
         codex["effort"] = "max"
         delivery.validate_role(codex, "executor")
+
+    def test_codex_rollout_accepts_legacy_and_current_origins_and_effort_keys(self):
+        for source, originator, effort_key in (("cli", "codex_cli_rs", "model_reasoning_effort"),
+                                               ("exec", "codex_exec", "effort")):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                home = pathlib.Path(directory)
+                sessions = home / "sessions" / "2026" / "12" / "15"
+                sessions.mkdir(parents=True)
+                thread = "01a27939-eea6-7420-9b9f-6abdff0ce16e"
+                metadata = {"id": thread, "cwd": directory, "source": source, "originator": originator,
+                            "model_provider": "openai"}
+                context = {"cwd": directory, "model": "gpt-6.2-sol", effort_key: "max"}
+                sessions.joinpath(f"rollout-2026-12-15T00-00-00-{thread}.jsonl").write_text(
+                    json.dumps({"type": "session_meta", "payload": metadata}) + "\n" +
+                    json.dumps({"type": "turn_context", "payload": context}) + "\n")
+                result = delivery.verify_codex_rollout(
+                    thread, {"home": str(home), "model": "gpt-6.2-sol", "provider": "openai", "effort": "max"},
+                    directory)
+                self.assertEqual(result["status"], "verified")
+                self.assertEqual(result["effort"], "max")
 
     def test_icon_and_version_metadata(self):
         manifest = json.loads((ROOT / "plugins" / "supervised-delivery" / ".claude-plugin" / "plugin.json").read_text())

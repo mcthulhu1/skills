@@ -1530,6 +1530,29 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(len(self.fixture.calls("controller")), calls)
         self.assertEqual(self.fixture.saved()["status"], "failed")
 
+    def test_controller_invokes_configured_model_alias(self):
+        controller = self.fixture.contract["controller"]
+        controller.update({"model": "k3.1-pro", "model_alias": "kimi-code/k3.1-pro",
+                           "service_type": "kimi", "service_vendor": "moonshot",
+                           "service_endpoint": "https://api.kimi.ai/coding/v1"})
+        self.fixture.contract["authorized_external_actions"][0] = delivery.role_action(
+            "controller", "", controller)
+        home = pathlib.Path(controller["home"])
+        home.mkdir(mode=0o700)
+        home.joinpath("config.toml").write_text(
+            '[models."kimi-code/k3.1-pro"]\nprovider = "managed:kimi-code"\nmodel = "k3.1-pro"\n'
+            'max_context_size = 1048576\n\n[providers."managed:kimi-code"]\ntype = "kimi"\n'
+            'base_url = "https://api.kimi.ai/coding/v1"\n')
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_KIMI_UPSTREAM_MODEL="k3.1-pro")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.fixture.calls("controller")
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(call["argv"][call["argv"].index("--model") + 1], "kimi-code/k3.1-pro")
+        process = json.loads(next(self.fixture.state.glob("turns/controller-0001/process.json")).read_text())
+        self.assertEqual(process["controller_identity"]["model"], "k3.1-pro")
+        self.assertEqual(process["controller_identity"]["model_alias"], "kimi-code/k3.1-pro")
+
     def test_controller_cli_failure_preserves_diagnostic_for_reconciliation(self):
         result = self.fixture.run(FAKE_CONTROLLER_CONFIG_ERROR="1")
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)

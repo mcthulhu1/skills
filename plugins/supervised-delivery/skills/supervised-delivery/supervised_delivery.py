@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.2.3"
+VERSION = "0.2.7"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_VERDICT_BYTES = 256 * 1024
@@ -1884,8 +1884,8 @@ def verify_codex_rollout(thread_id, spec, cwd):
     session_meta = metadata[0]
     if os.path.realpath(session_meta.get("cwd", "")) != os.path.realpath(cwd):
         raise DeliveryError("Codex saved rollout cwd differs from the isolated workspace")
-    source = session_meta.get("source")
-    if source != "cli" or session_meta.get("originator") != "codex_cli_rs":
+    origin = (session_meta.get("source"), session_meta.get("originator"))
+    if origin not in (("cli", "codex_cli_rs"), ("exec", "codex_exec")):
         raise DeliveryError("Codex saved rollout is not a fresh top-level CLI session")
     observed = [event.get("payload") for event in events
                 if isinstance(event, dict) and event.get("type") in ("session_meta", "turn_context")
@@ -1900,8 +1900,8 @@ def verify_codex_rollout(thread_id, spec, cwd):
         payload = event.get("payload", {})
         if "model" in payload:
             model = payload["model"]
-        if "model_reasoning_effort" in payload:
-            effort = payload["model_reasoning_effort"]
+        if "model_reasoning_effort" in payload or "effort" in payload:
+            effort = payload.get("model_reasoning_effort", payload.get("effort"))
         if "model_provider" in payload or "provider" in payload:
             provider = payload.get("model_provider", payload.get("provider"))
         identity_records.append(event)
@@ -1912,14 +1912,37 @@ def verify_codex_rollout(thread_id, spec, cwd):
             "thread_id": thread_id, "cwd": os.path.realpath(cwd), "identity_sha256": digest}
 
 
+def normalized_kimi_usage(candidate):
+    if not isinstance(candidate, dict):
+        return None
+    modern_inputs = ("inputCacheCreation", "inputCacheRead", "inputOther")
+    if any(key in candidate for key in modern_inputs) or "output" in candidate:
+        values = [candidate.get(key, 0) for key in modern_inputs]
+        output = candidate.get("output")
+        if any(type(value) is not int or value < 0 for value in values + [output]):
+            return None
+        input_tokens = sum(values)
+        return {"input_tokens": input_tokens, "output_tokens": output,
+                "total_tokens": input_tokens + output, "cost_usd": candidate.get("cost_usd")}
+    return candidate
+
+
 def kimi_session_evidence(session_id, spec):
     root = os.path.join(spec["home"], "sessions")
     if not os.path.isdir(root):
         raise DeliveryError("Kimi saved session identity is unavailable")
     matches = []
+    session_roots = {}
     for directory, _, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
-        if session_id in os.path.basename(directory) and "wire.jsonl" in files:
-            matches.append(os.path.join(directory, "wire.jsonl"))
+        if session_id in directory:
+            session_root = directory
+            while session_id not in os.path.basename(session_root):
+                session_root = os.path.dirname(session_root)
+            for name in files:
+                if name == "wire.jsonl":
+                    path = os.path.join(directory, name)
+                    matches.append(path)
+                    session_roots[path] = session_root
     if len(matches) != 1:
         raise DeliveryError("Kimi saved session identity is missing or ambiguous")
     events = read_jsonl_bounded(matches[0])
@@ -1932,9 +1955,24 @@ def kimi_session_evidence(session_id, spec):
             continue
         if all(key in event for key in ("model", "provider")):
             identities.append(event)
-        candidate = event.get("usage")
-        if isinstance(candidate, dict):
+        candidate = normalized_kimi_usage(event.get("usage"))
+        if candidate is not None:
             usage = candidate
+    session_log = os.path.join(session_roots[matches[0]], "logs", "kimi-code.log")
+    if os.path.isfile(session_log):
+        if os.path.getsize(session_log) > MAX_EVIDENCE_BYTES:
+            raise DeliveryError(f"Kimi session log exceeds {MAX_EVIDENCE_BYTES} bytes")
+        with open(session_log, encoding="utf-8") as stream:
+            for line in stream:
+                if " llm config " not in line:
+                    continue
+                fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9]*)=([^\s]+)", line))
+                identity = {"type": "llm.config", "session_id": session_id}
+                for key in ("model", "provider", "modelAlias", "thinkingEffort", "effort"):
+                    if key in fields:
+                        identity[key] = fields[key].strip('"')
+                if all(key in identity for key in ("model", "provider")):
+                    identities.append(identity)
     return matches[0], identities, usage
 
 
@@ -1969,9 +2007,8 @@ def verify_kimi_service(spec):
         raise DeliveryError("Kimi isolated config.toml exceeds the capture limit")
     with open(config, "r", encoding="utf-8") as stream:
         text = stream.read(MAX_CAPTURE_BYTES + 1)
-    selected = toml_section(text, f'models."{spec["model"]}"')
-    toml_positive_int(selected, "max_context_size")
     alias = toml_section(text, f'models."{spec["model_alias"]}"')
+    toml_positive_int(alias, "max_context_size")
     if toml_string(alias, "model") != spec["model"]:
         raise DeliveryError("Kimi model alias resolves to a different upstream model")
     provider_name = toml_string(alias, "provider")
@@ -3132,7 +3169,7 @@ class Delivery:
             command += ["--agent-file", profile_path]
         command += ["-p", prompt_argument(prompt, prompt_path, "Kimi controller"),
                     "--output-format", "stream-json", "--add-dir", self.state_dir,
-                    "--model", controller["model"]]
+                    "--model", controller.get("model_alias", controller["model"])]
         intent = self.admit_call("controller", "", directory, command, binding)
         self.state.setdefault("controller_intents", []).append(
             {"number": number, "intent_id": intent["intent_id"],
@@ -4756,9 +4793,11 @@ def validate_reconciled_process(instance, intent, process):
         response = redact_value(response)
         instance.validate_controller_response(response, intent["binding"]["phase"])
         identity, usage = verify_kimi_session(session_id, instance.contract["controller"])
-        if process.get("controller_identity", {}).get("identity_sha256") != identity["identity_sha256"] \
-                or process.get("usage") != usage:
+        if "controller_identity" in process \
+                and process["controller_identity"].get("identity_sha256") != identity["identity_sha256"] \
+                or "usage" in process and process["usage"] != usage:
             raise DeliveryError("reconciled controller identity or usage differs from runtime evidence")
+        return {"controller_identity": identity, "usage": usage}
     elif kind == "executor":
         message_path = os.path.join(directory, "last-message.txt")
         with open(message_path, "rb") as stream:
@@ -4770,9 +4809,12 @@ def validate_reconciled_process(instance, intent, process):
             raise DeliveryError("reconciled executor thread differs from the assigned session")
         rollout = verify_codex_rollout(thread_id, instance.contract["executor"], instance.repository)
         if rollout.get("status") != "verified" \
-                or process.get("rollout_identity", {}).get("identity_sha256") != rollout["identity_sha256"] \
-                or process.get("usage") != response.get("usage") or not response["completed"] or response["is_error"]:
+                or "rollout_identity" in process \
+                and process["rollout_identity"].get("identity_sha256") != rollout["identity_sha256"] \
+                or "usage" in process and process["usage"] != response.get("usage") \
+                or not response["completed"] or response["is_error"]:
             raise DeliveryError("reconciled executor response or rollout identity is invalid")
+        return {"rollout_identity": rollout, "usage": response.get("usage")}
     elif kind == "reviewer":
         reviewer = next(item for item in instance.contract["reviewers"] if item["id"] == intent["name"])
         verdict = process.get("verdict")
@@ -4846,9 +4888,12 @@ def reconcile_intent_unlocked(state_dir, intent_id, observation_path, decision):
             raise ContractError("accept_result requires a completed process with exit code zero")
         if decision == "record_failure" and process.get("exit_code") == 0:
             raise ContractError("record_failure requires a nonzero process exit code")
-        validate_reconciled_process(instance, intent, process)
+        verified_enrichment = validate_reconciled_process(instance, intent, process)
         if os.path.isfile(process_path) and load_json(process_path) != process:
             raise DeliveryError("a different process result is already persisted for the durable intent")
+        if verified_enrichment:
+            process = copy.deepcopy(process)
+            process.update(verified_enrichment)
     journal_directory = os.path.join(canonical_state, intent["directory"])
     os.makedirs(journal_directory, mode=0o700, exist_ok=True)
     journal_path = os.path.join(journal_directory, "reconciliation.json")

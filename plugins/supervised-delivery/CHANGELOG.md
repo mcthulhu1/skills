@@ -2,6 +2,35 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.2.7] - 2026-12-15
+
+### Verified
+
+- Passed 266 offline tests and strict plugin validation. A separately authorized live subscription smoke completed controller planning, executor editing, a local check, fresh reviewer pass, controller acceptance and accepted-only application, with five completed durable intents and no unresolved actions.
+
+### Fixed
+
+- Codex rollout verification now accepts the observed non-interactive `exec`/`codex_exec` origin as well as legacy `cli`/`codex_cli_rs`, and recognizes the current `effort` turn-context key.
+- Completed executor reconciliation can recover verified rollout identity and usage into the exact persisted pre-enrichment process, matching the controller recovery behavior.
+
+## [0.2.6] - 2026-12-15
+
+### Fixed
+
+- Reconciliation of a completed legacy controller process can now accept the exact persisted process before identity enrichment. The launcher verifies runtime evidence and then persists the recovered identity/usage instead of requiring contradictory observation bytes.
+
+## [0.2.5] - 2026-12-15
+
+### Fixed
+
+- Kimi session evidence now discovers `agents/main/wire.jsonl`, reads the session-bound `llm config` identity from `logs/kimi-code.log`, and normalizes Kimi 2.10 cache/output usage fields while retaining legacy fixture compatibility.
+
+## [0.2.4] - 2026-12-15
+
+### Fixed
+
+- The Kimi controller now invokes the configured `model_alias` instead of the upstream model name. This preserves the alias's thinking configuration and saved-session identity; preflight checks `max_context_size` in that same selected alias section.
+
 ## [0.2.3] - 2026-12-15
 
 ### Fixed

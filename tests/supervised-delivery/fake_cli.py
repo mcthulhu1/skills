@@ -94,10 +94,19 @@ if ROLE == "controller":
     session = pathlib.Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "fixture" / ("session_" + CONTROLLER_ID)
     session.mkdir(parents=True, exist_ok=True)
     model = ARGS[ARGS.index("--model") + 1]
-    records = [{"type": "metadata", "session_id": CONTROLLER_ID, "model": model, "provider": "moonshot", "effort": "high"},
+    records = [{"type": "metadata", "session_id": CONTROLLER_ID,
+                "model": os.environ.get("FAKE_KIMI_UPSTREAM_MODEL", model), "modelAlias": model,
+                "provider": "moonshot", "effort": "high"},
                {"type": "usage.record", "session_id": CONTROLLER_ID,
                 "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": "0.01"}}]
-    session.joinpath("wire.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+    wire = session / "agents" / "main"
+    wire.mkdir(parents=True, exist_ok=True)
+    wire.joinpath("wire.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+    logs = session / "logs"
+    logs.mkdir(exist_ok=True)
+    logs.joinpath("kimi-code.log").write_text(
+        "2026-12-15T00:00:00.000Z INFO  llm config  turnStep=0.1 "
+        f"provider=moonshot model={records[0]['model']} modelAlias={model} thinkingEffort=high\n")
 elif ROLE == "executor":
     resumed = COUNT > 1
     if resumed:
@@ -182,7 +191,7 @@ elif ROLE == "executor":
         model = "wrong-model" if rollout_mode == "wrong-model" else "gpt-6.3-astra"
         effort = "low" if rollout_mode == "wrong-effort" else "medium"
         provider = "wrong-provider" if rollout_mode == "wrong-provider" else "openai"
-        metadata = {"id": session, "cwd": str(pathlib.Path.cwd()), "source": "cli", "originator": "codex_cli_rs",
+        metadata = {"id": session, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",
                     "model": model, "model_provider": provider, "model_reasoning_effort": effort}
         context = {"model": model, "model_provider": provider, "model_reasoning_effort": effort}
         identity = json.dumps({"type": "session_meta", "payload": metadata}) + "\n" + \
@@ -237,7 +246,7 @@ elif ROLE == "reviewer":
         effort = "low" if rollout_mode == "wrong-effort" else "medium"
         provider = "wrong-provider" if rollout_mode == "wrong-provider" else "openai"
         saved_id = "00000000-0000-4000-8000-000000000000" if rollout_mode == "wrong-id" else thread
-        metadata = {"id": saved_id, "cwd": str(pathlib.Path.cwd()), "source": "cli", "originator": "codex_cli_rs",
+        metadata = {"id": saved_id, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",
                     "model": model, "model_provider": provider, "model_reasoning_effort": effort}
         context = {"model": model, "model_provider": provider, "model_reasoning_effort": effort}
         identity = json.dumps({"type": "session_meta", "payload": metadata}) + "\n" + \
