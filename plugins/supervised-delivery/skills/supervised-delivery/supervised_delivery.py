@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_VERDICT_BYTES = 256 * 1024
@@ -363,6 +363,32 @@ def validate_role(spec, label, reviewer=False):
         raise ContractError(f"{label}.external_call must be true; use exact authorization even for a local CLI double")
 
 
+def validate_provider_access(spec, label):
+    access_mode = spec.get("access_mode")
+    attestation = spec.get("provider_spend_limit")
+    if access_mode is None:
+        if attestation is None:
+            raise ContractError(
+                f"{label}.access_mode must explicitly be subscription or metered_api; "
+                "legacy metered_api contracts require provider_spend_limit")
+        access_mode = "metered_api"
+    if access_mode not in ("subscription", "metered_api"):
+        raise ContractError(f"{label}.access_mode must be subscription or metered_api")
+    spec["access_mode"] = access_mode
+    if access_mode == "subscription":
+        if attestation is not None:
+            raise ContractError(f"{label}.provider_spend_limit is not applicable to subscription access")
+        return
+    if attestation is None:
+        return
+    service_vendor = spec.get("service_vendor", spec["provider"])
+    if not isinstance(attestation, dict) or attestation.get("provider") != service_vendor \
+            or not isinstance(attestation.get("confirmed_at"), str) \
+            or not isinstance(attestation.get("currency"), str):
+        raise ContractError(f"{label} has an invalid non-secret provider_spend_limit attestation")
+    positive_decimal(attestation.get("cap"), f"{label} provider_spend_limit.cap")
+
+
 def validate_contract(source, base_dir=None):
     if not isinstance(source, dict) or source.get("schema_version") != SCHEMA_VERSION:
         raise ContractError(f"schema_version must be {SCHEMA_VERSION}")
@@ -502,13 +528,7 @@ def validate_contract(source, base_dir=None):
         if required and action not in authorizations:
             raise ContractError(f"external call is not explicitly authorized; add exact action: {action}")
         if kind != "check" and not offline_fake_enabled():
-            attestation = spec.get("provider_spend_limit")
-            service_vendor = spec.get("service_vendor", spec["provider"])
-            if not isinstance(attestation, dict) or attestation.get("provider") != service_vendor \
-                    or not isinstance(attestation.get("confirmed_at"), str) \
-                    or not isinstance(attestation.get("currency"), str):
-                raise ContractError(f"{kind} {name} needs a non-secret provider_spend_limit attestation")
-            positive_decimal(attestation.get("cap"), f"{kind} {name} provider_spend_limit.cap")
+            validate_provider_access(spec, f"{kind} {name}".strip())
     return contract
 
 
@@ -4335,6 +4355,39 @@ def schema2_migration_candidate(source):
             "error": "complete the schema 2 security, identity and budget decisions, then validate the new raw contract"}
 
 
+def owner_confirmation_summary(contract):
+    roles = []
+    role_limits = [("controller", "", contract["controller"], contract["budgets"]["controller_turns"]),
+                   ("executor", "", contract["executor"], contract["budgets"]["executor_turns"])]
+    role_limits += [("reviewer", reviewer["id"], reviewer,
+                     min(reviewer["max_calls"], contract["budgets"]["reviewer_calls"]))
+                    for reviewer in contract["reviewers"]]
+    for kind, name, spec, maximum in role_limits:
+        role = {"kind": kind, "name": name, "command": copy.deepcopy(spec["command"]),
+                "model": spec["model"], "provider": spec["provider"], "effort": spec.get("effort"),
+                "home": spec["home"], "estimated_tokens": spec["estimated_tokens"],
+                "external_call": spec.get("external_call", True), "max_calls": maximum,
+                "action": role_action(kind, name, spec)}
+        for key in ("service_type", "service_vendor", "service_endpoint", "model_alias", "access_mode",
+                    "estimated_cost_usd", "provider_spend_limit", "requirements", "timeout_seconds"):
+            if key in spec:
+                role[key] = copy.deepcopy(spec[key])
+        roles.append(role)
+    checks = []
+    for check in contract["definition_of_done"]["checks"]:
+        checks.append({key: copy.deepcopy(check[key]) for key in
+                       ("id", "command", "cwd", "timeout_seconds", "external_call", "max_calls",
+                        "estimated_tokens", "estimated_cost_usd") if key in check})
+    return {"confirmation_question": "Run this exact contract?",
+            "repository": contract["repository"], "task": contract["task"],
+            "allowed_writes": copy.deepcopy(contract["allowed_writes"]),
+            "allowed_actions": copy.deepcopy(contract["allowed_actions"]),
+            "forbidden_actions": copy.deepcopy(contract["forbidden_actions"]),
+            "artifacts": copy.deepcopy(contract["definition_of_done"]["artifacts"]),
+            "checks": checks, "roles": roles, "budgets": copy.deepcopy(contract["budgets"]),
+            "authorized_external_actions": copy.deepcopy(contract["authorized_external_actions"])}
+
+
 def validate_dry_run(contract_path, state_dir):
     global WALL_DEADLINE
     if sys.platform not in ("darwin", "linux") or not (3, 9) <= sys.version_info[:2] < (3, 14):
@@ -4408,9 +4461,12 @@ def validate_dry_run(contract_path, state_dir):
     for check in contract["definition_of_done"]["checks"]:
         if check.get("external_call", True):
             validator.guard_cross_run_intent("check", check["id"], check["command"])
+    summary = owner_confirmation_summary(contract)
+    summary.update({"state_dir": canonical_state, "git_status": copy.deepcopy(status)})
     return {"valid": True, "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
             "contract_sha256": hashlib.sha256(contract_bytes).hexdigest(), "repository": contract["repository"],
             "state_dir": canonical_state, "git_status": status, "binaries": binaries, "planned_calls": planned,
+            "owner_summary": summary,
             "maximum_counts": {key: contract["budgets"][key]
                                for key in ("controller_turns", "executor_turns", "reviewer_calls", "check_invocations")},
             "spawned_roles": 0, "spawned_checks": 0, "product_writes": 0, "state_writes": 0}

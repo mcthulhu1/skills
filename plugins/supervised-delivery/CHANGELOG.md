@@ -2,6 +2,17 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.2.2] - 2026-12-15
+
+### Added
+
+- Added explicit `subscription` and `metered_api` role access modes. Subscription roles need no provider-spend attestation; metered-API attestations are optional, while legacy attested schema 2 contracts remain compatible.
+- Validation now emits an `owner_summary` containing the human-reviewable task, writes, roles, checks, budgets and exact external authorizations.
+
+### Changed
+
+- Owners confirm the readable contract summary rather than interpreting a SHA-256 digest. The agent still passes the validation digest to bind the run to the exact validated bytes.
+
 ## [0.2.1] - 2026-12-15
 
 ### Fixed

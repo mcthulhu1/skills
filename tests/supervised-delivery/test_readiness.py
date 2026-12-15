@@ -43,6 +43,24 @@ class ReadinessFixtureTest(unittest.TestCase):
             check.pop("max_calls", None)
         return contract
 
+    def real_contract(self):
+        contract = copy.deepcopy(self.fixture.contract)
+        contract["controller"]["command"] = ["kimi"]
+        contract["controller"].update({
+            "service_type": "kimi", "service_vendor": "moonshot",
+            "service_endpoint": "https://api.kimi.ai/coding/v1",
+            "model_alias": "kimi-code/kimi-for-coding",
+        })
+        contract["executor"]["command"] = ["codex", "exec"]
+        for reviewer in contract["reviewers"]:
+            reviewer["command"] = ["codex", "exec"]
+        contract["authorized_external_actions"] = [
+            delivery.role_action("controller", "", contract["controller"]),
+            delivery.role_action("executor", "", contract["executor"]),
+            delivery.role_action("reviewer", "fresh", contract["reviewers"][0]),
+        ]
+        return contract
+
     def convert_saved_run_to_v1(self):
         state = self.fixture.saved()
         contract = self.legacy_contract()
@@ -805,30 +823,90 @@ class ReadinessFixtureTest(unittest.TestCase):
                 contract["budgets"]["max_cost_usd"] = value
                 with self.assertRaisesRegex(delivery.ContractError, "positive finite decimal"):
                     delivery.validate_contract(contract)
-        contract = copy.deepcopy(self.fixture.contract)
-        contract["controller"]["command"] = ["kimi"]
-        contract["controller"].update({
-            "service_type": "kimi", "service_vendor": "moonshot",
-            "service_endpoint": "https://api.kimi.ai/coding/v1",
-            "model_alias": "kimi-code/kimi-for-coding",
-        })
-        contract["executor"]["command"] = ["codex", "exec"]
-        for reviewer in contract["reviewers"]:
-            reviewer["command"] = ["codex", "exec"]
-        for kind, name, spec in [("controller", "", contract["controller"]),
-                                 ("executor", "", contract["executor"])] + [
-                                     ("reviewer", item["id"], item) for item in contract["reviewers"]]:
-            spec["provider_spend_limit"] = {"provider": spec["provider"], "cap": "1.00",
-                                            "currency": "USD", "confirmed_at": "2026-12-12T00:00:00Z"}
-        contract["authorized_external_actions"] = [
-            delivery.role_action("controller", "", contract["controller"]),
-            delivery.role_action("executor", "", contract["executor"]),
-            delivery.role_action("reviewer", "fresh", contract["reviewers"][0]),
-        ]
+        contract = self.real_contract()
+        for spec in [contract["controller"], contract["executor"]] + contract["reviewers"]:
+            spec["provider_spend_limit"] = {
+                "provider": spec.get("service_vendor", spec["provider"]), "cap": "1.00",
+                "currency": "USD", "confirmed_at": "2026-12-12T00:00:00Z"}
         contract["executor"]["provider_spend_limit"]["cap"] = "Infinity"
         with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
             with self.assertRaisesRegex(delivery.ContractError, "provider_spend_limit.cap.*positive finite"):
                 delivery.validate_contract(contract)
+
+    def test_subscription_access_needs_no_spend_attestation(self):
+        contract = self.real_contract()
+        specs = [contract["controller"], contract["executor"]] + contract["reviewers"]
+        for spec in specs:
+            spec["access_mode"] = "subscription"
+        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+            validated = delivery.validate_contract(contract)
+        validated_specs = [validated["controller"], validated["executor"]] + validated["reviewers"]
+        self.assertTrue(all(spec["access_mode"] == "subscription" for spec in validated_specs))
+        self.assertTrue(all("provider_spend_limit" not in spec for spec in validated_specs))
+        self.assertTrue(all("access_mode" not in action
+                            for action in validated["authorized_external_actions"]))
+
+    def test_metered_api_attestation_is_optional_and_legacy_contracts_remain_valid(self):
+        explicit = self.real_contract()
+        specs = [explicit["controller"], explicit["executor"]] + explicit["reviewers"]
+        for spec in specs:
+            spec["access_mode"] = "metered_api"
+        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+            validated = delivery.validate_contract(explicit)
+        self.assertTrue(all(spec["access_mode"] == "metered_api" for spec in
+                            [validated["controller"], validated["executor"]] + validated["reviewers"]))
+
+        legacy = self.real_contract()
+        for spec in [legacy["controller"], legacy["executor"]] + legacy["reviewers"]:
+            spec["provider_spend_limit"] = {
+                "provider": spec.get("service_vendor", spec["provider"]), "cap": "1.00",
+                "currency": "USD", "confirmed_at": "2026-12-15T00:00:00Z"}
+        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+            validated = delivery.validate_contract(legacy)
+        self.assertTrue(all(spec["access_mode"] == "metered_api" for spec in
+                            [validated["controller"], validated["executor"]] + validated["reviewers"]))
+
+        for scenario in ("missing", "invalid", "subscription-attestation"):
+            contract = self.real_contract()
+            specs = [contract["controller"], contract["executor"]] + contract["reviewers"]
+            if scenario == "invalid":
+                for spec in specs:
+                    spec["access_mode"] = "unspecified"
+            elif scenario == "subscription-attestation":
+                for spec in specs:
+                    spec["access_mode"] = "subscription"
+                    spec["provider_spend_limit"] = {
+                        "provider": spec.get("service_vendor", spec["provider"]), "cap": "1.00",
+                        "currency": "USD", "confirmed_at": "2026-12-15T00:00:00Z"}
+            expected = "access_mode" if scenario != "subscription-attestation" else "not applicable"
+            with self.subTest(scenario=scenario), \
+                    unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
+                    self.assertRaisesRegex(delivery.ContractError, expected):
+                delivery.validate_contract(contract)
+
+    def test_validate_emits_a_human_reviewable_owner_summary_without_writes(self):
+        for spec in [self.fixture.contract["controller"], self.fixture.contract["executor"]] \
+                + self.fixture.contract["reviewers"]:
+            spec["access_mode"] = "subscription"
+        self.fixture.write_contract()
+        before = delivery.snapshot_tree(str(self.fixture.repository))
+        result = delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
+        summary = result["owner_summary"]
+        self.assertEqual(summary["confirmation_question"], "Run this exact contract?")
+        self.assertEqual(summary["task"], self.fixture.contract["task"])
+        self.assertEqual(summary["allowed_writes"], ["result.txt"])
+        self.assertEqual(summary["artifacts"], ["result.txt"])
+        self.assertEqual(summary["state_dir"], os.path.realpath(self.fixture.state))
+        self.assertEqual(summary["budgets"], self.fixture.contract["budgets"])
+        self.assertEqual(summary["authorized_external_actions"],
+                         self.fixture.contract["authorized_external_actions"])
+        self.assertEqual(len(summary["roles"]), 3)
+        self.assertTrue(all(role["access_mode"] == "subscription" for role in summary["roles"]))
+        self.assertTrue(all("provider_spend_limit" not in role for role in summary["roles"]))
+        self.assertEqual(summary["checks"][0]["external_call"], False)
+        self.assertEqual(delivery.snapshot_tree(str(self.fixture.repository)), before)
+        self.assertFalse(self.fixture.state.exists())
+        self.assertEqual(self.fixture.calls("controller"), [])
 
     def test_initial_controller_process_recovers_identity_usage_and_decision(self):
         real_atomic = delivery.atomic_json

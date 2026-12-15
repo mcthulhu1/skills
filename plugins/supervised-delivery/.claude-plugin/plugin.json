@@ -1,7 +1,7 @@
 {
   "name": "supervised-delivery",
   "displayName": "Supervised delivery",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "icon": "./assets/icon.png",
   "description": "Evidence-based delivery with a fresh Kimi controller, a resumable Codex CLI executor, mandatory diff verification, independent reviewers and recoverable checkpoints.",
   "author": {

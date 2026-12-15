@@ -7,7 +7,7 @@ description: >-
   controller/executor delivery, supervised implementation, checkpoint delegation or recovery. Requires exact
   authorization for every external model/reviewer/check action; never bypass repository or owner boundaries.
 metadata:
-  version: "0.2.1"
+  version: "0.2.2"
 ---
 
 # Supervised delivery
@@ -27,7 +27,7 @@ Copy [contract.example.json](contract.example.json) outside the product worktree
 
 Canonical role action format is `controller:<compact-json>`, `executor:<compact-json>` and `reviewer:<id>:<compact-json>`. The object has `command`, `model`, `provider` and `effort` in that order. Check format is `check:<id>:<compact-json-argv>`. Compact JSON has no spaces after commas or colons. Changing any identity field or check argv requires a new exact authorization.
 
-For real paid use, every role also needs `provider_spend_limit`: a non-secret owner attestation containing provider, positive cap, currency and confirmation time. It is not a billing API verification. Configure the actual provider-side spending limit separately; the launcher never reads or prints credentials.
+Every real role declares `access_mode`: `subscription` or `metered_api`. Subscription access uses the CLI's existing subscription and forbids `provider_spend_limit`; do not ask the owner for a dollar cap. Metered-API access makes the non-secret `provider_spend_limit` attestation optional; when present, validate its provider, positive cap, currency and confirmation time without treating it as billing API verification. Legacy schema 2 contracts with an attestation but no `access_mode` remain valid as `metered_api`. A real role with neither an explicit mode nor a legacy attestation fails validation. Exact action authorization and call/token/wall budgets apply in both modes. The launcher never reads or prints credentials.
 
 ## 2. Validate, confirm and run
 
@@ -38,7 +38,7 @@ python3 <skill-directory>/supervised_delivery.py validate /absolute/path/contrac
   --state-dir /absolute/persistent/state-directory --json
 ```
 
-The result contains the contract SHA-256, resolved paths, CLI capabilities, planned calls and maximum counts. Validation starts no controller, executor, reviewer or check and writes neither product worktree nor state. Inspect the complete result and give the owner the contract for confirmation. Start only with the emitted digest:
+The result contains `owner_summary`, the contract SHA-256, resolved paths, CLI capabilities, planned calls and maximum counts. Validation starts no controller, executor, reviewer or check and writes neither product worktree nor state. Show the owner a human-readable rendering of `owner_summary` in their language: repository, task, exact writes/actions/artifacts, roles and access modes, checks, budgets, existing Git status and exact external authorizations. Ask only «Запускаем этот контракт?» (or the owner's language equivalent). Do not ask the owner to interpret, compare or retype the digest. After the owner explicitly confirms that summary, the current agent—not the owner—supplies the emitted digest to bind the run to the validated bytes:
 
 ```bash
 python3 <skill-directory>/supervised_delivery.py run /absolute/path/contract.json \

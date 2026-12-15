@@ -4265,6 +4265,9 @@ class LogicTest(unittest.TestCase):
         self.assertIn(delivery.role_action("reviewer", reviewer["id"], reviewer),
                       example["authorized_external_actions"])
         self.assertIn("-B", example["definition_of_done"]["checks"][1]["command"])
+        roles = [example["controller"], example["executor"]] + example["reviewers"]
+        self.assertTrue(all(role["access_mode"] == "subscription" for role in roles))
+        self.assertTrue(all("provider_spend_limit" not in role for role in roles))
         self.assertNotIn("## What I did not check", (PLUGIN / "SKILL.md").read_text())
         delivery.check_no_secrets(example)
 

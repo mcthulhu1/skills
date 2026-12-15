@@ -42,12 +42,7 @@
     "model_alias": "kimi-code/kimi-for-coding",
     "home": "/absolute/path/to/kimi-home",
     "estimated_tokens": 20000,
-    "provider_spend_limit": {
-      "provider": "moonshot",
-      "cap": "1.00",
-      "currency": "USD",
-      "confirmed_at": "2026-01-01T00:00:00Z"
-    },
+    "access_mode": "subscription",
     "external_call": true
   },
   "executor": {
@@ -57,12 +52,7 @@
     "provider": "openai",
     "home": "/absolute/path/to/executor-codex-home",
     "estimated_tokens": 30000,
-    "provider_spend_limit": {
-      "provider": "openai",
-      "cap": "1.00",
-      "currency": "USD",
-      "confirmed_at": "2026-01-01T00:00:00Z"
-    },
+    "access_mode": "subscription",
     "external_call": true
   },
   "reviewers": [
@@ -74,12 +64,7 @@
       "provider": "openai",
       "home": "/absolute/path/to/reviewer-codex-home",
       "estimated_tokens": 20000,
-      "provider_spend_limit": {
-        "provider": "openai",
-        "cap": "1.00",
-        "currency": "USD",
-        "confirmed_at": "2026-01-01T00:00:00Z"
-      },
+      "access_mode": "subscription",
       "requirements": "Review the complete diff and evidence. Reject incorrect behavior, missing tests and changes outside the requested scope.",
       "required": true,
       "external_call": true,
