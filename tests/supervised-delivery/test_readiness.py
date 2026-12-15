@@ -1,5 +1,6 @@
 """Discriminating offline regressions for supervised-delivery SD-01 through SD-10."""
 import copy
+import datetime
 import hashlib
 import json
 import os
@@ -128,12 +129,167 @@ class ReadinessFixtureTest(unittest.TestCase):
         digest = hashlib.sha256(self.fixture.contract_path.read_bytes()).hexdigest()
         return delivery.migrate_state(str(self.fixture.contract_path), str(self.fixture.state), digest)
 
+    def budget_blocked(self, legacy=False):
+        self.fixture.contract["budgets"]["max_total_tokens"] = 4
+        for spec in [self.fixture.contract["controller"], self.fixture.contract["executor"]] \
+                + self.fixture.contract["reviewers"]:
+            spec["estimated_tokens"] = 2
+        result = self.fixture.run(FAKE_START_CORRECT="1")
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(self.fixture.saved()["status"], "blocked_budget")
+        if legacy:
+            state = self.fixture.saved()
+            state["status"] = "failed"
+            self.fixture.state.joinpath("state.json").write_text(delivery.json_text(state))
+        before = {role: len(self.fixture.calls(role)) for role in ("controller", "executor", "reviewer")}
+        self.fixture.contract["budgets"]["max_total_tokens"] = 10000
+        self.fixture.write_contract()
+        return before
+
+    def amend(self):
+        digest = hashlib.sha256(self.fixture.contract_path.read_bytes()).hexdigest()
+        with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
+            return delivery.amend_budgets(str(self.fixture.contract_path), str(self.fixture.state), digest)
+
+    def test_budget_amendment_resumes_without_repeating_executor(self):
+        before = self.budget_blocked()
+        result = self.amend()
+        self.assertTrue(result["amended"])
+        self.assertFalse(result["idempotent"])
+        self.assertEqual(self.fixture.saved()["status"], "ready")
+        self.assertEqual({role: len(self.fixture.calls(role)) for role in before}, before)
+        self.assertTrue(self.amend()["idempotent"])
+        completed = self.fixture.run()
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(self.fixture.repository.joinpath("result.txt").read_text(), "done\n")
+        self.assertEqual(len(self.fixture.calls("controller")), before["controller"] + 1)
+        self.assertEqual(len(self.fixture.calls("executor")), before["executor"])
+        self.assertEqual(len(self.fixture.calls("reviewer")), before["reviewer"] + 1)
+
+    def test_legacy_budget_failure_can_be_amended(self):
+        before = self.budget_blocked(legacy=True)
+        result = self.amend()
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual({role: len(self.fixture.calls(role)) for role in before}, before)
+
+    def test_budget_amendment_rejects_decrease_and_nonbudget_change(self):
+        for mode in ("decrease", "nonbudget"):
+            with self.subTest(mode=mode):
+                self.fresh()
+                before = self.budget_blocked()
+                if mode == "decrease":
+                    self.fixture.contract["budgets"]["max_total_tokens"] = 3
+                else:
+                    self.fixture.contract["task"] = "unauthorized task change"
+                self.fixture.write_contract()
+                with self.assertRaises(delivery.ContractError):
+                    self.amend()
+                self.assertEqual({role: len(self.fixture.calls(role)) for role in before}, before)
+                self.assertFalse(self.fixture.repository.joinpath("result.txt").exists())
+
+    def test_budget_amendment_rechecks_state_after_locking(self):
+        self.budget_blocked()
+        real_verify = delivery.Delivery.verify_budget_amendment_safety
+        changed = [False]
+
+        def mutate_between_checks(instance, state):
+            real_verify(instance, state)
+            if not changed[0]:
+                changed[0] = True
+                state["status"] = "ready"
+                self.fixture.state.joinpath("state.json").write_text(delivery.json_text(state))
+
+        with unittest.mock.patch.object(delivery.Delivery, "verify_budget_amendment_safety",
+                                        side_effect=mutate_between_checks, autospec=True):
+            with self.assertRaisesRegex(delivery.DeliveryError, "changed during budget amendment"):
+                self.amend()
+        self.assertTrue(changed[0])
+        self.assertFalse(self.fixture.state.joinpath("budget-amendments").exists())
+
+    def test_budget_amendment_recovers_prepared_journal(self):
+        before = self.budget_blocked()
+        real_write = delivery.atomic_write
+        contract_path = self.fixture.state / "contract.json"
+
+        def interrupt(path, text):
+            if os.path.realpath(path) == os.path.realpath(contract_path):
+                raise OSError("synthetic interruption after new state write")
+            return real_write(path, text)
+
+        with unittest.mock.patch.dict(os.environ, self.fixture.environment()), \
+                unittest.mock.patch.object(delivery, "atomic_write", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                self.amend()
+        self.assertEqual(self.fixture.saved()["status"], "ready")
+        journal = self.fixture.state / "budget-amendments" / hashlib.sha256(
+            self.fixture.contract_path.read_bytes()).hexdigest() / "journal.json"
+        self.assertEqual(json.loads(journal.read_text())["status"], "prepared")
+        result = self.amend()
+        self.assertFalse(result["idempotent"])
+        self.assertEqual(json.loads(journal.read_text())["status"], "completed")
+        self.assertTrue(self.amend()["idempotent"])
+        self.assertEqual({role: len(self.fixture.calls(role)) for role in before}, before)
+
+    def test_validate_rejects_impossible_estimated_and_historical_forecasts(self):
+        self.fixture.contract["budgets"]["max_total_tokens"] = 20
+        self.fixture.write_contract()
+        with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
+            with self.assertRaisesRegex(delivery.ContractError, "minimum estimated required chain"):
+                delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
+        self.fresh()
+        with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
+            for kind, name, spec, total in (
+                    ("controller", "", self.fixture.contract["controller"], 2),
+                    ("executor", "", self.fixture.contract["executor"], 2),
+                    ("reviewer", "fresh", self.fixture.contract["reviewers"][0], 20000)):
+                intent = {"intent_id": 99, "kind": kind, "name": name,
+                          "action": delivery.role_action(kind, name, spec), "paid": True, "status": "completed",
+                          "actual": {"total_tokens": total, "input_tokens": total - 1, "output_tokens": 1}}
+                delivery.record_usage_profile("manual-forecast-" + kind, intent)
+            self.fixture.write_contract()
+            with self.assertRaisesRegex(delivery.ContractError, "historical p95 forecast"):
+                delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
+        self.assertEqual(self.fixture.calls("controller"), [])
+
+    def test_budget_amendment_adds_bundle_to_unreviewed_legacy_evidence(self):
+        before = self.budget_blocked()
+        state = self.fixture.saved()
+        evidence_path = self.fixture.state / state["current_evidence"]
+        evidence = json.loads(evidence_path.read_text())
+        evidence.pop("review_bundle")
+        evidence_path.write_text(delivery.json_text(evidence))
+        digest = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+        state["active_attempt"]["evidence_sha256"] = digest
+        self.fixture.state.joinpath("state.json").write_text(delivery.json_text(state))
+        self.amend()
+        completed = self.fixture.run()
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(len(self.fixture.calls("controller")), before["controller"] + 1)
+        self.assertEqual(len(self.fixture.calls("executor")), before["executor"])
+        self.assertEqual(len(self.fixture.calls("reviewer")), before["reviewer"] + 1)
+        final_state = self.fixture.saved()
+        final_evidence = json.loads(self.fixture.state.joinpath(final_state["current_evidence"]).read_text())
+        self.assertIn("review_bundle", final_evidence)
+        self.assertGreater(final_evidence["attempt"], 0)
+
+    def test_budget_amendment_extends_expired_wall_deadline(self):
+        before = self.budget_blocked()
+        state = self.fixture.saved()
+        state["wall_deadline_at"] = "2000-01-01T00:00:00+00:00"
+        self.fixture.state.joinpath("state.json").write_text(delivery.json_text(state))
+        self.fixture.contract["budgets"]["wall_seconds"] = 120
+        self.fixture.write_contract()
+        self.amend()
+        deadline = datetime.datetime.fromisoformat(self.fixture.saved()["wall_deadline_at"])
+        self.assertGreater(deadline, datetime.datetime.now(datetime.timezone.utc))
+        self.assertEqual({role: len(self.fixture.calls(role)) for role in before}, before)
+
     def test_exact_total_token_ceiling_stops_the_next_paid_call(self):
         self.fixture.contract["budgets"]["max_total_tokens"] = 4
         for spec in [self.fixture.contract["controller"], self.fixture.contract["executor"]] + self.fixture.contract["reviewers"]:
             spec["estimated_tokens"] = 2
         result = self.fixture.run(FAKE_START_CORRECT="1")
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         self.assertIn("budget exhausted before paid call: max_total_tokens", result.stderr)
         self.assertEqual(len(self.fixture.calls("controller")), 1)
         self.assertEqual(len(self.fixture.calls("executor")), 1)
@@ -145,7 +301,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         for spec in [self.fixture.contract["controller"], self.fixture.contract["executor"]] + self.fixture.contract["reviewers"]:
             spec["estimated_cost_usd"] = "0.01"
         result = self.fixture.run(FAKE_START_CORRECT="1")
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         self.assertIn("budget exhausted before paid call: max_cost_usd", result.stderr)
         self.assertEqual(self.fixture.calls("reviewer"), [])
         intents = self.fixture.saved()["intents"]
@@ -160,6 +316,88 @@ class ReadinessFixtureTest(unittest.TestCase):
         executor = next(item for item in self.fixture.saved()["intents"] if item["kind"] == "executor")
         self.assertEqual(executor["actual"]["availability"], "unknown")
         self.assertIsNone(executor["actual"]["total_tokens"])
+
+    def test_cached_usage_is_split_and_profiled_without_double_counting(self):
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_CACHED_USAGE="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state = self.fixture.saved()
+        executor = next(item for item in state["intents"] if item["kind"] == "executor")
+        self.assertEqual(executor["actual"]["total_tokens"], 12)
+        self.assertEqual(executor["actual"]["cached_input_tokens"], 6)
+        self.assertEqual(executor["actual"]["uncached_input_tokens"], 4)
+        summary = delivery.usage_summary(state)
+        self.assertEqual(summary["actual_totals"]["total_tokens"], 28)
+        self.assertEqual(summary["actual_totals"]["cached_input_tokens"], 12)
+        self.assertEqual(summary["actual_totals"]["uncached_input_tokens"], 8)
+        with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
+            statistics = delivery.usage_statistics(delivery.role_action(
+                "reviewer", "fresh", self.fixture.contract["reviewers"][0]))
+        self.assertEqual(statistics["samples"], 1)
+        self.assertEqual(statistics["p95_total_tokens"], 12)
+        report = self.fixture.state.joinpath("report.md").read_text()
+        self.assertIn("Actual total: 28", report)
+        self.assertIn("cached: 12", report)
+
+    def test_offline_fake_without_xdg_does_not_touch_user_usage_profile(self):
+        intent = {"intent_id": 1, "kind": "executor", "name": "", "action": "executor:{}",
+                  "paid": True, "status": "completed", "actual": {"total_tokens": 2}}
+        environment = {"SUPERVISED_DELIVERY_OFFLINE_FAKE": "1"}
+        with unittest.mock.patch.dict(os.environ, environment):
+            os.environ.pop("XDG_STATE_HOME", None)
+            with unittest.mock.patch.object(delivery, "usage_profile_path",
+                                            side_effect=AssertionError("production profile must not be touched")):
+                delivery.record_usage_profile("offline-only", intent)
+                self.assertEqual(delivery.load_usage_profiles(), {"version": 1, "roles": {}})
+
+    def test_review_bundle_contains_new_file_and_raw_checks_and_scopes_prompts(self):
+        self.fixture.contract["executor_context"] = {"paths": ["existing.txt"]}
+        self.fixture.contract["executor_check_policy"] = "launcher_only"
+        result = self.fixture.run(FAKE_START_CORRECT="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state = self.fixture.saved()
+        evidence = json.loads(self.fixture.state.joinpath(state["current_evidence"]).read_text())
+        bundle_metadata = evidence["review_bundle"]
+        bundle_path = self.fixture.state / bundle_metadata["path"]
+        self.assertEqual(delivery.sha256_file(str(bundle_path)), bundle_metadata["sha256"])
+        bundle = json.loads(bundle_path.read_text())
+        changed = next(item for item in bundle["changed_files"] if item["path"] == "result.txt")
+        self.assertEqual(changed["content"], "done\n")
+        self.assertEqual(changed["content_status"], "included")
+        self.assertEqual(bundle["checks"][0]["stdout"]["content"], "")
+        self.assertEqual(bundle["checks"][0]["stderr"]["content"], "")
+        self.assertEqual(bundle["tree_sha256"], evidence["tree_sha256"])
+        executor_prompt = next(self.fixture.state.glob("checkpoints/*/*/executor-turn-*/prompt.txt")).read_text()
+        self.assertIn("pre-existing edit", executor_prompt)
+        self.assertIn("launcher_only", executor_prompt)
+        self.assertNotIn(str(self.fixture.directory / "kimi-home"), executor_prompt)
+        self.assertNotIn(str(self.fixture.directory / "reviewer-codex-home"), executor_prompt)
+        reviewer_prompt = next(self.fixture.state.glob("checkpoints/*/*/reviews/*/prompt.txt")).read_text()
+        self.assertIn("Review bundle:", reviewer_prompt)
+        self.assertNotIn(str(self.fixture.directory / "codex-home"), reviewer_prompt)
+        resume_prompt = self.fixture.state.joinpath("turns/controller-0002/prompt.txt").read_text()
+        self.assertIn("Contract SHA-256:", resume_prompt)
+        self.assertNotIn("CONTRACT:", resume_prompt)
+        self.assertLess(resume_prompt.count("executor-turn"), 2)
+        self.assertIn("отчет", delivery.prompt_json_text({"path": "отчет"}))
+
+    def test_review_bundle_tampering_blocks_acceptance(self):
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_BUNDLE_WRITE="1")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("review bundle content changed", result.stderr)
+        self.assertFalse(self.fixture.repository.joinpath("result.txt").exists())
+
+    def test_executor_context_validation_rejects_secret_missing_and_oversized_paths(self):
+        self.fixture.repository.joinpath(".env").write_text("synthetic placeholder\n")
+        scenarios = (".env", "missing.txt", "existing.txt")
+        for path in scenarios:
+            with self.subTest(path=path):
+                context = {"paths": [path]}
+                if path == "existing.txt":
+                    context["max_file_bytes"] = 1
+                contract = copy.deepcopy(self.fixture.contract)
+                contract["executor_context"] = context
+                with self.assertRaises(delivery.ContractError):
+                    delivery.validate_contract(contract)
 
     def test_role_and_total_call_ceilings_stop_the_next_attempt(self):
         for role in ("controller", "executor", "reviewer", "check"):
@@ -898,6 +1136,10 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertEqual(summary["artifacts"], ["result.txt"])
         self.assertEqual(summary["state_dir"], os.path.realpath(self.fixture.state))
         self.assertEqual(summary["budgets"], self.fixture.contract["budgets"])
+        self.assertEqual(summary["budget_analysis"]["enforcement"], "admission_only")
+        self.assertEqual(summary["budget_analysis"]["minimum_estimated_total_tokens"], 40)
+        self.assertEqual(summary["executor_check_policy"], "run_before_launcher")
+        self.assertEqual(summary["executor_context"]["paths"], [])
         self.assertEqual(summary["authorized_external_actions"],
                          self.fixture.contract["authorized_external_actions"])
         self.assertEqual(len(summary["roles"]), 3)

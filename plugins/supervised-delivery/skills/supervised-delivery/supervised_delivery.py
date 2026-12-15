@@ -25,11 +25,14 @@ import threading
 import time
 import uuid
 
-VERSION = "0.2.7"
+VERSION = "0.3.0"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_VERDICT_BYTES = 256 * 1024
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+MAX_REVIEW_FILE_BYTES = 256 * 1024
+MAX_REVIEW_BUNDLE_BYTES = 2 * 1024 * 1024
+USAGE_PROFILE_SAMPLES = 20
 GIT_TIMEOUT_SECONDS = 30
 SECRET_KEY = re.compile(r"(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)", re.I)
 SECRET_VALUE = re.compile(
@@ -70,7 +73,8 @@ SECRET_FILE_NAMES = {
 SECRET_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".ovpn")
 GIT_STATE_KEYS = ("head", "branch", "index_sha256", "config_sha256", "metadata_sha256")
 SAFE_USAGE_FIELDS = {"max_total_tokens", "max_input_tokens", "max_output_tokens", "estimated_tokens",
-                     "input_tokens", "output_tokens", "total_tokens", "cached_input_tokens"}
+                     "input_tokens", "output_tokens", "total_tokens", "cached_input_tokens",
+                     "uncached_input_tokens"}
 
 
 class DeliveryError(Exception):
@@ -79,6 +83,16 @@ class DeliveryError(Exception):
 
 class ContractError(DeliveryError):
     exit_code = 2
+
+
+class BudgetExhausted(DeliveryError):
+    exit_code = 5
+
+    def __init__(self, message, budget_key=None, used=None, required=None):
+        super().__init__(message)
+        self.budget_key = budget_key
+        self.used = used
+        self.required = required
 
 
 class LockBusy(DeliveryError):
@@ -95,6 +109,11 @@ def utcnow():
 
 def json_text(value):
     return json.dumps(value, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+
+
+def prompt_json_text(value):
+    """UTF-8 JSON for prompts/bundles only; persisted evidence keeps its legacy byte format."""
+    return json.dumps(value, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
 
 
 def secure_write(path, text):
@@ -472,6 +491,41 @@ def validate_contract(source, base_dir=None):
         if not allowed(path, contract["allowed_writes"]):
             raise ContractError(f"artifact is not in allowed_writes: {path}")
 
+    executor_policy = contract.get("executor_check_policy", "run_before_launcher")
+    if executor_policy not in ("run_before_launcher", "launcher_only"):
+        raise ContractError("executor_check_policy must be run_before_launcher or launcher_only")
+    contract["executor_check_policy"] = executor_policy
+    executor_context = contract.get("executor_context", {})
+    if not isinstance(executor_context, dict) \
+            or set(executor_context) - {"paths", "max_file_bytes", "max_total_bytes"}:
+        raise ContractError("executor_context accepts only paths, max_file_bytes and max_total_bytes")
+    context_paths = executor_context.get("paths", [])
+    if not isinstance(context_paths, list) or not all(isinstance(path, str) and path for path in context_paths) \
+            or len(set(context_paths)) != len(context_paths):
+        raise ContractError("executor_context.paths must be a unique array of repository-relative file paths")
+    max_file_bytes = executor_context.get("max_file_bytes", 64 * 1024)
+    max_total_bytes = executor_context.get("max_total_bytes", 256 * 1024)
+    if type(max_file_bytes) is not int or not 0 < max_file_bytes <= MAX_CAPTURE_BYTES \
+            or type(max_total_bytes) is not int or not 0 < max_total_bytes <= MAX_EVIDENCE_BYTES:
+        raise ContractError("executor_context byte limits exceed their supported bounds")
+    context_total = 0
+    for path in context_paths:
+        validate_repository_path(path, "executor_context.paths entries")
+        if secret_file_path(path):
+            raise ContractError("executor_context.paths must not include common secret files")
+        absolute = os.path.realpath(os.path.join(repository, path))
+        ensure_inside(absolute, repository, "executor context path")
+        if os.path.islink(absolute) or not os.path.isfile(absolute):
+            raise ContractError(f"executor context is not a regular file: {path}")
+        size = os.path.getsize(absolute)
+        if size > max_file_bytes:
+            raise ContractError(f"executor context file exceeds max_file_bytes: {path}")
+        context_total += size
+    if context_total > max_total_bytes:
+        raise ContractError("executor_context contents exceed max_total_bytes")
+    contract["executor_context"] = {"paths": list(context_paths), "max_file_bytes": max_file_bytes,
+                                      "max_total_bytes": max_total_bytes}
+
     for role in ("controller", "executor"):
         spec = contract.get(role)
         if not isinstance(spec, dict):
@@ -557,6 +611,104 @@ class FileLock:
             fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
             self.stream.close()
             self.stream = None
+
+
+def user_state_root(create=False):
+    override = os.environ.get("XDG_STATE_HOME")
+    if override:
+        root = os.path.realpath(os.path.abspath(os.path.expanduser(override)))
+    else:
+        root = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "state")
+    root = os.path.join(root, "supervised-delivery")
+    if create:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+    return root
+
+
+def usage_profile_path(create=False):
+    return os.path.join(user_state_root(create), "usage-profiles.json")
+
+
+def load_usage_profiles():
+    if offline_fake_enabled() and not os.environ.get("XDG_STATE_HOME"):
+        return {"version": 1, "roles": {}}
+    path = usage_profile_path()
+    if not os.path.isfile(path):
+        return {"version": 1, "roles": {}}
+    if os.path.getsize(path) > MAX_EVIDENCE_BYTES:
+        raise DeliveryError("usage profile exceeds its size limit")
+    value = load_json(path)
+    if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("roles"), dict):
+        raise DeliveryError("usage profile has an invalid structure")
+    return value
+
+
+def record_usage_profile(run_id, intent):
+    if offline_fake_enabled() and not os.environ.get("XDG_STATE_HOME"):
+        return
+    if not intent.get("paid") or intent.get("status") not in ("completed", "failed"):
+        return
+    actual = intent.get("actual", {})
+    if type(actual.get("total_tokens")) is not int:
+        return
+    action = intent.get("action")
+    if not isinstance(action, str) or not action:
+        return
+    path = usage_profile_path(create=True)
+    with FileLock(path + ".lock"):
+        profile = load_usage_profiles()
+        role = profile["roles"].setdefault(action, {
+            "kind": intent.get("kind"), "name": intent.get("name", ""), "samples": []})
+        marker = f"{run_id}:{intent.get('intent_id')}"
+        sample = {"id": marker, "recorded_at": utcnow()}
+        for key in ("input_tokens", "cached_input_tokens", "uncached_input_tokens",
+                    "output_tokens", "total_tokens"):
+            value = actual.get(key)
+            sample[key] = value if type(value) is int and value >= 0 else None
+        role["samples"] = [item for item in role.get("samples", [])
+                           if isinstance(item, dict) and item.get("id") != marker]
+        role["samples"].append(sample)
+        role["samples"] = role["samples"][-USAGE_PROFILE_SAMPLES:]
+        atomic_json(path, profile)
+
+
+def usage_statistics(action):
+    role = load_usage_profiles()["roles"].get(action)
+    if not isinstance(role, dict):
+        return None
+    samples = [item for item in role.get("samples", [])
+               if isinstance(item, dict) and type(item.get("total_tokens")) is int]
+    if not samples:
+        return None
+    totals = sorted(item["total_tokens"] for item in samples)
+    index = max(0, min(len(totals) - 1, (95 * len(totals) + 99) // 100 - 1))
+    return {"samples": len(totals), "p95_total_tokens": totals[index],
+            "max_total_tokens": totals[-1], "last_total_tokens": samples[-1]["total_tokens"]}
+
+
+def usage_summary(state):
+    intents = []
+    totals = {key: 0 for key in ("input_tokens", "cached_input_tokens", "uncached_input_tokens",
+                                 "output_tokens", "total_tokens")}
+    unknown = 0
+    for intent in state.get("intents", []):
+        if not intent.get("paid"):
+            continue
+        actual = intent.get("actual", {})
+        item = {"intent_id": intent.get("intent_id"), "kind": intent.get("kind"),
+                "name": intent.get("name", ""), "status": intent.get("status"),
+                "estimated": copy.deepcopy(intent.get("estimated")), "actual": copy.deepcopy(actual)}
+        intents.append(item)
+        if intent.get("status") not in ("completed", "failed"):
+            continue
+        if type(actual.get("total_tokens")) is not int:
+            unknown += 1
+        for key in totals:
+            value = actual.get(key)
+            if type(value) is int and value >= 0:
+                totals[key] += value
+    return {"intents": intents, "actual_totals": totals, "unknown_actual_intents": unknown,
+            "semantics": "raw provider usage; cached input is included in input and total tokens"}
 
 
 def sha256_file(path, dir_fd=None):
@@ -2165,11 +2317,54 @@ class Delivery:
         if not offline_fake_enabled() and self.contract["controller"].get("service_type") is not None:
             verify_kimi_service(self.contract["controller"])
 
-    def role_contract(self):
-        contract = copy.deepcopy(self.contract)
+    def role_contract(self, kind):
+        keys = ("schema_version", "task", "definition_of_done", "allowed_writes",
+                "allowed_actions", "forbidden_actions")
+        contract = {key: copy.deepcopy(self.contract[key]) for key in keys}
         contract["repository"] = self.repository
         contract["note"] = "This is the isolated worktree copy. Never access or modify the original repository path."
+        if kind == "controller":
+            contract["budgets"] = copy.deepcopy(self.contract["budgets"])
+            contract["executor_check_policy"] = self.contract["executor_check_policy"]
+            contract["reviewers"] = [{"id": item["id"], "requirements": item["requirements"],
+                                      "required": item.get("required", True)}
+                                     for item in self.contract["reviewers"]]
+            contract["authorized_external_actions"] = copy.deepcopy(self.contract["authorized_external_actions"])
+        elif kind == "executor":
+            contract["executor_check_policy"] = self.contract["executor_check_policy"]
+            contract["executor_context"] = copy.deepcopy(self.contract["executor_context"])
+            contract["authorized_external_actions"] = [role_action("executor", "", self.contract["executor"])]
+        elif kind == "reviewer":
+            contract["authorized_external_actions"] = []
+        else:
+            raise DeliveryError(f"unsupported role contract projection: {kind}")
         return contract
+
+    def executor_context_text(self):
+        context = self.contract["executor_context"]
+        if not context["paths"]:
+            return "No preloaded executor context is declared."
+        sections = ["The owner declared the following bounded local sources. Use them before exploratory reads.",
+                    "For plan-only work, do not inspect implementation files outside this list and the allowed writes "
+                    "unless the task explicitly requires it. This is prompt guidance, not an OS read boundary."]
+        total = 0
+        for path in context["paths"]:
+            absolute = os.path.realpath(os.path.join(self.repository, path))
+            ensure_inside(absolute, self.repository, "executor context path")
+            if os.path.islink(absolute) or not os.path.isfile(absolute):
+                raise DeliveryError(f"executor context is no longer a regular file: {path}")
+            size = os.path.getsize(absolute)
+            if size > context["max_file_bytes"] or total + size > context["max_total_bytes"]:
+                raise DeliveryError(f"executor context exceeds its confirmed byte limit: {path}")
+            with open(absolute, "rb") as stream:
+                data = stream.read()
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DeliveryError(f"executor context is not UTF-8 text: {path}") from exc
+            total += size
+            sections.append(f"--- BEGIN {path} ({size} bytes) ---\n{text}\n--- END {path} ---")
+        return "\n\n".join(sections)
 
     def event(self, kind, **details):
         append_json(self.events_path, {"time": utcnow(), "run_id": self.state["run_id"], "kind": kind, **details})
@@ -2187,6 +2382,21 @@ class Delivery:
                  f"- Check invocations: {state['check_invocations']}/{self.contract['budgets']['check_invocations']}",
                  f"- Durable intents: {len(state.get('intents', []))}",
                  f"- Unresolved intents: {sum(item['status'] in ('intended', 'started', 'reconciliation_required') for item in state.get('intents', []))}", ""]
+        summary = usage_summary(state)
+        totals = summary["actual_totals"]
+        lines.extend(["## Usage", "", "Raw provider tokens; cached input is included in input and total tokens.", "",
+                      f"- Actual total: {totals['total_tokens']}",
+                      f"- Input: {totals['input_tokens']}; cached: {totals['cached_input_tokens']}; "
+                      f"uncached: {totals['uncached_input_tokens']}; output: {totals['output_tokens']}",
+                      f"- Paid intents with unknown actual total: {summary['unknown_actual_intents']}"])
+        for item in summary["intents"]:
+            actual = item["actual"].get("total_tokens")
+            estimated = (item["estimated"] or {}).get("estimated_tokens")
+            lines.append(f"- Intent {item['intent_id']} {item['kind']} {item['name']}: "
+                         f"estimated={estimated}; actual={actual}; status={item['status']}")
+        if state.get("pending_owner_action") is not None:
+            lines.append(f"- Pending owner action: `{json.dumps(state['pending_owner_action'], sort_keys=True)}`")
+        lines.append("")
         for checkpoint in state["checkpoints"]:
             lines.append(f"## Checkpoint {checkpoint['number']}: {checkpoint['name']}")
             lines.append("")
@@ -2278,6 +2488,8 @@ class Delivery:
             if saved["contract_sha256"] != self.contract_sha256 or saved["repository"] != self.source_repository:
                 raise ContractError("contract or repository differs from the saved run")
             self.state = saved
+            for intent in self.state.get("intents", []):
+                record_usage_profile(self.state["run_id"], intent)
             deadline = datetime.datetime.fromisoformat(saved["wall_deadline_at"]).timestamp()
             WALL_DEADLINE = time.monotonic() + max(0, deadline - time.time())
             self.prepare_homes()
@@ -2370,6 +2582,11 @@ class Delivery:
         for key in ("input_tokens", "output_tokens", "total_tokens"):
             value = usage.get(key)
             actual[key] = value if type(value) is int and value >= 0 else None
+        cached = usage.get("cached_input_tokens")
+        actual["cached_input_tokens"] = cached if type(cached) is int and cached >= 0 \
+            and actual["input_tokens"] is not None and cached <= actual["input_tokens"] else None
+        actual["uncached_input_tokens"] = actual["input_tokens"] - actual["cached_input_tokens"] \
+            if actual["input_tokens"] is not None and actual["cached_input_tokens"] is not None else None
         if actual["total_tokens"] is None and actual["input_tokens"] is not None and actual["output_tokens"] is not None:
             actual["total_tokens"] = actual["input_tokens"] + actual["output_tokens"]
         cost = usage.get("cost_usd")
@@ -2392,6 +2609,7 @@ class Delivery:
         intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
         intent["exit_code"] = result.get("exit_code")
         self.update_intent_index(intent)
+        record_usage_profile(self.state["run_id"], intent)
         if save:
             self.save()
 
@@ -2512,14 +2730,16 @@ class Delivery:
             if unknown:
                 raise DeliveryError(f"actual usage is unreconciled with {budget_key}; no further paid call is admitted")
             if used + decimal.Decimal(estimated) > decimal.Decimal(budgets[budget_key]):
-                raise DeliveryError(f"budget exhausted before paid call: {budget_key}")
+                raise BudgetExhausted(f"budget exhausted before paid call: {budget_key}", budget_key,
+                                      str(used), str(used + decimal.Decimal(estimated)))
         if "max_cost_usd" in budgets and paid:
             used, unknown = self.usage_total("cost_usd")
             estimate = spec.get("estimated_cost_usd") if spec else None
             if unknown or estimate is None:
                 raise DeliveryError("actual or estimated cost is unknown; no further paid call is admitted")
             if used + decimal.Decimal(estimate) > decimal.Decimal(budgets["max_cost_usd"]):
-                raise DeliveryError("budget exhausted before paid call: max_cost_usd")
+                raise BudgetExhausted("budget exhausted before paid call: max_cost_usd", "max_cost_usd",
+                                      str(used), str(used + decimal.Decimal(estimate)))
         intent = {"intent_id": self.state["next_intent_id"], "kind": kind, "name": name,
                   "directory": relative_path(directory, self.state_dir), "argv": argv, "binding": binding,
                   "action": role_action(kind, name, spec) if kind != "check" else canonical_action(kind, name, argv),
@@ -3145,14 +3365,21 @@ class Delivery:
         os.makedirs(directory, mode=0o700, exist_ok=True)
         binding = self.controller_binding(phase, evidence_sha256)
         atomic_json(os.path.join(directory, "request.json"), binding)
+        resumed = bool(self.state["controller_session_id"])
         details = {"phase": phase, "checkpoint": self.state["current_checkpoint"],
-                   "checkpoints": self.state["checkpoints"]}
+                   "checkpoints": [{key: copy.deepcopy(item.get(key)) for key in
+                                    ("number", "name", "final", "checks", "artifacts", "attempts")}
+                                   for item in self.state["checkpoints"]]}
         if evidence is not None:
-            details["evidence"] = evidence
-        prompt = render(self.template("controller.md"), {
-            "contract": json_text(self.role_contract()), "state_dir": self.state_dir,
-            "phase": phase, "context": json_text(details),
-        })
+            details["evidence"] = {"path": self.state["current_evidence"], "sha256": evidence_sha256}
+        if resumed:
+            prompt = render(self.template("controller-resume.md"), {
+                "contract_sha256": self.contract_sha256, "state_dir": self.state_dir,
+                "phase": phase, "context": prompt_json_text(details)})
+        else:
+            prompt = render(self.template("controller.md"), {
+                "contract": prompt_json_text(self.role_contract("controller")), "state_dir": self.state_dir,
+                "phase": phase, "context": prompt_json_text(details)})
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
@@ -3352,9 +3579,9 @@ class Delivery:
             "accepted_records": None,
         }
         prompt = render(self.template("executor.md"), {
-            "contract": json_text(self.role_contract()), "checkpoint": checkpoint["name"],
+            "contract": prompt_json_text(self.role_contract("executor")), "checkpoint": checkpoint["name"],
             "instruction": instruction, "correction": correction or "None.",
-        })
+            "executor_context": self.executor_context_text()})
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
@@ -3669,6 +3896,79 @@ class Delivery:
             and all(x["exit_code"] == 0 for x in active["checks"]) \
             and all(x["exists"] for x in active["artifacts"])
 
+    def review_text(self, path, include_contents=True):
+        if not include_contents:
+            return {"content": None, "content_status": "omitted_for_bundle_limit"}
+        if os.path.islink(path) or not os.path.isfile(path):
+            return {"content": None, "content_status": "not_regular_file"}
+        size = os.path.getsize(path)
+        if size > MAX_REVIEW_FILE_BYTES:
+            return {"content": None, "content_status": "oversized", "size": size}
+        with open(path, "rb") as stream:
+            data = stream.read()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"content": None, "content_status": "binary_or_non_utf8", "size": size}
+        return {"content": text, "content_status": "included", "size": size}
+
+    def review_bundle_payload(self, evidence, include_contents=True):
+        changed = []
+        for item in evidence["changed_paths"]:
+            record = {"path": item["path"], "before": item.get("before"), "after": item.get("after")}
+            if (item.get("after") or {}).get("type") == "file":
+                record.update(self.review_text(os.path.join(self.repository, item["path"]), include_contents))
+            else:
+                record.update({"content": None, "content_status": "not_present"})
+            changed.append(record)
+        checks = []
+        for item in evidence["checks"]:
+            record = {key: copy.deepcopy(item.get(key)) for key in
+                      ("id", "argv", "cwd", "exit_code", "timed_out", "output_truncated",
+                       "stdout_sha256", "stderr_sha256", "tree_sha256")}
+            for stream_name in ("stdout", "stderr"):
+                path = os.path.join(self.state_dir, item[stream_name])
+                record[stream_name] = self.review_text(path, include_contents)
+            checks.append(record)
+        return {
+            "version": 1, "checkpoint": evidence["checkpoint"], "attempt": evidence["attempt"],
+            "task": self.contract["task"],
+            "review_requirements": [{"id": reviewer["id"], "requirements": reviewer["requirements"]}
+                                    for reviewer in self.contract["reviewers"]],
+            "tree_sha256": evidence["tree_sha256"],
+            "changed_files": changed,
+            "tracked_diff": git_output(self.repository, ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]),
+            "checks": checks,
+            "required_changes": evidence["required_changes"],
+            "artifacts": evidence["artifacts"],
+            "git_status": evidence["git_status"],
+            "launcher_verified": {
+                "git_state": evidence["git_state"],
+                "executor_failure": evidence["executor_failure"],
+                "rollout_identity": evidence.get("rollout_identity"),
+            },
+            "review_boundary": "Launcher-verified facts are trusted; inspect omitted content and actual workspace when needed. "
+                               "Do not re-audit launcher internals without a concrete anomaly.",
+        }
+
+    def write_review_bundle(self, evidence, attempt_directory, revision):
+        payload = self.review_bundle_payload(evidence)
+        text = prompt_json_text(payload)
+        if len(text.encode("utf-8")) > MAX_REVIEW_BUNDLE_BYTES:
+            payload = self.review_bundle_payload(evidence, include_contents=False)
+            text = prompt_json_text(payload)
+        if len(text.encode("utf-8")) > MAX_REVIEW_BUNDLE_BYTES:
+            raise DeliveryError("review bundle exceeds its size limit even with contents omitted")
+        path = os.path.join(self.state_dir, attempt_directory, f"review-bundle-{revision:02d}.json")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as stream:
+                if stream.read() != text:
+                    raise DeliveryError("review bundle changed for an unchanged evidence tree")
+        else:
+            atomic_write_noreplace(path, text)
+        return {"path": relative_path(path, self.state_dir), "sha256": sha256_file(path),
+                "bytes": os.path.getsize(path)}
+
     def evidence_process(self, result):
         item = copy.deepcopy(result)
         for stream_name in ("stdout", "stderr"):
@@ -3679,6 +3979,15 @@ class Delivery:
                     raise DeliveryError("a process log changed after its result was recorded")
                 item[digest_key] = actual
         return item
+
+    def verify_review_bundle(self, evidence):
+        bundle = evidence.get("review_bundle")
+        if bundle is None:
+            return
+        path = os.path.join(self.state_dir, bundle["path"])
+        ensure_inside(path, self.state_dir, "review bundle")
+        if optional_sha256_file(path) != bundle.get("sha256"):
+            raise DeliveryError("review bundle content changed after evidence publication")
 
     def verify_evidence_logs(self, evidence):
         references = [
@@ -3695,6 +4004,7 @@ class Delivery:
         for path, expected in references:
             if optional_sha256_file(path) != expected:
                 raise DeliveryError(f"process log content changed after evidence publication: {relative_path(path, self.state_dir)}")
+        self.verify_review_bundle(evidence)
 
     def verify_acceptance_identities(self, evidence):
         rollout = evidence.get("rollout_identity") or {}
@@ -3778,6 +4088,15 @@ class Delivery:
             and len(active["reviews"]) == len(self.contract["reviewers"]) \
             and all(x["exit_code"] == 0 and not x["verdict_error"] and x["verdict"]["verdict"] == "pass"
                     for x in active["reviews"])
+        legacy_reviews = False
+        previous = None
+        if active.get("evidence"):
+            previous = load_json(os.path.join(self.state_dir, active["evidence"]))
+            self.verify_review_bundle(previous)
+        if active["reviews"] and previous is not None:
+            legacy_reviews = "review_bundle" not in previous
+        if not legacy_reviews:
+            evidence["review_bundle"] = self.write_review_bundle(evidence, active["directory"], revision)
         base_hash = hashlib.sha256(json_text(self.reviewer_evidence(evidence)).encode("utf-8")).hexdigest()
         for review in active["reviews"]:
             if review["verdict"] is not None and review["verdict"].get("evidence_sha256") != base_hash:
@@ -3802,6 +4121,9 @@ class Delivery:
             + [f"check {item['id']} exited {item['exit_code']}" for item in base["checks"] if item["exit_code"] != 0] \
             + [f"artifact missing: {item['path']}" for item in base["artifacts"] if not item["exists"]]
         base["deterministic_ok"] = False
+        if base.get("review_bundle"):
+            base["review_bundle"] = {"sha256": base["review_bundle"]["sha256"],
+                                     "bytes": base["review_bundle"]["bytes"]}
         return base
 
     def guard_reviewer_interruptions(self, reviewer_id):
@@ -3917,12 +4239,13 @@ class Delivery:
         evidence_digest = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
         current_evidence = load_json(input_path)
         prompt = render(self.template("reviewer.md"), {
-            "contract": json_text(self.role_contract()), "requirements": reviewer["requirements"],
+            "contract": prompt_json_text(self.role_contract("reviewer")), "requirements": reviewer["requirements"],
             "evidence_path": input_path, "state_dir": self.state_dir,
             "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
             "checkpoint_number": str(checkpoint["number"]),
             "attempt": str(attempt), "evidence_hash": evidence_digest,
-        })
+            "review_bundle": os.path.join(self.state_dir, evidence["review_bundle"]["path"])
+            if evidence.get("review_bundle") else "not present (legacy evidence)"})
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
@@ -4032,6 +4355,12 @@ class Delivery:
             self.save()
             return
         completed = {review["id"] for review in active["reviews"]}
+        if not completed:
+            current = load_json(evidence_path)
+            if "review_bundle" not in current:
+                if self.write_evidence(checkpoint) is None:
+                    return
+                evidence_path = os.path.join(self.state_dir, active["evidence"])
         for reviewer in self.contract["reviewers"]:
             if reviewer["id"] in completed:
                 continue
@@ -4097,6 +4426,8 @@ class Delivery:
             return 0
         if self.state["status"] == "failed":
             raise DeliveryError("saved run is failed; inspect report.md and logs before starting a new run")
+        if self.state["status"] == "blocked_budget":
+            raise BudgetExhausted("saved run needs an owner-confirmed budget amendment; use amend-budgets")
         if self.state["status"] == "awaiting_reconciliation":
             raise DeliveryError("run remains stopped by the owner's reconciliation decision")
         self.sync_intents()
@@ -4290,6 +4621,25 @@ class Delivery:
                 continue
             raise DeliveryError(f"unknown saved phase: {phase}")
 
+    def verify_budget_amendment_safety(self, state):
+        self.state = state
+        self.baseline = load_json(os.path.join(self.state_dir, "baseline.json"))
+        self.guard_secret_files("budget amendment")
+        applied_path = os.path.join(self.state_dir, "applied.json")
+        applied = load_json(applied_path) if os.path.isfile(applied_path) else self.baseline
+        preflight = load_json(os.path.join(self.state_dir, "preflight.json"))
+        expected_git = {key: preflight[key] for key in GIT_STATE_KEYS}
+        if snapshot_tree(self.source_repository) != applied or git_state(self.source_repository) != expected_git:
+            raise DeliveryError("original repository differs from the applied baseline; budget amendment is unsafe")
+        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        if git_state(self.repository) != expected_git:
+            raise DeliveryError("workspace Git state differs from the saved baseline; budget amendment is unsafe")
+        active = state.get("active_attempt")
+        if active and active.get("evidence_tree_sha256"):
+            current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+            if current_hash != active["evidence_tree_sha256"]:
+                raise DeliveryError("workspace differs from the active evidence; budget amendment is unsafe")
+
     def shared_lock_path(self, create=True):
         home = pwd.getpwuid(os.getuid()).pw_dir
         directory = os.path.join(home, ".local", "state", "supervised-delivery", "locks")
@@ -4328,7 +4678,13 @@ class Delivery:
                             self.save()
                             raise violation
                     if self.state is not None and self.state["status"] != "completed":
-                        self.state["status"] = "interrupted" if isinstance(exc, Interrupted) else "failed"
+                        if isinstance(exc, BudgetExhausted):
+                            self.state["status"] = "blocked_budget"
+                            self.state["pending_owner_action"] = {
+                                "kind": "budget_amendment", "budget": exc.budget_key,
+                                "used": exc.used, "required": exc.required}
+                        else:
+                            self.state["status"] = "interrupted" if isinstance(exc, Interrupted) else "failed"
                         self.event("interrupted" if isinstance(exc, Interrupted) else "failed", reason=str(exc))
                         self.save()
                     raise
@@ -4410,6 +4766,57 @@ def schema2_migration_candidate(source):
             "error": "complete the schema 2 security, identity and budget decisions, then validate the new raw contract"}
 
 
+def budget_analysis(contract):
+    chain = [("controller", "", contract["controller"], 2),
+             ("executor", "", contract["executor"], 1)]
+    chain += [("reviewer", reviewer["id"], reviewer, 1) for reviewer in contract["reviewers"]]
+    roles = []
+    minimum_estimated_total = 0
+    historical_forecast_total = 0
+    complete_history = True
+    for kind, name, spec, required_calls in chain:
+        action = role_action(kind, name, spec)
+        statistics = usage_statistics(action)
+        estimated = spec["estimated_tokens"]
+        minimum_estimated_total += required_calls * estimated
+        if statistics is None:
+            complete_history = False
+            historical = None
+            projected_per_call = estimated
+        else:
+            projected_per_call = max(estimated, statistics["p95_total_tokens"])
+            historical_forecast_total += required_calls * projected_per_call
+            historical = dict(statistics)
+            historical["estimate_below_p95"] = estimated < statistics["p95_total_tokens"]
+        roles.append({"kind": kind, "name": name, "action": action,
+                      "required_calls": required_calls, "estimated_tokens_per_call": estimated,
+                      "historical": historical, "projected_tokens": required_calls * projected_per_call})
+    if not complete_history:
+        historical_forecast_total = None
+    projected_total = sum(role["projected_tokens"] for role in roles)
+    cap = contract["budgets"].get("max_total_tokens")
+    estimate_cap_exceeded = cap is not None and minimum_estimated_total > cap
+    historical_cap_exceeded = cap is not None and historical_forecast_total is not None \
+        and historical_forecast_total > cap
+    warnings = []
+    if any(role["historical"] is None for role in roles):
+        warnings.append("one or more roles have no saved live usage profile; estimates are not maxima")
+    if any((role["historical"] or {}).get("estimate_below_p95") for role in roles):
+        warnings.append("one or more role estimates are below their historical p95 raw token usage")
+    if cap is not None and projected_total > cap and not estimate_cap_exceeded and not historical_cap_exceeded:
+        warnings.append("partial historical projection exceeds max_total_tokens; complete a profile or raise the cap")
+    return {"enforcement": "admission_only", "single_call_may_exceed_cap": True,
+            "usage_semantics": "raw provider tokens; cached input counts in input and total",
+            "minimum_required_chain": "2 controller + 1 executor + each configured reviewer",
+            "minimum_estimated_total_tokens": minimum_estimated_total,
+            "historical_forecast_total_tokens": historical_forecast_total,
+            "projected_total_tokens": projected_total,
+            "headroom_tokens": cap - projected_total if cap is not None else None,
+            "estimate_cap_exceeded": estimate_cap_exceeded,
+            "historical_cap_exceeded": historical_cap_exceeded,
+            "roles": roles, "warnings": warnings}
+
+
 def owner_confirmation_summary(contract):
     roles = []
     role_limits = [("controller", "", contract["controller"], contract["budgets"]["controller_turns"]),
@@ -4440,6 +4847,9 @@ def owner_confirmation_summary(contract):
             "forbidden_actions": copy.deepcopy(contract["forbidden_actions"]),
             "artifacts": copy.deepcopy(contract["definition_of_done"]["artifacts"]),
             "checks": checks, "roles": roles, "budgets": copy.deepcopy(contract["budgets"]),
+            "executor_check_policy": contract["executor_check_policy"],
+            "executor_context": copy.deepcopy(contract["executor_context"]),
+            "budget_analysis": budget_analysis(contract),
             "authorized_external_actions": copy.deepcopy(contract["authorized_external_actions"])}
 
 
@@ -4517,6 +4927,13 @@ def validate_dry_run(contract_path, state_dir):
         if check.get("external_call", True):
             validator.guard_cross_run_intent("check", check["id"], check["command"])
     summary = owner_confirmation_summary(contract)
+    analysis = summary["budget_analysis"]
+    if analysis["estimate_cap_exceeded"]:
+        raise ContractError("max_total_tokens is below the minimum estimated required chain: "
+                            f"{analysis['minimum_estimated_total_tokens']}")
+    if analysis["historical_cap_exceeded"]:
+        raise ContractError("max_total_tokens is below the complete historical p95 forecast: "
+                            f"{analysis['historical_forecast_total_tokens']}")
     summary.update({"state_dir": canonical_state, "git_status": copy.deepcopy(status)})
     return {"valid": True, "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
             "contract_sha256": hashlib.sha256(contract_bytes).hexdigest(), "repository": contract["repository"],
@@ -4638,6 +5055,230 @@ def migrate_secret_ledgers(instance):
             raise DeliveryError(f"cannot establish the {label} secret metadata migration digest")
         digests[label] = digest
     return digests
+
+
+def budget_amount(value):
+    return decimal.Decimal(str(value))
+
+
+def legacy_budget_failure(state_dir):
+    path = os.path.join(state_dir, "events.jsonl")
+    if not os.path.isfile(path):
+        return False
+    events = read_jsonl_bounded(path)
+    failures = [event for event in events if isinstance(event, dict) and event.get("kind") == "failed"]
+    return bool(failures) and str(failures[-1].get("reason", "")).startswith(
+        "budget exhausted before paid call: max_")
+
+
+def compare_amended_budgets(old_contract, new_contract):
+    old_other = copy.deepcopy(old_contract)
+    new_other = copy.deepcopy(new_contract)
+    old_budgets = old_other.pop("budgets")
+    new_budgets = new_other.pop("budgets")
+    if old_other != new_other:
+        raise ContractError("budget amendment must not change any non-budget contract field")
+    if set(old_budgets) != set(new_budgets):
+        raise ContractError("budget amendment must not add or remove budget fields")
+    changes = {}
+    for key in old_budgets:
+        before = budget_amount(old_budgets[key])
+        after = budget_amount(new_budgets[key])
+        if after < before:
+            raise ContractError(f"budget amendment may only raise budgets: {key}")
+        if after > before:
+            changes[key] = {"before": old_budgets[key], "after": new_budgets[key]}
+    if not changes:
+        raise ContractError("budget amendment requires at least one budget increase")
+    return changes
+
+
+def recover_budget_amendment_journal(contract_path, canonical_state, new_contract_bytes, new_digest):
+    directory = os.path.join(canonical_state, "budget-amendments", new_digest)
+    journal_path = os.path.join(directory, "journal.json")
+    if not os.path.isfile(journal_path):
+        return None
+    journal = load_json(journal_path)
+    if journal.get("new_contract_sha256") != new_digest:
+        raise DeliveryError("budget amendment journal has a conflicting contract digest")
+    state_path = os.path.join(canonical_state, "state.json")
+    saved_contract_path = os.path.join(canonical_state, "contract.json")
+    new_state_path = os.path.join(directory, "new-state.json")
+    new_contract_path = os.path.join(directory, "new-contract.json")
+    old_state_path = os.path.join(directory, "old-state.json")
+    old_contract_path = os.path.join(directory, "old-contract.json")
+    for path in (new_state_path, new_contract_path, old_state_path, old_contract_path):
+        if not os.path.isfile(path):
+            raise DeliveryError("budget amendment journal is incomplete")
+    with open(new_contract_path, "rb") as stream:
+        journaled_contract = stream.read()
+    if sha256_file(new_contract_path) != new_digest or new_contract_bytes != journaled_contract:
+        raise DeliveryError("budget amendment input differs from its journaled contract")
+    if sha256_file(old_state_path) != journal.get("old_state_sha256") \
+            or sha256_file(old_contract_path) != journal.get("old_contract_sha256") \
+            or sha256_file(new_state_path) != journal.get("new_state_sha256"):
+        raise DeliveryError("budget amendment backup hashes do not match the journal")
+    repository = load_json(new_state_path)["repository"]
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    locks = os.path.join(home, ".local", "state", "supervised-delivery", "locks")
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    identity = hashlib.sha256(repository.encode("utf-8", "surrogateescape")).hexdigest()
+    with FileLock(os.path.join(locks, identity + ".lock")):
+        with FileLock(os.path.join(canonical_state, "run.lock")):
+            journal = load_json(journal_path)
+            current_state_hash = sha256_file(state_path)
+            current_contract_hash = sha256_file(saved_contract_path)
+            allowed_state_hashes = {journal["old_state_sha256"], journal["new_state_sha256"]}
+            allowed_contract_hashes = {journal["old_contract_sha256"], new_digest}
+            if current_state_hash not in allowed_state_hashes or current_contract_hash not in allowed_contract_hashes:
+                raise DeliveryError("budget amendment recovery would overwrite a conflicting state")
+            instance = Delivery(contract_path, canonical_state, new_digest)
+            instance.prepare_homes()
+            instance.verify_budget_amendment_safety(load_json(old_state_path))
+            recovered = False
+            if journal.get("status") == "prepared":
+                with open(new_state_path, encoding="utf-8") as stream:
+                    atomic_write(state_path, stream.read())
+                atomic_write(saved_contract_path, new_contract_bytes.decode("utf-8"))
+                journal["status"] = "completed"
+                journal["completed_at"] = utcnow()
+                atomic_json(journal_path, journal)
+                recovered = True
+            elif journal.get("status") != "completed":
+                raise DeliveryError("budget amendment journal has an invalid status")
+            if sha256_file(state_path) != journal["new_state_sha256"] or sha256_file(saved_contract_path) != new_digest:
+                raise DeliveryError("completed budget amendment does not match current state")
+            instance.state = load_json(new_state_path)
+            if recovered:
+                instance.event("budget_amendment_recovered", contract_sha256=new_digest)
+            instance.report()
+            return {"amended": True, "idempotent": not recovered, "changes": journal.get("changes"),
+                    "contract_sha256": new_digest, "status": instance.state["status"]}
+
+
+def amend_budgets(contract_path, state_dir, confirmed_sha256):
+    contract_path = os.path.realpath(os.path.abspath(contract_path))
+    with open(contract_path, "rb") as stream:
+        new_contract_bytes = stream.read()
+    new_digest = hashlib.sha256(new_contract_bytes).hexdigest()
+    if confirmed_sha256 != new_digest:
+        raise ContractError("budget amendment requires --confirm-contract-sha256 from a successful validate result")
+    try:
+        source = json.loads(new_contract_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ContractError("amended contract must be valid UTF-8 JSON") from exc
+    new_contract = validate_contract(source, os.path.dirname(contract_path))
+    canonical_state = os.path.realpath(os.path.abspath(state_dir))
+    recovered = recover_budget_amendment_journal(contract_path, canonical_state, new_contract_bytes, new_digest)
+    if recovered is not None:
+        return recovered
+    state_path = os.path.join(canonical_state, "state.json")
+    old_contract_path = os.path.join(canonical_state, "contract.json")
+    with open(state_path, "rb") as stream:
+        old_state_bytes = stream.read()
+    with open(old_contract_path, "rb") as stream:
+        old_contract_bytes = stream.read()
+    state = json.loads(old_state_bytes.decode("utf-8"))
+    if state.get("schema_version") != SCHEMA_VERSION:
+        raise ContractError("budget amendment supports only schema 2 runs")
+    if state.get("contract_sha256") != hashlib.sha256(old_contract_bytes).hexdigest():
+        raise DeliveryError("saved state and contract digests differ before budget amendment")
+    if state.get("repository") != new_contract["repository"]:
+        raise ContractError("budget amendment cannot change the repository")
+    eligible = state.get("status") == "blocked_budget" \
+        or state.get("status") == "failed" and legacy_budget_failure(canonical_state)
+    if not eligible:
+        raise ContractError("only a blocked-budget run (including a legacy budget-failed run) can be amended")
+    if state.get("phase") in ("completed", "applying", "initializing", "failed") \
+            or state.get("status") == "completed":
+        raise ContractError("budget amendment is unsafe in the saved phase")
+    unresolved = [item for item in state.get("intents", [])
+                  if item.get("status") in ("intended", "started", "reconciliation_required")]
+    if unresolved:
+        raise DeliveryError("budget amendment requires reconciliation of unresolved external intents first")
+    old_contract = validate_contract(json.loads(old_contract_bytes.decode("utf-8")), canonical_state)
+    changes = compare_amended_budgets(old_contract, new_contract)
+
+    instance = Delivery(contract_path, canonical_state, confirmed_sha256)
+    instance.prepare_homes()
+    instance.verify_budget_amendment_safety(state)
+
+    new_state = copy.deepcopy(state)
+    new_state.update({"contract_path": contract_path, "contract_sha256": new_digest,
+                      "plugin_version": VERSION, "status": "ready", "pending_owner_action": None,
+                      "updated_at": utcnow()})
+    if "wall_seconds" in changes:
+        old_deadline = datetime.datetime.fromisoformat(state["wall_deadline_at"])
+        candidate = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            seconds=new_contract["budgets"]["wall_seconds"])
+        new_state["wall_deadline_at"] = max(old_deadline, candidate).isoformat()
+
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    locks = os.path.join(home, ".local", "state", "supervised-delivery", "locks")
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    identity = hashlib.sha256(state["repository"].encode("utf-8", "surrogateescape")).hexdigest()
+    with FileLock(os.path.join(locks, identity + ".lock")):
+        with FileLock(os.path.join(canonical_state, "run.lock")):
+            if sha256_file(state_path) != hashlib.sha256(old_state_bytes).hexdigest() \
+                    or sha256_file(old_contract_path) != hashlib.sha256(old_contract_bytes).hexdigest():
+                raise DeliveryError("saved run changed during budget amendment; inspect and retry against current state")
+            instance.verify_budget_amendment_safety(state)
+            directory = os.path.join(canonical_state, "budget-amendments", new_digest)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            journal_path = os.path.join(directory, "journal.json")
+            journal = load_json(journal_path) if os.path.isfile(journal_path) else None
+            if journal is not None and journal.get("new_contract_sha256") == new_digest \
+                    and journal.get("status") == "completed":
+                new_saved = load_json(os.path.join(directory, "new-state.json"))
+                if sha256_file(state_path) != sha256_file(os.path.join(directory, "new-state.json")) \
+                        or sha256_file(old_contract_path) != new_digest:
+                    raise DeliveryError("completed budget amendment journal conflicts with current state")
+                instance.state = new_saved
+                instance.report()
+                return {"amended": True, "idempotent": True, "changes": changes,
+                        "contract_sha256": new_digest, "status": new_saved["status"]}
+
+            expected_journal = {"version": 1,
+                                "old_state_sha256": hashlib.sha256(old_state_bytes).hexdigest(),
+                                "old_contract_sha256": hashlib.sha256(old_contract_bytes).hexdigest(),
+                                "new_contract_sha256": new_digest}
+            if journal is not None and any(journal.get(key) != value for key, value in expected_journal.items()):
+                raise DeliveryError("budget amendment journal conflicts with this owner-confirmed amendment")
+            backups = {
+                "old-state.json": old_state_bytes,
+                "old-contract.json": old_contract_bytes,
+                "new-contract.json": new_contract_bytes,
+            }
+            for name, data in backups.items():
+                path = os.path.join(directory, name)
+                if os.path.isfile(path):
+                    with open(path, "rb") as stream:
+                        if stream.read() != data:
+                            raise DeliveryError(f"budget amendment backup conflicts: {name}")
+                else:
+                    atomic_write_noreplace(path, data.decode("utf-8"))
+            new_state_path = os.path.join(directory, "new-state.json")
+            if os.path.isfile(new_state_path):
+                if load_json(new_state_path) != new_state:
+                    raise DeliveryError("budget amendment new-state backup conflicts")
+            else:
+                atomic_write_noreplace(new_state_path, json_text(new_state))
+            journal = dict(expected_journal)
+            journal.update({"status": "prepared", "created_at": utcnow(), "changes": changes,
+                            "new_state_sha256": sha256_file(new_state_path)})
+            atomic_json(journal_path, journal)
+            atomic_write(state_path, json_text(load_json(new_state_path)))
+            atomic_write(old_contract_path, new_contract_bytes.decode("utf-8"))
+            journal["status"] = "completed"
+            journal["completed_at"] = utcnow()
+            atomic_json(journal_path, journal)
+            instance.state = load_json(new_state_path)
+            instance.event("budgets_amended", changes=changes, contract_sha256=new_digest)
+            for intent in instance.state.get("intents", []):
+                record_usage_profile(instance.state["run_id"], intent)
+            instance.report()
+            return {"amended": True, "idempotent": False, "changes": changes,
+                    "contract_sha256": new_digest, "status": instance.state["status"]}
 
 
 def migrate_state(contract_path, state_dir, confirmed_sha256):
@@ -4951,6 +5592,8 @@ def print_status(state_dir, as_json=False):
     if not valid:
         raise DeliveryError("saved state has an invalid structure")
     if as_json:
+        state = copy.deepcopy(state)
+        state["usage_summary"] = usage_summary(state)
         print(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True))
     else:
         accepted = sum(1 for c in state["checkpoints"] for a in c["attempts"] if a["decision"] == "accepted")
@@ -4962,6 +5605,7 @@ def print_status(state_dir, as_json=False):
         print(f"CONTROLLER_SESSION={state['controller_session_id'] or '-'}")
         print(f"EXECUTOR_SESSION={state['executor_session_id'] or '-'}")
         print(f"UNRESOLVED_INTENTS={sum(item.get('status') in ('intended', 'started', 'reconciliation_required') for item in state.get('intents', []))}")
+        print(f"ACTUAL_TOTAL_TOKENS={usage_summary(state)['actual_totals']['total_tokens']}")
         print(f"REPORT={os.path.join(os.path.dirname(state_path), 'report.md')}")
 
 
@@ -4982,6 +5626,11 @@ def main(argv=None):
     migrate_parser.add_argument("--state-dir", required=True)
     migrate_parser.add_argument("--confirm-contract-sha256", required=True)
     migrate_parser.add_argument("--json", action="store_true")
+    amend_parser = subparsers.add_parser("amend-budgets", help="raise budgets with owner confirmation without repeating completed roles")
+    amend_parser.add_argument("contract", help="amended schema 2 delivery contract JSON")
+    amend_parser.add_argument("--state-dir", required=True)
+    amend_parser.add_argument("--confirm-contract-sha256", required=True)
+    amend_parser.add_argument("--json", action="store_true")
     reconcile_parser = subparsers.add_parser("reconcile", help="record an owner-observed outcome without a new call")
     reconcile_parser.add_argument("--state-dir", required=True)
     reconcile_parser.add_argument("--intent-id", required=True, type=int)
@@ -5001,6 +5650,11 @@ def main(argv=None):
             result = migrate_state(args.contract, args.state_dir, args.confirm_contract_sha256)
             print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
                   else f"MIGRATED={str(result['migrated']).lower()}\nSCHEMA_VERSION={result['schema_version']}")
+            return 0
+        if args.command == "amend-budgets":
+            result = amend_budgets(args.contract, args.state_dir, args.confirm_contract_sha256)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
+                  else f"AMENDED=true\nIDEMPOTENT={str(result['idempotent']).lower()}\nSTATUS={result['status']}")
             return 0
         if args.command == "reconcile":
             result = reconcile_intent(args.state_dir, args.intent_id, args.observation, args.decision)

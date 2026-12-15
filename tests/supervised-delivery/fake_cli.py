@@ -38,6 +38,12 @@ def state_directory(text):
     return pathlib.Path(text.split(marker, 1)[1].splitlines()[0])
 
 
+def codex_usage():
+    if os.environ.get("FAKE_CACHED_USAGE") == "1":
+        return {"input_tokens": 10, "cached_input_tokens": 6, "output_tokens": 2, "cost_usd": "0.01"}
+    return {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}
+
+
 if ROLE == "controller":
     text = prompt()
     if os.environ.get("FAKE_CONTROLLER_CONFIG_ERROR") == "1":
@@ -167,14 +173,14 @@ elif ROLE == "executor":
         time.sleep(30)
     elif failed or mode == "failed-turn":
         print(json.dumps({"type": "turn.failed", "error": {"message": "synthetic provider failure"}}))
-        print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}}))
+        print(json.dumps({"type": "turn.completed", "usage": codex_usage()}))
     else:
         if mode == "missing-completion":
             print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "stage finished"}}))
         else:
             event = {"type": "turn.completed"}
             if mode != "missing-usage":
-                event["usage"] = {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}
+                event["usage"] = codex_usage()
             completed = json.dumps(event)
             print(completed)
             if mode == "duplicate-completion":
@@ -213,6 +219,11 @@ elif ROLE == "reviewer":
         changed = json.loads(evidence_path.read_text())
         changed["checks"][0]["exit_code"] = 1
         evidence_path.write_text(json.dumps(changed))
+    if os.environ.get("FAKE_REVIEWER_BUNDLE_WRITE") == "1":
+        bundle_path = pathlib.Path(text.split("Review bundle: ", 1)[1].splitlines()[0])
+        bundle = json.loads(bundle_path.read_text())
+        bundle["tree_sha256"] = "tampered-bundle"
+        bundle_path.write_text(json.dumps(bundle))
     if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1" or os.environ.get("FAKE_REVIEWER_EVIDENCE_WRITE") == "1":
         state_dir = pathlib.Path(text.split("Run state directory: ", 1)[1].splitlines()[0])
         if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1":
@@ -237,7 +248,9 @@ elif ROLE == "reviewer":
         verdict["observations"][0]["reference"] = ["not", "a", "string"]
     thread = "abcdefab-cdef-4abc-8def-abcdefabcdef" if os.environ.get("FAKE_REVIEWER_REUSED") == "1" else str(uuid.UUID(int=COUNT))
     print(json.dumps({"type": "thread.started", "thread_id": thread}))
-    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": "0.01"}}))
+    completed_usage = codex_usage()
+    completed_usage["total_tokens"] = completed_usage["input_tokens"] + completed_usage["output_tokens"]
+    print(json.dumps({"type": "turn.completed", "usage": completed_usage}))
     rollout_mode = os.environ.get("FAKE_REVIEWER_ROLLOUT_MODE", "verified")
     if rollout_mode != "missing":
         rollout = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "11"

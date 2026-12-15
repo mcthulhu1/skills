@@ -12,7 +12,9 @@ Discovery is supported for **Kimi Code** and **Claude Code**. Role support is de
 - **Verified executor and reviewer identity:** Codex rollout `session_meta`, latest turn context, model/provider/effort, cwd, originator and thread are checked. Reviewer threads are fresh and verdicts bind checkpoint, attempt, immutable evidence digest, thread and identity digest. Identity is rechecked at acceptance and apply.
 - **Separated Kimi wire and service identity:** the controller declares the wire `provider` separately from `service_type`, `service_vendor`, HTTPS `service_endpoint` and `model_alias`. The launcher checks the isolated Kimi model/provider configuration and verifies the saved session's model, alias and `thinkingEffort`; an OpenAI-compatible provider label is not treated as proof of the Moonshot/Kimi service. An optional spend attestation follows the declared service vendor.
 - **Enforced role configuration:** a generated Kimi profile permits Read/Grep/Glob only. Codex reviewers use `read-only`; the executor uses `workspace-write` with network disabled. Session, bypass, trust, remote/cloud, workspace-write and other weakening user flags fail before spawn. Tree, Git, original and protected-state checks remain defense in depth.
-- **Bounded execution:** controller/executor/reviewer/check limits include retries and recovery. Optional token/cost ceilings distinguish reserved, estimated and actual usage; unknown usage is not zero and blocks the next relevant paid call. Git helpers, stdout/stderr, verdict FIFOs and evidence have limits. The wall deadline covers initialization through apply and process groups are terminated and reaped.
+- **Bounded execution:** controller/executor/reviewer/check limits include retries and recovery. Optional token/cost ceilings distinguish reserved, estimated and actual usage and are enforced **at admission between calls**, not as a hard mid-turn cutoff. Raw input/total includes cached input; cached and uncached input are also reported separately. Unknown usage is not zero and blocks the next relevant paid call. Git helpers, stdout/stderr, verdict FIFOs and evidence have limits. The wall deadline covers initialization through apply and process groups are terminated and reaped.
+- **Measured forecasts:** non-secret usage profiles keyed by exact role action power minimum-chain and historical p95 forecasts in `owner_summary`. Validation rejects a cap below the estimate-based minimum or a complete historical forecast and always exposes `admission_only` semantics. Missing history is explicit uncertainty, not zero.
+- **Efficient independent evidence:** a deterministic hash-bound review bundle carries the tracked diff, changed text-file contents and raw checks. Fresh reviewers focus on semantic requirements rather than re-auditing launcher-owned invariants. Role-specific UTF-8 prompt projections and compact resumed-controller inputs avoid unrelated configuration and repeated contract context.
 - **Durable recovery:** common intent records, atomic state, append-only events, role logs and revisioned evidence survive interruption and compaction. A known completed result recovers without repetition. An unknown controller, executor, reviewer or external-check outcome requires explicit owner reconciliation.
 - **Secret minimization:** child environments use an allowlist and CLI homes are isolated from repository/state. Output, prompts, corrections and reports are redacted as defense in depth. No credentials belong in contracts, prompts, source or tests.
 
@@ -20,7 +22,7 @@ The launcher is not a general OS security sandbox. Kimi and Codex provide the en
 
 ## What it runs and sends
 
-The launcher runs the configured Kimi controller, Codex executor, fresh Codex reviewers and definition-of-done commands locally. Role prompts contain the task contract, repository/workspace paths, checkpoint instructions and relevant evidence. Reviewer and evaluation inputs can contain the diff, changed-path metadata, check results, artifacts, bounded process logs and prior verdicts. Those prompts and inputs are sent to the model providers explicitly identified in the contract; local checks are not model calls, and a check is externally authorized separately when `external_call` is true.
+The launcher runs the configured Kimi controller, Codex executor, fresh Codex reviewers and definition-of-done commands locally. Role prompts contain the task contract projection, repository/workspace paths, checkpoint instructions and relevant evidence. Reviewer and evaluation inputs can contain the diff, changed-path metadata and bounded changed-file contents, check results and raw logs, artifacts, bounded process logs and prior verdicts. Optional `executor_context.paths` sends owner-declared bounded UTF-8 source contents. Those prompts and inputs are sent to the model providers explicitly identified in the contract; local checks are not model calls, and a check is externally authorized separately when `external_call` is true. Non-secret numeric usage profiles are stored locally without repository/task text.
 
 Common secret files are not opened, copied with content or hashed. Only their paths and non-content metadata are retained for change detection, and workspace placeholders are empty. Child environments use an allowlist and role homes are separate. This does not make repository source, task text, paths or process output non-sensitive: inspect the contract and evidence before authorizing a provider call. Redaction is defense in depth, not a substitute for the external sandbox boundary described above.
 
@@ -96,7 +98,9 @@ A check with `estimated_tokens` or `estimated_cost_usd` is metered. It must writ
 {"usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1,"cost_usd":"0.01"}}
 ```
 
-The usage is persisted in the check's `process.json` and reconciled before another paid role/check is admitted. Missing or malformed usage is unknown, not zero, and blocks the next paid call even when no token/cost ceiling is configured. Token/cost estimates and configured ceilings must be positive finite values.
+The usage is persisted in the check's `process.json` and reconciled before another paid role/check is admitted. Missing or malformed usage is unknown, not zero, and blocks the next paid call even when no token/cost ceiling is configured. Token/cost estimates and configured ceilings must be positive finite values. Cached input remains part of raw input/total; uncached input is a separate informational metric, not an automatic subscription-price conversion.
+
+Optional executor fields are `executor_check_policy: "run_before_launcher"` (default) or `"launcher_only"`, and `executor_context.paths` for bounded local UTF-8 source files. The default per-file/total context limits are 64 KiB/256 KiB; validated maxima are 1 MiB/4 MiB. Context guidance does not create a new OS read sandbox. Executor effort remains task-selectable (`medium` in the example); reviewer freshness and identity requirements are unchanged.
 
 ### Reconcile an unknown outcome
 
@@ -117,6 +121,20 @@ python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delive
 A completed observation includes the full `process` result and uses `accept_result` only at exit zero. A known nonzero result uses `record_failure`. Accepted controller/executor/reviewer results pass the same parser, identity, log-hash and semantic checks as live results.
 
 For `{"observed_outcome":"ambiguous"}`, use `keep_stopped`. The run remains stopped and a cross-run intent index prevents an equivalent external action from silently starting in another state directory. Reconciliation is journaled and idempotent; conflicting observations fail. No role/check starts during reconciliation.
+
+### Amend a blocked budget
+
+Token/cost exhaustion creates `blocked_budget` and exit 5 rather than an unrecoverable generic failure. Edit only existing numeric budgets upward, then validate the amended bytes using a separate **empty** validation state. Use that validation digest for the journaled amendment:
+
+```bash
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  validate /absolute/path/contract-more-budget.json --state-dir /absolute/path/empty/amend-validation --json
+python3 plugins/supervised-delivery/skills/supervised-delivery/supervised_delivery.py \
+  amend-budgets /absolute/path/contract-more-budget.json --state-dir /absolute/path/existing-state \
+  --confirm-contract-sha256 <digest-from-validate> --json
+```
+
+Amendment rejects decreases, added/removed budget fields and every non-budget change. It verifies original/workspace/Git/evidence state, unresolved intents and owner-confirmed bytes; it starts no role/check and writes no product file. Journal replay covers interruption between state and contract writes. `wall_seconds` can extend but never shorten the deadline. Legacy 0.2.7 budget-failed runs are eligible. Completed controllers/executors are not repeated, unreviewed old evidence receives a bundled revision without another model call, and existing old verdicts are not rebound. Resume with the amended contract and existing state. A hard mid-turn provider token cutoff remains unclaimed.
 
 Completed schema 1 state remains readable through `status`. For an unfinished schema 1 run, validate a complete v2 contract with a **separate empty validation state directory**, then use that validation digest to migrate the actual saved state:
 

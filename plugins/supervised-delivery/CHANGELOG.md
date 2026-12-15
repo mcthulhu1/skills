@@ -2,6 +2,24 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.3.0] - 2026-12-15
+
+### Verified
+
+- Passed 279 offline tests with no failures or errors and passed strict plugin validation. No live efficiency measurement is claimed for this version.
+
+### Added
+
+- Added owner-confirmed `amend-budgets` recovery with increase-only contract checks, legacy budget-failure support, wall-deadline extension, journaled crash recovery and no repetition of completed roles.
+- Added cached/uncached usage accounting, non-secret historical role profiles, minimum-chain and historical p95 forecasts, explicit admission-only budget semantics, and usage details in status/report output.
+- Added deterministic hash-bound review bundles with tracked diff, changed text-file contents and raw check logs, plus bounded optional `executor_context.paths` and `executor_check_policy: launcher_only`.
+
+### Changed
+
+- Controller, executor and reviewer prompts now receive role-specific UTF-8 projections; resumed controllers use compact evidence references. Reviewers focus on semantic correctness instead of repeatedly auditing launcher-owned invariants.
+- Token/cost exhaustion now produces a recoverable `blocked_budget` owner-action state (exit 5) instead of a terminal generic failure. Persisted state/evidence JSON remains byte-compatible; UTF-8 prompt serialization is scoped to prompts and review bundles.
+
+
 ## [0.2.7] - 2026-12-15
 
 ### Verified

@@ -7,7 +7,7 @@ description: >-
   controller/executor delivery, supervised implementation, checkpoint delegation or recovery. Requires exact
   authorization for every external model/reviewer/check action; never bypass repository or owner boundaries.
 metadata:
-  version: "0.2.7"
+  version: "0.3.0"
 ---
 
 # Supervised delivery
@@ -22,7 +22,9 @@ Copy [contract.example.json](contract.example.json) outside the product worktree
 - Base role argv only: `kimi` for controller and `codex exec` for executor/reviewers. Every role requires explicit `model`, `provider`, `home` and positive `estimated_tokens`; Codex roles also require `effort` (`low`, `medium`, `high`, `xhigh` or `max`). A real Kimi controller additionally declares `service_type`, `service_vendor`, HTTPS `service_endpoint` and `model_alias`; the launcher checks them against the isolated configuration, requires a positive `max_context_size` in the actual selected model section before spawn, and verifies model, alias and `thinkingEffort` in the saved session. The wire provider alone is not vendor evidence. Provider-spend attestation follows `service_vendor` when present. The launcher supplies session, sandbox, JSONL, prompt and verdict flags. User-supplied session, resume/fork, sandbox, trust, bypass, remote/cloud, write-access or launcher-owned flags are rejected before spawn.
 - Every role home must be an existing owner-only isolated directory outside and disjoint from repository/state. Existing homes must also resolve to distinct directories, including case-variant aliases on case-insensitive filesystems. Real homes must contain owner-prepared native CLI authentication/configuration. For subscriptions, clone the complete native auth setup without printing secrets: Kimi `config.toml` + `credentials/` + `oauth/`, Codex `auth.json` + `config.toml`; config-only placeholders are insufficient. Keep credentials out of contract, prompts, source and tests.
 - At least one required Codex reviewer with concrete `requirements`, `timeout_seconds` and `max_calls`. Every accepted verdict binds checkpoint, attempt, immutable evidence digest, fresh thread and actual rollout identity.
-- `budgets.controller_turns`, `executor_turns`, `reviewer_calls`, `check_invocations` and `wall_seconds`. Every check has `max_calls`. Optional `max_total_tokens`, `max_input_tokens`, `max_output_tokens` and offline-testable `max_cost_usd` are enforced at admission. Retries, corrections, resumed attempts and additional check rounds consume the same ceilings.
+- `budgets.controller_turns`, `executor_turns`, `reviewer_calls`, `check_invocations` and `wall_seconds`. Every check has `max_calls`. Optional `max_total_tokens`, `max_input_tokens`, `max_output_tokens` and offline-testable `max_cost_usd` are enforced **at admission between calls**, not as a hard mid-turn provider cutoff; one CLI turn can exceed the cap before its actual usage is known. Retries, corrections, resumed attempts and additional check rounds consume the same ceilings. Usage is raw provider usage: cached input remains part of input/total tokens, while uncached input is reported separately. Validation shows the minimum required chain (`2 controller + 1 executor + each reviewer`), estimate and historical p95 forecasts, and rejects a cap below either complete forecast.
+- Optional `executor_check_policy` is `run_before_launcher` (default) or `launcher_only`. The latter avoids duplicate model-driven checks on the success path; the launcher still always runs the selected definition-of-done checks. Optional `executor_context.paths` preloads bounded owner-declared UTF-8 source files into the executor prompt (64 KiB/file and 256 KiB total by default, with validated upper bounds). Context/read guidance is not an additional OS read sandbox. Role prompts receive only the contract projection they need, and prompt/bundle JSON is UTF-8; persisted state/evidence serialization remains unchanged for hash compatibility.
+- Non-secret actual usage profiles are stored under the user state root, keyed by exact role action and deduplicated by run/intent. They contain numeric usage only, not repository/task text or credentials. Missing profiles are unknown, not zero.
 - `authorized_external_actions`: exact canonical role identity for every role and exact argv for every external check. Only genuinely local checks may use `external_call:false`. An external check with `estimated_tokens` or `estimated_cost_usd` is metered and must return stdout consisting of exactly one JSON object with a `usage` object, for example `{"usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1,"cost_usd":"0.01"}}`. The launcher persists this usage before the next paid admission. Missing/malformed usage remains unknown and blocks the next relevant paid call; unmetered external checks still consume call budgets and require exact authorization.
 
 Canonical role action format is `controller:<compact-json>`, `executor:<compact-json>` and `reviewer:<id>:<compact-json>`. The object has `command`, `model`, `provider` and `effort` in that order. Check format is `check:<id>:<compact-json-argv>`. Compact JSON has no spaces after commas or colons. Changing any identity field or check argv requires a new exact authorization.
@@ -62,6 +64,8 @@ Reviewer final output is one JSON `pass`/`reject` object. The launcher supplies 
 
 Only a deterministic green, independently reviewed and controller-accepted attempt reaches the original. Application uses journaled backups and atomic publication, preserves concurrent owner changes and never performs a Git mutation.
 
+The launcher writes a deterministic, hash-bound review bundle with the tracked diff, changed text-file contents, raw check logs and launcher-verified facts. Fresh reviewers use it to assess semantics, correctness and scope without repeatedly recomputing launcher-owned Git/identity/ledger invariants. Binary, oversized or bundle-limit content is explicitly marked and must be inspected in the actual workspace. Bundle tampering blocks acceptance; verdicts bind the bundle content digest, not a revision filename.
+
 ## 4. Status and durable reconciliation
 
 ```bash
@@ -94,6 +98,22 @@ For an ambiguous outcome:
 ```
 
 Use `keep_stopped`; it leaves the run stopped and blocks an equivalent action from another state directory. Reconciliation starts no role/check, writes a journal before applying the decision, and is idempotent across repeated commands and interruption. A conflicting observation fails. Resume only after a safe `accept_result`, `record_failure` or `allow_retry` decision.
+
+### Budget amendment without repeating completed roles
+
+Token/cost exhaustion creates `blocked_budget` and exit 5. To raise only existing budgets, edit the contract, validate its exact new bytes with a separate **empty** validation state, then supply that digest to the journaled amendment command:
+
+```bash
+python3 <skill-directory>/supervised_delivery.py validate /absolute/path/contract-more-budget.json \
+  --state-dir /absolute/path/empty/amendment-validation-state --json
+python3 <skill-directory>/supervised_delivery.py amend-budgets /absolute/path/contract-more-budget.json \
+  --state-dir /absolute/path/existing-delivery-state \
+  --confirm-contract-sha256 <digest-from-that-validate> --json
+```
+
+Amendment permits increases only; adding/removing budget fields or changing task, roles, writes, checks, actions or any other non-budget field is rejected. It verifies original/workspace/Git/evidence state and unresolved intents, performs no role/check and writes no product file. `wall_seconds` can extend but never shorten the saved deadline. Journal replay is idempotent across interruption, including a crash between state and contract writes. A legacy 0.2.7 run whose last failure is token/cost exhaustion is eligible. Unreviewed old evidence receives a bundled evidence revision without another executor call; existing old reviewer verdicts are not rebound to a new bundle.
+
+Resume afterwards with the amended contract and existing state. A hard mid-turn token stop is not claimed; a future CLI capability probe would require separate authorization.
 
 ## 5. Schema 1 migration
 

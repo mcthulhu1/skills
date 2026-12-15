@@ -31,6 +31,10 @@
     "Do not change any other path.",
     "No Git mutations, push, deploy, migration, upload or dependency installation."
   ],
+  "executor_check_policy": "run_before_launcher",
+  "executor_context": {
+    "paths": []
+  },
   "controller": {
     "command": ["kimi"],
     "model": "kimi-for-coding",
