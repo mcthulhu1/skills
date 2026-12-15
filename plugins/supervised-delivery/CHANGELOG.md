@@ -2,6 +2,19 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.4.0] - 2026-12-15
+
+### Verified
+
+- Passed 282 offline tests and strict plugin validation. The positive one-shot smoke completed with a 19,566-token reviewer (one model call, zero shell commands), and the negative smoke correctly rejected wrong content then accepted the correction; each reviewer used one model call and zero shell commands.
+
+### Added
+
+- Added opt-in per-reviewer `review_mode: one_shot` with exact action identity, CLI capability probes, a complete inline evidence packet, disabled `shell_tool` and a launcher-generated JSON Schema verdict. Existing contracts default to interactive review with unchanged action strings.
+- Added bounded `review_context.paths` for explicit repository-relative or absolute requirement sources, plus review bundle schema 2 with every required artifact's current content and context-source contents/hashes.
+- One-shot reviewers reject insufficient evidence instead of exploring the workspace; fresh rollout identity, evidence binding and accepted-only application remain mandatory.
+
+
 ## [0.3.0] - 2026-12-15
 
 ### Verified

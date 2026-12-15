@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_VERDICT_BYTES = 256 * 1024
@@ -303,6 +303,8 @@ def validate_command(command, label, reviewer=False, agent=True):
 def role_action(kind, name, spec):
     identity = {"command": spec["command"], "model": spec.get("model"), "provider": spec.get("provider"),
                 "effort": spec.get("effort")}
+    if kind == "reviewer" and spec.get("review_mode") == "one_shot":
+        identity["review_mode"] = "one_shot"
     for key in ("service_type", "service_vendor", "service_endpoint", "model_alias"):
         if key in spec:
             identity[key] = spec[key]
@@ -354,6 +356,13 @@ def validate_home_boundaries(homes, repository, state_dir):
 
 def validate_role(spec, label, reviewer=False):
     validate_command(spec.get("command"), label, reviewer=reviewer)
+    if not reviewer and "review_mode" in spec:
+        raise ContractError(f"{label}.review_mode is supported only for reviewers")
+    if reviewer:
+        mode = spec.get("review_mode", "interactive")
+        if mode not in ("interactive", "one_shot"):
+            raise ContractError(f"{label}.review_mode must be interactive or one_shot")
+        spec["review_mode"] = mode
     for key in ("model", "provider"):
         if not isinstance(spec.get(key), str) or not spec[key].strip():
             raise ContractError(f"{label}.{key} must be a non-empty string")
@@ -525,6 +534,45 @@ def validate_contract(source, base_dir=None):
         raise ContractError("executor_context contents exceed max_total_bytes")
     contract["executor_context"] = {"paths": list(context_paths), "max_file_bytes": max_file_bytes,
                                       "max_total_bytes": max_total_bytes}
+
+    review_context = contract.get("review_context", {})
+    if not isinstance(review_context, dict) \
+            or set(review_context) - {"paths", "max_file_bytes", "max_total_bytes"}:
+        raise ContractError("review_context accepts only paths, max_file_bytes and max_total_bytes")
+    review_paths = review_context.get("paths", [])
+    if not isinstance(review_paths, list) or not all(isinstance(path, str) and path for path in review_paths):
+        raise ContractError("review_context.paths must be an array of file paths")
+    review_file_limit = review_context.get("max_file_bytes", 64 * 1024)
+    review_total_limit = review_context.get("max_total_bytes", 256 * 1024)
+    if type(review_file_limit) is not int or not 0 < review_file_limit <= MAX_CAPTURE_BYTES \
+            or type(review_total_limit) is not int or not 0 < review_total_limit <= MAX_EVIDENCE_BYTES:
+        raise ContractError("review_context byte limits exceed their supported bounds")
+    normalized_review_paths = []
+    review_total = 0
+    for path in review_paths:
+        if secret_file_path(path):
+            raise ContractError("review_context.paths must not include common secret files")
+        if os.path.isabs(os.path.expanduser(path)):
+            absolute = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+            normalized = absolute
+        else:
+            validate_repository_path(path, "review_context.paths entries")
+            absolute = os.path.realpath(os.path.join(repository, path))
+            ensure_inside(absolute, repository, "review context path")
+            normalized = path
+        if os.path.islink(absolute) or not os.path.isfile(absolute):
+            raise ContractError(f"review context is not a regular file: {path}")
+        if normalized in normalized_review_paths:
+            raise ContractError(f"duplicate review context path: {normalized}")
+        size = os.path.getsize(absolute)
+        if size > review_file_limit:
+            raise ContractError(f"review context file exceeds max_file_bytes: {path}")
+        review_total += size
+        normalized_review_paths.append(normalized)
+    if review_total > review_total_limit:
+        raise ContractError("review_context contents exceed max_total_bytes")
+    contract["review_context"] = {"paths": normalized_review_paths, "max_file_bytes": review_file_limit,
+                                    "max_total_bytes": review_total_limit}
 
     for role in ("controller", "executor"):
         spec = contract.get(role)
@@ -2245,6 +2293,27 @@ def render(template, values):
                   lambda match: values.get(match.group(1), match.group(0)), template)
 
 
+def reviewer_verdict_schema():
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object", "additionalProperties": False,
+        "required": ["checkpoint", "attempt", "evidence_sha256", "verdict", "summary", "findings", "observations"],
+        "properties": {
+            "checkpoint": {"type": "integer", "minimum": 1},
+            "attempt": {"type": "integer", "minimum": 1},
+            "evidence_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "verdict": {"type": "string", "enum": ["pass", "reject"]},
+            "summary": {"type": "string", "minLength": 1},
+            "findings": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "observations": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["reference", "detail"],
+                "properties": {"reference": {"type": "string", "minLength": 1},
+                               "detail": {"type": "string", "minLength": 1}}}},
+        },
+    }
+
+
 def prompt_argument(prompt, path, role):
     if len(prompt.encode("utf-8")) <= 32768:
         return prompt
@@ -2335,6 +2404,7 @@ class Delivery:
             contract["executor_context"] = copy.deepcopy(self.contract["executor_context"])
             contract["authorized_external_actions"] = [role_action("executor", "", self.contract["executor"])]
         elif kind == "reviewer":
+            contract["review_context"] = copy.deepcopy(self.contract["review_context"])
             contract["authorized_external_actions"] = []
         else:
             raise DeliveryError(f"unsupported role contract projection: {kind}")
@@ -3912,6 +3982,15 @@ class Delivery:
             return {"content": None, "content_status": "binary_or_non_utf8", "size": size}
         return {"content": text, "content_status": "included", "size": size}
 
+    def review_context_sources(self, include_contents=True):
+        sources = []
+        for path in self.contract["review_context"]["paths"]:
+            absolute = path if os.path.isabs(path) else os.path.join(self.repository, path)
+            record = {"path": path, "sha256": sha256_file(absolute)}
+            record.update(self.review_text(absolute, include_contents))
+            sources.append(record)
+        return sources
+
     def review_bundle_payload(self, evidence, include_contents=True):
         changed = []
         for item in evidence["changed_paths"]:
@@ -3930,13 +4009,21 @@ class Delivery:
                 path = os.path.join(self.state_dir, item[stream_name])
                 record[stream_name] = self.review_text(path, include_contents)
             checks.append(record)
+        required_artifacts = []
+        for path in self.contract["definition_of_done"]["artifacts"]:
+            absolute = os.path.join(self.repository, path)
+            record = {"path": path, "sha256": optional_sha256_file(absolute)}
+            record.update(self.review_text(absolute, include_contents))
+            required_artifacts.append(record)
         return {
-            "version": 1, "checkpoint": evidence["checkpoint"], "attempt": evidence["attempt"],
+            "version": 2, "checkpoint": evidence["checkpoint"], "attempt": evidence["attempt"],
             "task": self.contract["task"],
             "review_requirements": [{"id": reviewer["id"], "requirements": reviewer["requirements"]}
                                     for reviewer in self.contract["reviewers"]],
             "tree_sha256": evidence["tree_sha256"],
             "changed_files": changed,
+            "required_artifacts": required_artifacts,
+            "context_sources": self.review_context_sources(include_contents),
             "tracked_diff": git_output(self.repository, ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]),
             "checks": checks,
             "required_changes": evidence["required_changes"],
@@ -3967,7 +4054,7 @@ class Delivery:
         else:
             atomic_write_noreplace(path, text)
         return {"path": relative_path(path, self.state_dir), "sha256": sha256_file(path),
-                "bytes": os.path.getsize(path)}
+                "bytes": os.path.getsize(path), "version": 2}
 
     def evidence_process(self, result):
         item = copy.deepcopy(result)
@@ -4094,7 +4181,7 @@ class Delivery:
             previous = load_json(os.path.join(self.state_dir, active["evidence"]))
             self.verify_review_bundle(previous)
         if active["reviews"] and previous is not None:
-            legacy_reviews = "review_bundle" not in previous
+            legacy_reviews = previous.get("review_bundle", {}).get("version") != 2
         if not legacy_reviews:
             evidence["review_bundle"] = self.write_review_bundle(evidence, active["directory"], revision)
         base_hash = hashlib.sha256(json_text(self.reviewer_evidence(evidence)).encode("utf-8")).hexdigest()
@@ -4238,14 +4325,38 @@ class Delivery:
         secure_write(input_path, input_text)
         evidence_digest = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
         current_evidence = load_json(input_path)
-        prompt = render(self.template("reviewer.md"), {
-            "contract": prompt_json_text(self.role_contract("reviewer")), "requirements": reviewer["requirements"],
-            "evidence_path": input_path, "state_dir": self.state_dir,
-            "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
-            "checkpoint_number": str(checkpoint["number"]),
-            "attempt": str(attempt), "evidence_hash": evidence_digest,
-            "review_bundle": os.path.join(self.state_dir, evidence["review_bundle"]["path"])
-            if evidence.get("review_bundle") else "not present (legacy evidence)"})
+        mode = reviewer.get("review_mode", "interactive")
+        schema_path = None
+        if mode == "one_shot":
+            if not evidence.get("review_bundle"):
+                raise DeliveryError("one-shot reviewer requires a current review bundle")
+            bundle_path = os.path.join(self.state_dir, evidence["review_bundle"]["path"])
+            packet = {
+                "contract": self.role_contract("reviewer"),
+                "requirements": reviewer["requirements"],
+                "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
+                "evidence": current_evidence,
+                "review_bundle": load_json(bundle_path),
+            }
+            prompt = render(self.template("reviewer-one-shot.md"), {
+                "packet": prompt_json_text(packet),
+                "requirements": reviewer["requirements"],
+                "evidence_path": input_path, "state_dir": self.state_dir,
+                "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
+                "checkpoint_number": str(checkpoint["number"]),
+                "attempt": str(attempt), "evidence_hash": evidence_digest,
+                "review_bundle": bundle_path})
+            schema_path = os.path.join(directory, "verdict-schema.json")
+            secure_write(schema_path, prompt_json_text(reviewer_verdict_schema()))
+        else:
+            prompt = render(self.template("reviewer.md"), {
+                "contract": prompt_json_text(self.role_contract("reviewer")), "requirements": reviewer["requirements"],
+                "evidence_path": input_path, "state_dir": self.state_dir,
+                "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
+                "checkpoint_number": str(checkpoint["number"]),
+                "attempt": str(attempt), "evidence_hash": evidence_digest,
+                "review_bundle": os.path.join(self.state_dir, evidence["review_bundle"]["path"])
+                if evidence.get("review_bundle") else "not present (legacy evidence)"})
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
@@ -4254,8 +4365,11 @@ class Delivery:
             "--model", reviewer["model"], "-c", f'model_reasoning_effort="{reviewer["effort"]}"',
             "-c", f'model_provider="{reviewer["provider"]}"', "-c", 'sandbox_workspace_write.network_access=false',
             "--ignore-user-config", "--ignore-rules", "--strict-config", "--color", "never",
-            "--sandbox", "read-only", "-C", self.repository, "--json", "--output-last-message", output_path, "-",
+            "--sandbox", "read-only", "-C", self.repository,
         ]
+        if mode == "one_shot":
+            command += ["--disable", "shell_tool", "--output-schema", schema_path]
+        command += ["--json", "--output-last-message", output_path, "-"]
         binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
         intent = self.admit_call("reviewer", reviewer_id, directory, command, binding)
         self.state.setdefault("reviewer_intents", []).append(
@@ -4733,6 +4847,14 @@ def validate_cli(spec, kind):
         if missing:
             raise ContractError(f"{kind} CLI resume lacks required capabilities: {', '.join(missing)}")
         required += ["resume:" + capability for capability in resume_required]
+    if kind == "reviewer" and spec.get("review_mode") == "one_shot":
+        missing = [capability for capability in ("--disable", "--output-schema") if capability not in help_text]
+        if missing:
+            raise ContractError(f"one-shot reviewer CLI lacks required capabilities: {', '.join(missing)}")
+        features = local_process([path, "features", "list"], timeout=5).stdout.decode("utf-8", "replace")
+        if not re.search(r"(?m)^shell_tool\s+\S+\s+true\s*$", features):
+            raise ContractError("one-shot reviewer requires stable enabled shell_tool that can be disabled")
+        required += ["--disable", "--output-schema", "feature:shell_tool"]
     home = spec["home"]
     if not os.path.isdir(home) or os.path.islink(home) or os.stat(home).st_mode & 0o077 or not os.listdir(home):
         raise ContractError(f"{kind} home must be a nonempty owner-only isolated directory")
@@ -4834,6 +4956,8 @@ def owner_confirmation_summary(contract):
                     "estimated_cost_usd", "provider_spend_limit", "requirements", "timeout_seconds"):
             if key in spec:
                 role[key] = copy.deepcopy(spec[key])
+        if kind == "reviewer":
+            role["review_mode"] = spec.get("review_mode", "interactive")
         roles.append(role)
     checks = []
     for check in contract["definition_of_done"]["checks"]:
@@ -4849,6 +4973,7 @@ def owner_confirmation_summary(contract):
             "checks": checks, "roles": roles, "budgets": copy.deepcopy(contract["budgets"]),
             "executor_check_policy": contract["executor_check_policy"],
             "executor_context": copy.deepcopy(contract["executor_context"]),
+            "review_context": copy.deepcopy(contract["review_context"]),
             "budget_analysis": budget_analysis(contract),
             "authorized_external_actions": copy.deepcopy(contract["authorized_external_actions"])}
 

@@ -349,6 +349,86 @@ class ReadinessFixtureTest(unittest.TestCase):
                 delivery.record_usage_profile("offline-only", intent)
                 self.assertEqual(delivery.load_usage_profiles(), {"version": 1, "roles": {}})
 
+    def enable_one_shot(self, context_paths=None):
+        reviewer = self.fixture.contract["reviewers"][0]
+        reviewer["review_mode"] = "one_shot"
+        self.fixture.contract["authorized_external_actions"][-1] = delivery.role_action(
+            "reviewer", reviewer["id"], reviewer)
+        if context_paths is not None:
+            self.fixture.contract["review_context"] = {"paths": context_paths}
+
+    def test_one_shot_reviewer_gets_inline_packet_schema_and_no_shell(self):
+        external = self.fixture.directory / "review-rules.txt"
+        external.write_text("Require exact done content.\n")
+        self.enable_one_shot(["existing.txt", str(external)])
+        result = self.fixture.run(FAKE_START_CORRECT="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reviewer_call = self.fixture.calls("reviewer")[0]
+        argv = reviewer_call["argv"]
+        self.assertIn("--disable", argv)
+        self.assertEqual(argv[argv.index("--disable") + 1], "shell_tool")
+        schema_path = pathlib.Path(argv[argv.index("--output-schema") + 1])
+        schema = json.loads(schema_path.read_text())
+        self.assertFalse(schema["additionalProperties"])
+        self.assertIn("evidence_sha256", schema["required"])
+        prompt_path = schema_path.parent / "prompt.txt"
+        prompt = prompt_path.read_text()
+        self.assertIn("COMPLETE EVIDENCE PACKET:", prompt)
+        self.assertIn("no shell or other tool access", prompt)
+        self.assertIn("pre-existing edit", prompt)
+        self.assertIn("Require exact done content.", prompt)
+        state = self.fixture.saved()
+        evidence = json.loads(self.fixture.state.joinpath(state["current_evidence"]).read_text())
+        self.assertEqual(evidence["review_bundle"]["version"], 2)
+        bundle = json.loads(self.fixture.state.joinpath(evidence["review_bundle"]["path"]).read_text())
+        artifact = next(item for item in bundle["required_artifacts"] if item["path"] == "result.txt")
+        self.assertEqual(artifact["content"], "done\n")
+        unchanged = json.loads(self.fixture.state.joinpath(evidence["review_bundle"]["path"]).read_text())
+        instance = object.__new__(delivery.Delivery)
+        instance.repository = str(self.fixture.state / "workspace")
+        instance.state_dir = str(self.fixture.state)
+        instance.contract = delivery.validate_contract(self.fixture.contract)
+        payload = instance.review_bundle_payload({"checkpoint": 1, "attempt": 1, "task": "x",
+                                                  "tree_sha256": unchanged["tree_sha256"],
+                                                  "changed_paths": [], "checks": [],
+                                                  "required_changes": [], "artifacts": [],
+                                                  "git_status": [], "git_state": {},
+                                                  "executor_failure": None, "rollout_identity": None})
+        self.assertEqual(payload["required_artifacts"][0]["content"], "done\n")
+        self.assertEqual(payload["changed_files"], [])
+        summary = delivery.owner_confirmation_summary(instance.contract)
+        self.assertEqual(summary["roles"][-1]["review_mode"], "one_shot")
+        self.assertEqual(summary["review_context"]["paths"], ["existing.txt", os.path.realpath(str(external))])
+
+    def test_review_mode_and_context_validation(self):
+        reviewer = self.fixture.contract["reviewers"][0]
+        interactive_action = delivery.role_action("reviewer", reviewer["id"], reviewer)
+        self.assertNotIn("review_mode", interactive_action)
+        reviewer["review_mode"] = "one_shot"
+        one_shot_action = delivery.role_action("reviewer", reviewer["id"], reviewer)
+        self.assertIn('"review_mode":"one_shot"', one_shot_action)
+        self.assertNotEqual(interactive_action, one_shot_action)
+        delivery.validate_role(reviewer, "reviewer codex", reviewer=True)
+        self.assertEqual(reviewer["review_mode"], "one_shot")
+        reviewer["review_mode"] = "invalid"
+        with self.assertRaises(delivery.ContractError):
+            delivery.validate_role(reviewer, "reviewer codex", reviewer=True)
+        controller = copy.deepcopy(self.fixture.contract["controller"])
+        controller["review_mode"] = "one_shot"
+        with self.assertRaises(delivery.ContractError):
+            delivery.validate_role(controller, "controller")
+        self.fixture.repository.joinpath(".env").write_text("placeholder\n")
+        for path in (".env", "missing.txt", str(self.fixture.directory / "also-missing.txt")):
+            with self.subTest(path=path):
+                contract = copy.deepcopy(self.fixture.contract)
+                contract["review_context"] = {"paths": [path]}
+                with self.assertRaises(delivery.ContractError):
+                    delivery.validate_contract(contract)
+        contract = copy.deepcopy(self.fixture.contract)
+        contract["review_context"] = {"paths": ["existing.txt"], "max_file_bytes": 1}
+        with self.assertRaises(delivery.ContractError):
+            delivery.validate_contract(contract)
+
     def test_review_bundle_contains_new_file_and_raw_checks_and_scopes_prompts(self):
         self.fixture.contract["executor_context"] = {"paths": ["existing.txt"]}
         self.fixture.contract["executor_check_policy"] = "launcher_only"
@@ -1353,6 +1433,46 @@ class ReadinessLogicTest(unittest.TestCase):
                     unittest.mock.patch.object(delivery, "local_process", side_effect=missing_resume_json):
                 with self.assertRaisesRegex(delivery.ContractError, "resume lacks required capabilities: --json"):
                     delivery.validate_cli({"command": ["codex", "exec"], "home": str(home)}, "executor")
+
+    def test_one_shot_cli_capability_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = pathlib.Path(directory, "codex-home")
+            home.mkdir(mode=0o700)
+            home.joinpath("config.toml").write_text("fixture = true\n")
+            calls = []
+
+            def local(command, **kwargs):
+                calls.append(command)
+                if command[-1] == "--version":
+                    return subprocess.CompletedProcess(command, 0, b"codex-cli fixture\n", b"")
+                if command[1:] == ["features", "list"]:
+                    return subprocess.CompletedProcess(command, 0, b"shell_tool stable true\n", b"")
+                initial = ("--sandbox read-only workspace-write --ignore-user-config --ignore-rules "
+                           "--json --output-last-message --disable --output-schema")
+                resumed = "--model --strict-config --ignore-user-config --ignore-rules --json --output-last-message"
+                text = initial if command[1:] == ["exec", "--help"] else resumed
+                return subprocess.CompletedProcess(command, 0, text.encode(), b"")
+
+            spec = {"command": ["codex", "exec"], "home": str(home), "review_mode": "one_shot"}
+            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/codex"), \
+                    unittest.mock.patch.object(delivery, "local_process", side_effect=local):
+                result = delivery.validate_cli(spec, "reviewer")
+            self.assertIn(["/fixture/codex", "features", "list"], calls)
+            self.assertIn("--output-schema", result["capabilities"])
+            self.assertIn("feature:shell_tool", result["capabilities"])
+
+            def missing_feature(command, **kwargs):
+                completed = local(command, **kwargs)
+                if command[1:] == ["features", "list"]:
+                    completed.stdout = b"shell_tool stable false\n"
+                return completed
+
+            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/codex"), \
+                    unittest.mock.patch.object(delivery, "local_process", side_effect=missing_feature):
+                with self.assertRaisesRegex(delivery.ContractError, "requires stable enabled shell_tool"):
+                    delivery.validate_cli(spec, "reviewer")
 
     def test_kimi_preflight_requires_positive_selected_model_context(self):
         spec = self.kimi_service_fixture()

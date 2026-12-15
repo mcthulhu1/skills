@@ -35,6 +35,9 @@
   "executor_context": {
     "paths": []
   },
+  "review_context": {
+    "paths": []
+  },
   "controller": {
     "command": ["kimi"],
     "model": "kimi-for-coding",
@@ -62,6 +65,7 @@
   "reviewers": [
     {
       "id": "codex",
+      "review_mode": "interactive",
       "command": ["codex", "exec"],
       "model": "gpt-6.3-astra",
       "effort": "medium",
