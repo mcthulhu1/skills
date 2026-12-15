@@ -1530,6 +1530,24 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(len(self.fixture.calls("controller")), calls)
         self.assertEqual(self.fixture.saved()["status"], "failed")
 
+    def test_controller_cli_failure_preserves_diagnostic_for_reconciliation(self):
+        result = self.fixture.run(FAKE_CONTROLLER_CONFIG_ERROR="1")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("Kimi controller CLI failed with exit 1", result.stderr)
+        self.assertIn("positive max_context_size", result.stderr)
+        self.assertNotIn("session.resume_hint", result.stderr)
+        self.assertEqual(len(self.fixture.calls("controller")), 1)
+        intent = self.fixture.saved()["intents"][0]
+        self.assertEqual(intent["status"], "started")
+        process = json.loads(next(self.fixture.state.glob("turns/controller-0001/process.json")).read_text())
+        self.assertEqual(process["exit_code"], 1)
+        reconciled = self.fixture.reconcile(intent["intent_id"], "not_started", "allow_retry")
+        self.assertEqual(reconciled["status"], "ready")
+        intent = self.fixture.saved()["intents"][0]
+        self.assertEqual(intent["reconciliation"]["decision"], "allow_retry")
+        self.assertEqual(intent["actual"]["availability"], "not_applicable")
+        self.assertEqual(len(self.fixture.calls("controller")), 1)
+
     def test_numeric_secret_in_reviewer_fifo_is_redacted(self):
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_NUMERIC="1", FIXTURE_API_TOKEN="123456")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

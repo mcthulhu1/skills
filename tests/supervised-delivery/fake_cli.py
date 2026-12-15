@@ -40,6 +40,11 @@ def state_directory(text):
 
 if ROLE == "controller":
     text = prompt()
+    if os.environ.get("FAKE_CONTROLLER_CONFIG_ERROR") == "1":
+        print(json.dumps({"role": "meta", "type": "system.version", "version": "fixture"}))
+        print('error: failed to run prompt: Model "k3.1-pro" must define a positive max_context_size in config.toml.',
+              file=sys.stderr)
+        sys.exit(1)
     if os.environ.get("FAKE_CONTROLLER_WRITE") == "1":
         pathlib.Path("controller.txt").write_text("not allowed\n")
     if os.environ.get("FAKE_CONTROLLER_WRITE_THEN_SLEEP") == "1" and COUNT == 1:

@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_VERDICT_BYTES = 256 * 1024
@@ -1952,6 +1952,13 @@ def toml_string(section, key):
     return match.group(1)
 
 
+def toml_positive_int(section, key):
+    match = re.search(r"(?m)^\s*" + re.escape(key) + r"\s*=\s*([0-9]+)\s*$", section)
+    if not match or int(match.group(1)) <= 0:
+        raise DeliveryError(f"Kimi isolated config needs a positive {key}")
+    return int(match.group(1))
+
+
 def verify_kimi_service(spec):
     if "service_type" not in spec:
         return None
@@ -1962,6 +1969,8 @@ def verify_kimi_service(spec):
         raise DeliveryError("Kimi isolated config.toml exceeds the capture limit")
     with open(config, "r", encoding="utf-8") as stream:
         text = stream.read(MAX_CAPTURE_BYTES + 1)
+    selected = toml_section(text, f'models."{spec["model"]}"')
+    toml_positive_int(selected, "max_context_size")
     alias = toml_section(text, f'models."{spec["model_alias"]}"')
     if toml_string(alias, "model") != spec["model"]:
         raise DeliveryError("Kimi model alias resolves to a different upstream model")
@@ -2116,6 +2125,8 @@ class Delivery:
                 raise ContractError(f"isolated CLI home must be owner-only: {home}")
             if not offline_fake_enabled() and not os.listdir(home):
                 raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
+        if not offline_fake_enabled() and self.contract["controller"].get("service_type") is not None:
+            verify_kimi_service(self.contract["controller"])
 
     def role_contract(self):
         contract = copy.deepcopy(self.contract)
@@ -3148,6 +3159,11 @@ class Delivery:
         self.end_read_only()
         if result["exit_code"] == 127:
             raise DeliveryError(f"Kimi controller CLI could not start; see {directory}")
+        if result["exit_code"] != 0:
+            with open(os.path.join(directory, "stderr.log"), "rb") as stream:
+                diagnostic = stream.read(4096).decode("utf-8", "replace").strip().splitlines()
+            detail = redact_text(diagnostic[0]) if diagnostic else f"see {directory}/stderr.log"
+            raise DeliveryError(f"Kimi controller CLI failed with exit {result['exit_code']}: {detail}")
         try:
             with open(os.path.join(directory, "stdout.jsonl"), "rb") as stream:
                 stdout_bytes = stream.read()
@@ -4327,6 +4343,8 @@ def validate_cli(spec, kind):
     home = spec["home"]
     if not os.path.isdir(home) or os.path.islink(home) or os.stat(home).st_mode & 0o077 or not os.listdir(home):
         raise ContractError(f"{kind} home must be a nonempty owner-only isolated directory")
+    if kind == "controller" and spec.get("service_type") is not None:
+        verify_kimi_service(spec)
     return {"path": path, "version": version, "capabilities": required}
 
 

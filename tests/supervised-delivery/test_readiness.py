@@ -1054,6 +1054,35 @@ class ReadinessLogicTest(unittest.TestCase):
                 with self.assertRaisesRegex(delivery.ContractError, "resume lacks required capabilities: --json"):
                     delivery.validate_cli({"command": ["codex", "exec"], "home": str(home)}, "executor")
 
+    def test_kimi_preflight_requires_positive_selected_model_context(self):
+        spec = self.kimi_service_fixture()
+        config = pathlib.Path(spec["home"]) / "config.toml"
+        original = config.read_text()
+
+        def local(command, **kwargs):
+            if command[-1] == "--version":
+                return subprocess.CompletedProcess(command, 0, b"kimi fixture\n", b"")
+            return subprocess.CompletedProcess(
+                command, 0, b"--prompt --session --agent-file stream-json\n", b"")
+
+        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
+                unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/kimi"), \
+                unittest.mock.patch.object(delivery, "local_process", side_effect=local):
+            result = delivery.validate_cli(spec, "controller")
+            self.assertEqual(result["version"], "kimi fixture")
+
+        replacements = ("", "max_context_size = 0\n", "max_context_size = -1\n",
+                        "max_context_size = \"1048576\"\n")
+        for replacement in replacements:
+            config.write_text(original.replace("max_context_size = 1048576\n", replacement, 1))
+            with self.subTest(replacement=replacement), \
+                    unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/kimi"), \
+                    unittest.mock.patch.object(delivery, "local_process", side_effect=local), \
+                    self.assertRaisesRegex(delivery.DeliveryError, "positive max_context_size"):
+                delivery.validate_cli(spec, "controller")
+        config.write_text(original)
+
     def kimi_service_fixture(self, endpoint="https://api.kimi.ai/coding/v1"):
         if not hasattr(self, "fixture"):
             self.fixture = Fixture()
@@ -1063,7 +1092,10 @@ class ReadinessLogicTest(unittest.TestCase):
         session.mkdir(parents=True, exist_ok=True)
         home.chmod(0o700)
         home.joinpath("config.toml").write_text(
-            '[models."kimi-code/k3.1-pro"]\nprovider = "managed:kimi-code"\nmodel = "k3.1-pro"\n\n'
+            '[models."k3.1-pro"]\nprovider = "managed:kimi-code"\nmodel = "k3.1-pro"\n'
+            'max_context_size = 1048576\n\n'
+            '[models."kimi-code/k3.1-pro"]\nprovider = "managed:kimi-code"\nmodel = "k3.1-pro"\n'
+            'max_context_size = 1048576\n\n'
             '[providers."managed:kimi-code"]\ntype = "kimi"\n'
             f'base_url = "{endpoint}"\napi_key = "not-read-by-the-identity-check"\n')
         session.joinpath("wire.jsonl").write_text(json.dumps({

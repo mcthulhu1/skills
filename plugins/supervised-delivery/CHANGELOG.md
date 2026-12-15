@@ -2,6 +2,13 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.2.3] - 2026-12-15
+
+### Fixed
+
+- Kimi preflight now requires a positive `max_context_size` in the actual selected model section, catching isolated CLI configuration errors before any role starts.
+- A nonzero Kimi controller exit now reports the saved stderr diagnostic directly instead of being masked by a secondary `session.resume_hint` parser error. The durable intent remains available for explicit owner reconciliation.
+
 ## [0.2.2] - 2026-12-15
 
 ### Added
