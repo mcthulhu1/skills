@@ -38,6 +38,12 @@ def state_directory(text):
     return pathlib.Path(text.split(marker, 1)[1].splitlines()[0])
 
 
+def codex_usage():
+    if os.environ.get("FAKE_CACHED_USAGE") == "1":
+        return {"input_tokens": 10, "cached_input_tokens": 6, "output_tokens": 2, "cost_usd": "0.01"}
+    return {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}
+
+
 if ROLE == "controller":
     text = prompt()
     if os.environ.get("FAKE_CONTROLLER_CONFIG_ERROR") == "1":
@@ -94,10 +100,19 @@ if ROLE == "controller":
     session = pathlib.Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "fixture" / ("session_" + CONTROLLER_ID)
     session.mkdir(parents=True, exist_ok=True)
     model = ARGS[ARGS.index("--model") + 1]
-    records = [{"type": "metadata", "session_id": CONTROLLER_ID, "model": model, "provider": "moonshot", "effort": "high"},
+    records = [{"type": "metadata", "session_id": CONTROLLER_ID,
+                "model": os.environ.get("FAKE_KIMI_UPSTREAM_MODEL", model), "modelAlias": model,
+                "provider": "moonshot", "effort": "high"},
                {"type": "usage.record", "session_id": CONTROLLER_ID,
                 "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": "0.01"}}]
-    session.joinpath("wire.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+    wire = session / "agents" / "main"
+    wire.mkdir(parents=True, exist_ok=True)
+    wire.joinpath("wire.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+    logs = session / "logs"
+    logs.mkdir(exist_ok=True)
+    logs.joinpath("kimi-code.log").write_text(
+        "2026-12-15T00:00:00.000Z INFO  llm config  turnStep=0.1 "
+        f"provider=moonshot model={records[0]['model']} modelAlias={model} thinkingEffort=high\n")
 elif ROLE == "executor":
     resumed = COUNT > 1
     if resumed:
@@ -158,14 +173,14 @@ elif ROLE == "executor":
         time.sleep(30)
     elif failed or mode == "failed-turn":
         print(json.dumps({"type": "turn.failed", "error": {"message": "synthetic provider failure"}}))
-        print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}}))
+        print(json.dumps({"type": "turn.completed", "usage": codex_usage()}))
     else:
         if mode == "missing-completion":
             print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "stage finished"}}))
         else:
             event = {"type": "turn.completed"}
             if mode != "missing-usage":
-                event["usage"] = {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}
+                event["usage"] = codex_usage()
             completed = json.dumps(event)
             print(completed)
             if mode == "duplicate-completion":
@@ -182,7 +197,7 @@ elif ROLE == "executor":
         model = "wrong-model" if rollout_mode == "wrong-model" else "gpt-6.3-astra"
         effort = "low" if rollout_mode == "wrong-effort" else "medium"
         provider = "wrong-provider" if rollout_mode == "wrong-provider" else "openai"
-        metadata = {"id": session, "cwd": str(pathlib.Path.cwd()), "source": "cli", "originator": "codex_cli_rs",
+        metadata = {"id": session, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",
                     "model": model, "model_provider": provider, "model_reasoning_effort": effort}
         context = {"model": model, "model_provider": provider, "model_reasoning_effort": effort}
         identity = json.dumps({"type": "session_meta", "payload": metadata}) + "\n" + \
@@ -204,6 +219,11 @@ elif ROLE == "reviewer":
         changed = json.loads(evidence_path.read_text())
         changed["checks"][0]["exit_code"] = 1
         evidence_path.write_text(json.dumps(changed))
+    if os.environ.get("FAKE_REVIEWER_BUNDLE_WRITE") == "1":
+        bundle_path = pathlib.Path(text.split("Review bundle: ", 1)[1].splitlines()[0])
+        bundle = json.loads(bundle_path.read_text())
+        bundle["tree_sha256"] = "tampered-bundle"
+        bundle_path.write_text(json.dumps(bundle))
     if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1" or os.environ.get("FAKE_REVIEWER_EVIDENCE_WRITE") == "1":
         state_dir = pathlib.Path(text.split("Run state directory: ", 1)[1].splitlines()[0])
         if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1":
@@ -228,7 +248,9 @@ elif ROLE == "reviewer":
         verdict["observations"][0]["reference"] = ["not", "a", "string"]
     thread = "abcdefab-cdef-4abc-8def-abcdefabcdef" if os.environ.get("FAKE_REVIEWER_REUSED") == "1" else str(uuid.UUID(int=COUNT))
     print(json.dumps({"type": "thread.started", "thread_id": thread}))
-    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": "0.01"}}))
+    completed_usage = codex_usage()
+    completed_usage["total_tokens"] = completed_usage["input_tokens"] + completed_usage["output_tokens"]
+    print(json.dumps({"type": "turn.completed", "usage": completed_usage}))
     rollout_mode = os.environ.get("FAKE_REVIEWER_ROLLOUT_MODE", "verified")
     if rollout_mode != "missing":
         rollout = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "11"
@@ -237,7 +259,7 @@ elif ROLE == "reviewer":
         effort = "low" if rollout_mode == "wrong-effort" else "medium"
         provider = "wrong-provider" if rollout_mode == "wrong-provider" else "openai"
         saved_id = "00000000-0000-4000-8000-000000000000" if rollout_mode == "wrong-id" else thread
-        metadata = {"id": saved_id, "cwd": str(pathlib.Path.cwd()), "source": "cli", "originator": "codex_cli_rs",
+        metadata = {"id": saved_id, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",
                     "model": model, "model_provider": provider, "model_reasoning_effort": effort}
         context = {"model": model, "model_provider": provider, "model_reasoning_effort": effort}
         identity = json.dumps({"type": "session_meta", "payload": metadata}) + "\n" + \

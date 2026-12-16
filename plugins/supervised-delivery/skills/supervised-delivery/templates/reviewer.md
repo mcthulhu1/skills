@@ -15,9 +15,10 @@ Checkpoint number: {{checkpoint_number}}
 Attempt: {{attempt}}
 Evidence JSON: {{evidence_path}}
 Evidence SHA-256: {{evidence_hash}}
+Review bundle: {{review_bundle}}
 Run state directory: {{state_dir}}
 
-The evidence names the executor log, check commands and exit codes, artifacts, changed paths and Git status. Open the underlying files and logs needed to verify your conclusions. Check the actual diff and the requirement, not just the evidence summary.
+Start with the launcher-generated review bundle when present. It contains the tracked diff, changed text-file contents, raw check logs and launcher-verified Git/identity facts. Focus on the owner's semantic requirements, correctness, test adequacy and allowed scope. Do not repeatedly recompute Git metadata, rollout identities, secret ledgers, baseline hashes or other launcher-owned invariants without a concrete anomaly. Inspect the actual workspace for omitted/binary/oversized content and whenever a requirement is not settled by the bundle. You remain independent: do not rely on executor/controller narrative or a summary in place of the underlying diff, artifacts and checks.
 
 Report concrete findings with file:line or exact log/artifact evidence and their consequences. Do not invent findings and do not add a mandatory unchecked-items list. Return exactly one JSON object as your final response, with no Markdown fence. The launcher supplies Codex `--output-last-message` and captures that response through a bounded FIFO:
 {"checkpoint": {{checkpoint_number}}, "attempt": {{attempt}}, "evidence_sha256": "{{evidence_hash}}", "verdict": "pass", "summary": "concrete conclusion", "findings": [], "observations": [{"reference": "check:<actual-check-id>", "detail": "the exact output/behavior inspected"}]}
