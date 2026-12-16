@@ -2,6 +2,19 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.5.0] - 2026-12-15
+
+### Verified
+
+- Passed 288 offline tests and strict plugin validation. Fresh acceptance and repair-delta review have no live A/B result yet.
+
+### Added
+
+- Added repair-review basis with previous findings and bounded artifact deltas, normalized artifact refs, explicit evidence gaps and declarative deterministic review rules for strings, TSV schemas, unique keys and foreign-key links.
+- Added opt-in `controller_acceptance_mode: fresh`, typed `invalid_controller_decision` recovery through `retry-controller-decision`, and `doctor` for launcher/build identity and saved/current build transitions.
+- Added full delegation metrics: model/tool calls, first/last call usage, per-call sums, context occupancy and reconciliation with `turn.completed`.
+
+
 ## [0.4.0] - 2026-12-15
 
 ### Verified

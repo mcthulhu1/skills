@@ -3,9 +3,11 @@
 
 import argparse
 import copy
+import csv
 import ctypes
 import datetime
 import decimal
+import difflib
 import fcntl
 import fnmatch
 import hashlib
@@ -25,7 +27,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 1024 * 1024
 MAX_VERDICT_BYTES = 256 * 1024
@@ -93,6 +95,15 @@ class BudgetExhausted(DeliveryError):
         self.budget_key = budget_key
         self.used = used
         self.required = required
+
+
+class ControllerDecisionError(DeliveryError):
+    exit_code = 5
+
+    def __init__(self, message, intent_id, reason):
+        super().__init__(message)
+        self.intent_id = intent_id
+        self.reason = reason
 
 
 class LockBusy(DeliveryError):
@@ -303,6 +314,8 @@ def validate_command(command, label, reviewer=False, agent=True):
 def role_action(kind, name, spec):
     identity = {"command": spec["command"], "model": spec.get("model"), "provider": spec.get("provider"),
                 "effort": spec.get("effort")}
+    if kind == "controller" and spec.get("controller_acceptance_mode") == "fresh":
+        identity["acceptance_mode"] = "fresh"
     if kind == "reviewer" and spec.get("review_mode") == "one_shot":
         identity["review_mode"] = "one_shot"
     for key in ("service_type", "service_vendor", "service_endpoint", "model_alias"):
@@ -358,6 +371,13 @@ def validate_role(spec, label, reviewer=False):
     validate_command(spec.get("command"), label, reviewer=reviewer)
     if not reviewer and "review_mode" in spec:
         raise ContractError(f"{label}.review_mode is supported only for reviewers")
+    if label != "controller" and "controller_acceptance_mode" in spec:
+        raise ContractError(f"{label}.controller_acceptance_mode is supported only for the controller")
+    if label == "controller":
+        acceptance_mode = spec.get("controller_acceptance_mode", "resume")
+        if acceptance_mode not in ("resume", "fresh"):
+            raise ContractError("controller.controller_acceptance_mode must be resume or fresh")
+        spec["controller_acceptance_mode"] = acceptance_mode
     if reviewer:
         mode = spec.get("review_mode", "interactive")
         if mode not in ("interactive", "one_shot"):
@@ -574,6 +594,60 @@ def validate_contract(source, base_dir=None):
     contract["review_context"] = {"paths": normalized_review_paths, "max_file_bytes": review_file_limit,
                                     "max_total_bytes": review_total_limit}
 
+    declared_gaps = contract.get("declared_evidence_gaps", [])
+    if not isinstance(declared_gaps, list) or not all(isinstance(item, str) and item.strip() for item in declared_gaps):
+        raise ContractError("declared_evidence_gaps must be an array of non-empty strings")
+    contract["declared_evidence_gaps"] = list(declared_gaps)
+
+    deterministic = contract.get("deterministic_review", {})
+    if not isinstance(deterministic, dict) \
+            or set(deterministic) - {"required_strings", "forbidden_strings", "tsv", "links"}:
+        raise ContractError("deterministic_review accepts required_strings, forbidden_strings, tsv and links")
+    for kind in ("required_strings", "forbidden_strings"):
+        rules = deterministic.get(kind, [])
+        if not isinstance(rules, list):
+            raise ContractError(f"deterministic_review.{kind} must be an array")
+        for rule in rules:
+            if not isinstance(rule, dict) or set(rule) - {"path", "values"}:
+                raise ContractError(f"deterministic_review.{kind} entries accept only path and values")
+            validate_repository_path(rule.get("path"), f"deterministic_review.{kind} path")
+            if secret_file_path(rule["path"]) or not allowed(rule["path"], contract["allowed_writes"]):
+                raise ContractError(f"deterministic_review path is secret or outside allowed_writes: {rule['path']}")
+            if not isinstance(rule.get("values"), list) or not rule["values"] \
+                    or not all(isinstance(value, str) and value for value in rule["values"]):
+                raise ContractError(f"deterministic_review.{kind} values must be non-empty strings")
+    tsv_rules = deterministic.get("tsv", [])
+    if not isinstance(tsv_rules, list):
+        raise ContractError("deterministic_review.tsv must be an array")
+    for rule in tsv_rules:
+        if not isinstance(rule, dict) or set(rule) - {"path", "columns", "unique_key", "required_columns"}:
+            raise ContractError("deterministic_review.tsv entries accept path, columns, unique_key and required_columns")
+        validate_repository_path(rule.get("path"), "deterministic_review.tsv path")
+        if secret_file_path(rule["path"]) or not allowed(rule["path"], contract["allowed_writes"]):
+            raise ContractError(f"deterministic_review.tsv path is secret or outside allowed_writes: {rule['path']}")
+        if type(rule.get("columns")) is not int or rule["columns"] <= 0:
+            raise ContractError("deterministic_review.tsv.columns must be positive")
+        if not isinstance(rule.get("unique_key"), str) or not rule["unique_key"]:
+            raise ContractError("deterministic_review.tsv.unique_key must be non-empty")
+        if not isinstance(rule.get("required_columns", []), list) \
+                or not all(isinstance(value, str) and value for value in rule.get("required_columns", [])):
+            raise ContractError("deterministic_review.tsv.required_columns must be strings")
+    link_rules = deterministic.get("links", [])
+    if not isinstance(link_rules, list):
+        raise ContractError("deterministic_review.links must be an array")
+    for rule in link_rules:
+        if not isinstance(rule, dict) or set(rule) - {"from", "to"}:
+            raise ContractError("deterministic_review.links entries accept only from and to")
+        for endpoint in (rule.get("from"), rule.get("to")):
+            if not isinstance(endpoint, str) or ":" not in endpoint:
+                raise ContractError("deterministic_review.links endpoints must be path:key")
+            path, key = endpoint.rsplit(":", 1)
+            validate_repository_path(path, "deterministic_review.links path")
+            if secret_file_path(path) or not allowed(path, contract["allowed_writes"]) or not key:
+                raise ContractError("deterministic_review.links endpoint is secret, outside writes or lacks a key")
+
+    contract["deterministic_review"] = deterministic
+
     for role in ("controller", "executor"):
         spec = contract.get(role)
         if not isinstance(spec, dict):
@@ -737,16 +811,24 @@ def usage_statistics(action):
 def usage_summary(state):
     intents = []
     totals = {key: 0 for key in ("input_tokens", "cached_input_tokens", "uncached_input_tokens",
-                                 "output_tokens", "total_tokens")}
+                                 "output_tokens", "total_tokens", "model_calls", "tool_calls")}
     unknown = 0
+    reconciliation_mismatches = []
     for intent in state.get("intents", []):
         if not intent.get("paid"):
             continue
         actual = intent.get("actual", {})
         item = {"intent_id": intent.get("intent_id"), "kind": intent.get("kind"),
                 "name": intent.get("name", ""), "status": intent.get("status"),
-                "estimated": copy.deepcopy(intent.get("estimated")), "actual": copy.deepcopy(actual)}
+                "estimated": copy.deepcopy(intent.get("estimated")), "actual": copy.deepcopy(actual),
+                "delegation_metrics": copy.deepcopy(intent.get("delegation_metrics"))}
         intents.append(item)
+        metrics = intent.get("delegation_metrics") or {}
+        for key in ("model_calls", "tool_calls"):
+            if type(metrics.get(key)) is int:
+                totals[key] += metrics[key]
+        if metrics.get("reconciliation") == "differs":
+            reconciliation_mismatches.append(intent.get("intent_id"))
         if intent.get("status") not in ("completed", "failed"):
             continue
         if type(actual.get("total_tokens")) is not int:
@@ -756,6 +838,7 @@ def usage_summary(state):
             if type(value) is int and value >= 0:
                 totals[key] += value
     return {"intents": intents, "actual_totals": totals, "unknown_actual_intents": unknown,
+            "reconciliation_mismatches": reconciliation_mismatches,
             "semantics": "raw provider usage; cached input is included in input and total tokens"}
 
 
@@ -2112,6 +2195,41 @@ def verify_codex_rollout(thread_id, spec, cwd):
             "thread_id": thread_id, "cwd": os.path.realpath(cwd), "identity_sha256": digest}
 
 
+def codex_delegation_metrics(identity_path, stdout_path, final_usage, duration_seconds):
+    if not isinstance(identity_path, str) or not os.path.isfile(identity_path):
+        return {"model_calls": 0, "tool_calls": 0, "reconciliation": "unavailable",
+                "duration_seconds": duration_seconds}
+    events = read_jsonl_bounded(identity_path)
+    token_events = [event.get("payload", {}).get("info", {}) for event in events
+                    if isinstance(event, dict) and event.get("type") == "event_msg"
+                    and isinstance(event.get("payload"), dict) and event["payload"].get("type") == "token_count"]
+    usages = [info.get("last_token_usage", {}) for info in token_events]
+    sums = {}
+    for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"):
+        values = [usage.get(key) for usage in usages]
+        sums[key] = sum(value for value in values if type(value) is int) if any(type(value) is int for value in values) else None
+    stdout = read_jsonl_bounded(stdout_path)
+    tool_calls = sum(1 for event in stdout if isinstance(event, dict) and event.get("type") == "item.completed"
+                     and event.get("item", {}).get("type") == "command_execution")
+    final_total = final_usage.get("total_tokens") if isinstance(final_usage, dict) else None
+    if type(final_total) is not int and isinstance(final_usage, dict) \
+            and type(final_usage.get("input_tokens")) is int and type(final_usage.get("output_tokens")) is int:
+        final_total = final_usage["input_tokens"] + final_usage["output_tokens"]
+    last_info = token_events[-1] if token_events else {}
+    return {
+        "model_calls": len(usages),
+        "tool_calls": tool_calls,
+        "first_model_call": usages[0] if usages else None,
+        "last_model_call": usages[-1] if usages else None,
+        "per_call_sums": sums,
+        "turn_completed_total_tokens": final_total,
+        "reconciliation": "matches" if final_total == sums.get("total_tokens") else "differs",
+        "context_window_occupancy_tokens": last_info.get("total_token_usage", {}).get("total_tokens"),
+        "model_context_window": last_info.get("model_context_window"),
+        "duration_seconds": duration_seconds,
+    }
+
+
 def normalized_kimi_usage(candidate):
     if not isinstance(candidate, dict):
         return None
@@ -2321,6 +2439,92 @@ def prompt_argument(prompt, path, role):
             "Follow that file exactly and return the required structured response.")
 
 
+def evaluate_deterministic_review(repository, rules):
+    violations = []
+
+    def read_rule_text(path):
+        try:
+            with open(os.path.join(repository, path), encoding="utf-8") as stream:
+                return stream.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            violations.append(f"deterministic_review: cannot read UTF-8 file {path}: {exc}")
+            return None
+
+    for rule in rules.get("required_strings", []):
+        text = read_rule_text(rule["path"])
+        if text is not None:
+            for value in rule["values"]:
+                if value not in text:
+                    violations.append(f"deterministic_review: {rule['path']} lacks required string: {value}")
+    for rule in rules.get("forbidden_strings", []):
+        text = read_rule_text(rule["path"])
+        if text is not None:
+            for value in rule["values"]:
+                if value in text:
+                    violations.append(f"deterministic_review: {rule['path']} retains forbidden string: {value}")
+
+    tsv_tables = {}
+    for rule in rules.get("tsv", []):
+        text = read_rule_text(rule["path"])
+        if text is None:
+            continue
+        rows = [row for row in csv.reader(text.splitlines(), delimiter="\t") if row and not row[0].startswith("#")]
+        if not rows:
+            violations.append(f"deterministic_review: {rule['path']} has no TSV rows")
+            continue
+        header, data = rows[0], rows[1:]
+        if len(header) != rule["columns"]:
+            violations.append(f"deterministic_review: {rule['path']} header has {len(header)} columns, expected {rule['columns']}")
+        for index, row in enumerate(data, 2):
+            if len(row) != rule["columns"]:
+                violations.append(f"deterministic_review: {rule['path']} row {index} has {len(row)} columns, expected {rule['columns']}")
+        for column in rule.get("required_columns", []):
+            if column not in header:
+                violations.append(f"deterministic_review: {rule['path']} lacks required column: {column}")
+        if rule["unique_key"] not in header:
+            violations.append(f"deterministic_review: {rule['path']} lacks unique key column: {rule['unique_key']}")
+            continue
+        key_index = header.index(rule["unique_key"])
+        seen = set()
+        for index, row in enumerate(data, 2):
+            value = row[key_index] if key_index < len(row) else ""
+            if not value:
+                violations.append(f"deterministic_review: {rule['path']} row {index} has empty unique key")
+            elif value in seen:
+                violations.append(f"deterministic_review: {rule['path']} duplicates unique key: {value}")
+            seen.add(value)
+        tsv_tables[rule["path"]] = (header, data)
+
+    for rule in rules.get("links", []):
+        for endpoint in (rule["from"], rule["to"]):
+            path = endpoint.rsplit(":", 1)[0]
+            if path not in tsv_tables:
+                text = read_rule_text(path)
+                if text is None:
+                    continue
+                rows = [row for row in csv.reader(text.splitlines(), delimiter="\t") if row and not row[0].startswith("#")]
+                if not rows:
+                    violations.append(f"deterministic_review: link source {path} has no TSV rows")
+                    continue
+                tsv_tables[path] = (rows[0], rows[1:])
+        from_path, from_key = rule["from"].rsplit(":", 1)
+        to_path, to_key = rule["to"].rsplit(":", 1)
+        if from_path not in tsv_tables or to_path not in tsv_tables:
+            continue
+        from_header, from_rows = tsv_tables[from_path]
+        to_header, to_rows = tsv_tables[to_path]
+        if from_key not in from_header or to_key not in to_header:
+            violations.append(f"deterministic_review: link key missing: {rule['from']} or {rule['to']}")
+            continue
+        from_index, to_index = from_header.index(from_key), to_header.index(to_key)
+        targets = {row[to_index] for row in to_rows if to_index < len(row) and row[to_index]}
+        for row in from_rows:
+            value = row[from_index] if from_index < len(row) else ""
+            if value and value not in targets:
+                violations.append(f"deterministic_review: dangling link {rule['from']}={value} -> {rule['to']}")
+    return violations
+
+
 class Delivery:
     def __init__(self, contract_path, state_dir, confirmed_sha256=None):
         global WALL_DEADLINE
@@ -2388,7 +2592,7 @@ class Delivery:
 
     def role_contract(self, kind):
         keys = ("schema_version", "task", "definition_of_done", "allowed_writes",
-                "allowed_actions", "forbidden_actions")
+                "allowed_actions", "forbidden_actions", "deterministic_review", "declared_evidence_gaps")
         contract = {key: copy.deepcopy(self.contract[key]) for key in keys}
         contract["repository"] = self.repository
         contract["note"] = "This is the isolated worktree copy. Never access or modify the original repository path."
@@ -2436,6 +2640,16 @@ class Delivery:
             sections.append(f"--- BEGIN {path} ({size} bytes) ---\n{text}\n--- END {path} ---")
         return "\n\n".join(sections)
 
+    def write_diagnostic(self, kind, details):
+        directory = os.path.join(self.state_dir, "diagnostics")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        execution_id = f"{self.state['run_id']}-{self.state['next_intent_id']}"
+        record = {"execution_id": execution_id, "kind": kind, "details": redact_value(details),
+                  "at": utcnow(), "revision": None}
+        path = os.path.join(directory, execution_id + ".json")
+        atomic_write_noreplace(path, json_text(record))
+        return relative_path(path, self.state_dir)
+
     def event(self, kind, **details):
         append_json(self.events_path, {"time": utcnow(), "run_id": self.state["run_id"], "kind": kind, **details})
 
@@ -2445,6 +2659,7 @@ class Delivery:
                  f"- Task: {self.contract['task']}", f"- Repository: `{self.source_repository}`",
                  f"- Isolated workspace: `{self.repository}`",
                  f"- Run ID: `{state['run_id']}`", f"- Controller session: `{state['controller_session_id'] or '-'}`",
+                 f"- Controller sessions: {', '.join(state.get('controller_session_ids', [])) or '-'}",
                  f"- Executor session: `{state['executor_session_id'] or '-'}`",
                  f"- Controller turns: {state['controller_turns']}/{self.contract['budgets']['controller_turns']}",
                  f"- Executor turns: {state['executor_turns']}/{self.contract['budgets']['executor_turns']}",
@@ -2458,15 +2673,31 @@ class Delivery:
                       f"- Actual total: {totals['total_tokens']}",
                       f"- Input: {totals['input_tokens']}; cached: {totals['cached_input_tokens']}; "
                       f"uncached: {totals['uncached_input_tokens']}; output: {totals['output_tokens']}",
-                      f"- Paid intents with unknown actual total: {summary['unknown_actual_intents']}"])
+                      f"- Paid intents with unknown actual total: {summary['unknown_actual_intents']}",
+                      f"- Model calls: {totals['model_calls']}; tool calls: {totals['tool_calls']}"])
+        if summary["reconciliation_mismatches"]:
+            lines.append(f"- Usage reconciliation mismatches: {summary['reconciliation_mismatches']}")
         for item in summary["intents"]:
             actual = item["actual"].get("total_tokens")
             estimated = (item["estimated"] or {}).get("estimated_tokens")
+            metrics = item.get("delegation_metrics") or {}
+            calls = f"; model_calls={metrics['model_calls']}; tool_calls={metrics['tool_calls']}" if metrics else ""
             lines.append(f"- Intent {item['intent_id']} {item['kind']} {item['name']}: "
-                         f"estimated={estimated}; actual={actual}; status={item['status']}")
+                         f"estimated={estimated}; actual={actual}; status={item['status']}{calls}")
         if state.get("pending_owner_action") is not None:
             lines.append(f"- Pending owner action: `{json.dumps(state['pending_owner_action'], sort_keys=True)}`")
         lines.append("")
+        evidence_path = os.path.join(self.state_dir, state["current_evidence"]) if state.get("current_evidence") else None
+        if evidence_path and os.path.isfile(evidence_path):
+            evidence = state.get("current_evidence_document") or load_json(evidence_path)
+            lines.extend(["## Artifact refs", ""])
+            for ref in evidence.get("artifact_refs", []):
+                lines.append(f"- `{ref['path']}` sha256={ref.get('sha256')} bytes={ref.get('bytes')} "
+                             f"revision={ref.get('evidence_revision')} required={ref.get('required')}")
+            lines.extend(["", "## Evidence gaps", ""])
+            gaps = evidence.get("evidence_gaps", [])
+            lines.extend(["- None declared."] if not gaps else [f"- {gap}" for gap in gaps])
+            lines.append("")
         for checkpoint in state["checkpoints"]:
             lines.append(f"## Checkpoint {checkpoint['number']}: {checkpoint['name']}")
             lines.append("")
@@ -2558,6 +2789,12 @@ class Delivery:
             if saved["contract_sha256"] != self.contract_sha256 or saved["repository"] != self.source_repository:
                 raise ContractError("contract or repository differs from the saved run")
             self.state = saved
+            transition = build_transition(saved.get("build_identity"), build_identity())
+            self.state["build_identity"] = build_identity()
+            if transition["changed"]:
+                self.event("build_transition", **transition)
+            self.state.setdefault("controller_session_ids", [self.state["controller_session_id"]]
+                                  if self.state["controller_session_id"] else [])
             for intent in self.state.get("intents", []):
                 record_usage_profile(self.state["run_id"], intent)
             deadline = datetime.datetime.fromisoformat(saved["wall_deadline_at"]).timestamp()
@@ -2582,6 +2819,7 @@ class Delivery:
         created = datetime.datetime.now(datetime.timezone.utc)
         self.state = {
             "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
+            "build_identity": build_identity(),
             "run_id": created.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:12],
             "created_at": created.isoformat(),
             "wall_deadline_at": datetime.datetime.fromtimestamp(time.time() + self.contract["budgets"]["wall_seconds"],
@@ -2589,6 +2827,7 @@ class Delivery:
             "updated_at": utcnow(), "repository": self.source_repository,
             "contract_path": self.contract_path, "contract_sha256": self.contract_sha256,
             "status": "running", "phase": "initializing", "controller_session_id": None,
+            "controller_session_ids": [],
             "executor_session_id": None, "executor_started": False,
             "controller_turns": 0, "executor_turns": 0, "reviewer_calls": 0, "check_invocations": 0,
             "check_history": [], "external_check_intents": [], "controller_intents": [], "reviewer_intents": [],
@@ -2620,7 +2859,7 @@ class Delivery:
         key = kind + "_turns" if kind in ("controller", "executor") else "reviewer_calls"
         used = self.state[key]
         if used >= budgets[key]:
-            raise DeliveryError(f"budget exhausted: {key} ({used}/{budgets[key]})")
+            raise BudgetExhausted(f"budget exhausted: {key} ({used}/{budgets[key]})", key, str(used), str(used + 1))
 
     def intent_for(self, directory):
         relative = relative_path(directory, self.state_dir) if os.path.isabs(directory) else directory
@@ -2675,6 +2914,7 @@ class Delivery:
     def complete_intent(self, intent, result, save=True):
         intent["status"] = "completed" if result.get("exit_code") == 0 else "failed"
         intent["completed_at"] = utcnow()
+        intent["delegation_metrics"] = copy.deepcopy(result.get("delegation_metrics"))
         intent["actual"] = self.usage_reconciled(intent, result)
         intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
         intent["exit_code"] = result.get("exit_code")
@@ -2764,13 +3004,17 @@ class Delivery:
             self.check_budget("reviewer")
             reviewer = next(item for item in self.contract["reviewers"] if item["id"] == name)
             if self.state["reviewer_usage"].get(name, 0) >= reviewer["max_calls"]:
-                raise DeliveryError(f"reviewer budget exhausted: {name}")
+                raise BudgetExhausted(f"reviewer budget exhausted: {name}", "reviewer_calls",
+                                      str(self.state["reviewer_usage"][name]),
+                                      str(self.state["reviewer_usage"][name] + 1))
         elif kind == "check":
             if self.state["check_invocations"] >= self.contract["budgets"]["check_invocations"]:
-                raise DeliveryError("budget exhausted: check_invocations")
+                raise BudgetExhausted("budget exhausted: check_invocations", "check_invocations",
+                                      str(self.state["check_invocations"]), str(self.state["check_invocations"] + 1))
             check = next(item for item in self.contract["definition_of_done"]["checks"] if item["id"] == name)
             if self.state["check_usage"].get(name, 0) >= check.get("max_calls", 1000):
-                raise DeliveryError(f"check budget exhausted: {name}")
+                raise BudgetExhausted(f"check budget exhausted: {name}", "check_invocations",
+                                      str(self.state["check_usage"][name]), str(self.state["check_usage"][name] + 1))
             spec = check
         if kind not in ("controller", "executor", "reviewer", "check"):
             raise DeliveryError(f"unsupported durable intent kind: {kind}")
@@ -3435,14 +3679,22 @@ class Delivery:
         os.makedirs(directory, mode=0o700, exist_ok=True)
         binding = self.controller_binding(phase, evidence_sha256)
         atomic_json(os.path.join(directory, "request.json"), binding)
-        resumed = bool(self.state["controller_session_id"])
+        controller = self.contract["controller"]
+        fresh_acceptance = phase == "evaluate" and controller.get("controller_acceptance_mode", "resume") == "fresh"
+        if fresh_acceptance:
+            self.state["controller_session_id"] = None
+        resumed = bool(self.state["controller_session_id"]) and not fresh_acceptance
         details = {"phase": phase, "checkpoint": self.state["current_checkpoint"],
                    "checkpoints": [{key: copy.deepcopy(item.get(key)) for key in
                                     ("number", "name", "final", "checks", "artifacts", "attempts")}
                                    for item in self.state["checkpoints"]]}
         if evidence is not None:
             details["evidence"] = {"path": self.state["current_evidence"], "sha256": evidence_sha256}
-        if resumed:
+        if fresh_acceptance:
+            prompt = render(self.template("controller-acceptance.md"), {
+                "contract": prompt_json_text(self.role_contract("controller")), "state_dir": self.state_dir,
+                "phase": phase, "context": prompt_json_text(details)})
+        elif resumed:
             prompt = render(self.template("controller-resume.md"), {
                 "contract_sha256": self.contract_sha256, "state_dir": self.state_dir,
                 "phase": phase, "context": prompt_json_text(details)})
@@ -3453,7 +3705,6 @@ class Delivery:
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
-        controller = self.contract["controller"]
         command = list(controller["command"])
         if self.state["controller_session_id"]:
             command += ["-S", self.state["controller_session_id"]]
@@ -3507,6 +3758,8 @@ class Delivery:
             identity, usage = verify_kimi_session(session_id, controller)
             result["controller_identity"] = identity
             result["usage"] = usage
+            result["delegation_metrics"] = {"model_calls": 1, "tool_calls": 0,
+                                             "duration_seconds": result["duration_seconds"], "reconciliation": "matches"}
             atomic_json(os.path.join(directory, "process.json"), result)
             self.complete_intent(intent, result)
         except DeliveryError as exc:
@@ -3516,7 +3769,7 @@ class Delivery:
         response = redact_value(response)
         if self.state["controller_session_id"] and session_id != self.state["controller_session_id"]:
             raise DeliveryError("Kimi resumed a different controller session")
-        self.state["controller_session_id"] = session_id
+        self.record_controller_session(session_id)
         if result["exit_code"] != 0:
             raise DeliveryError(f"Kimi controller CLI failed with exit {result['exit_code']}; see {directory}")
         self.validate_controller_response(response, phase)
@@ -3527,6 +3780,12 @@ class Delivery:
         self.event("controller_decision", phase=phase, action=response["action"], log=relative_path(directory, self.state_dir))
         self.save()
         return response
+
+    def record_controller_session(self, session_id):
+        self.state["controller_session_id"] = session_id
+        sessions = self.state.setdefault("controller_session_ids", [])
+        if session_id not in sessions:
+            sessions.append(session_id)
 
     def controller_binding(self, phase, evidence_sha256=None):
         active = self.state["active_attempt"]
@@ -3612,7 +3871,7 @@ class Delivery:
                     atomic_json(decision_path, {"session_id": session_id, "response": response})
                 if self.state["controller_session_id"] and session_id != self.state["controller_session_id"]:
                     raise DeliveryError("saved controller decision belongs to a different session")
-                self.state["controller_session_id"] = session_id
+                self.record_controller_session(session_id)
                 self.state["pending_controller_decision"] = {"binding": binding, "response": response}
                 self.save()
                 return response
@@ -3743,6 +4002,9 @@ class Delivery:
             result["executor_response"] = redact_value(response)
             result["usage"] = response.get("usage")
             result["rollout_identity"] = verify_codex_rollout(session_id, self.contract["executor"], self.repository)
+            result["delegation_metrics"] = codex_delegation_metrics(
+                result["rollout_identity"].get("path"), os.path.join(directory, "stdout.json"),
+                response.get("usage"), result["duration_seconds"])
             if result["exit_code"] != 0:
                 failure = f"Codex CLI exited {result['exit_code']}"
             if response["is_error"]:
@@ -3963,6 +4225,7 @@ class Delivery:
         return isinstance(active.get("executor_process"), dict) and not active["executor_failure"] \
             and (active["executor_process"].get("rollout_identity") or {}).get("status") == "verified" \
             and not active.get("required_change_failures") \
+            and not active.get("deterministic_review_violations") \
             and all(x["exit_code"] == 0 for x in active["checks"]) \
             and all(x["exists"] for x in active["artifacts"])
 
@@ -3990,6 +4253,78 @@ class Delivery:
             record.update(self.review_text(absolute, include_contents))
             sources.append(record)
         return sources
+
+    def repair_review_context(self, checkpoint, evidence):
+        if not checkpoint["attempts"]:
+            return None
+        previous_attempt = checkpoint["attempts"][-1]
+        previous_path = os.path.join(self.state_dir, previous_attempt["evidence"])
+        if optional_sha256_file(previous_path) != previous_attempt["evidence_sha256"]:
+            raise DeliveryError("previous attempt evidence changed before repair review")
+        previous = load_json(previous_path)
+        verdicts = previous.get("reviews", [])
+        if not verdicts or not isinstance(verdicts[-1].get("verdict"), dict):
+            return None
+        verdict = verdicts[-1]["verdict"]
+        previous_bundle = previous.get("review_bundle")
+        previous_verdict = {"summary": verdict.get("summary"), "findings": copy.deepcopy(verdict.get("findings"))}
+        result = {"source_evidence": previous_attempt["evidence"],
+                  "source_evidence_sha256": previous_attempt["evidence_sha256"],
+                  "previous_verdict": previous_verdict,
+                  "full_review_required": previous_bundle is None or previous_bundle.get("version") != 2,
+                  "artifacts": {}, "delta": {}}
+        if result["full_review_required"]:
+            return result
+        bundle = self.state.get("review_bundle_payloads", {}).get(previous_bundle["path"]) or load_json(previous_bundle["path"])
+        current_bundle = evidence.get("review_bundle")
+        if current_bundle is None:
+            result["full_review_required"] = True
+            return result
+        current = self.state.get("review_bundle_payloads", {}).get(current_bundle["path"]) or load_json(current_bundle["path"])
+        old_artifacts = {item["path"]: item for item in bundle.get("required_artifacts", [])}
+        for item in current.get("required_artifacts", []):
+            path = item["path"]
+            old = old_artifacts.get(path)
+            if old is not None:
+                result["artifacts"][path] = {"sha256": old.get("sha256"), "content": old.get("content")}
+            before = (old or {}).get("content")
+            after = item.get("content")
+            if not isinstance(before, str) or not isinstance(after, str):
+                result["delta"][path] = {"status": "full", "content": after}
+                continue
+            diff = "\n".join(difflib.unified_diff(before.splitlines(), after.splitlines(), n=2, lineterm=""))
+            if diff and len(diff) < len(after) / 2:
+                result["delta"][path] = {"status": "delta", "content": diff}
+            else:
+                result["delta"][path] = {"status": "full", "content": after}
+        return result
+
+    def artifact_refs(self, evidence, revision):
+        bundle_path = evidence.get("review_bundle", {}).get("path")
+        bundle = self.state.get("review_bundle_payloads", {}).get(bundle_path) \
+            or (load_json(os.path.join(self.state_dir, bundle_path)) if bundle_path else {})
+        contents = {item["path"]: item for item in bundle.get("required_artifacts", [])}
+        refs = []
+        for item in evidence["artifacts"]:
+            path = item["path"]
+            content = contents.get(path, {})
+            refs.append({"path": path, "sha256": item.get("sha256"),
+                         "bytes": content.get("size"), "required": True,
+                         "evidence_revision": revision, "exists": item["exists"]})
+        return refs
+
+    def evidence_gaps(self, evidence):
+        gaps = list(self.contract["declared_evidence_gaps"])
+        gaps.extend(evidence["failures"])
+        bundle_path = evidence.get("review_bundle", {}).get("path")
+        bundle = self.state.get("review_bundle_payloads", {}).get(bundle_path) \
+            or (load_json(os.path.join(self.state_dir, bundle_path)) if bundle_path else {})
+        for group in ("changed_files", "required_artifacts", "context_sources"):
+            for item in bundle.get(group, []):
+                status = item.get("content_status")
+                if status != "included":
+                    gaps.append(f"{group}:{item['path']}:{status}")
+        return sorted(set(gaps))
 
     def review_bundle_payload(self, evidence, include_contents=True):
         changed = []
@@ -4053,6 +4388,7 @@ class Delivery:
                     raise DeliveryError("review bundle changed for an unchanged evidence tree")
         else:
             atomic_write_noreplace(path, text)
+        self.state.setdefault("review_bundle_payloads", {})[relative_path(path, self.state_dir)] = payload
         return {"path": relative_path(path, self.state_dir), "sha256": sha256_file(path),
                 "bytes": os.path.getsize(path), "version": 2}
 
@@ -4184,6 +4520,18 @@ class Delivery:
             legacy_reviews = previous.get("review_bundle", {}).get("version") != 2
         if not legacy_reviews:
             evidence["review_bundle"] = self.write_review_bundle(evidence, active["directory"], revision)
+        evidence["repair_review"] = self.repair_review_context(checkpoint, evidence)
+        evidence["artifact_refs"] = self.artifact_refs(evidence, revision)
+        violations = evaluate_deterministic_review(self.repository, self.contract["deterministic_review"])
+        active["deterministic_review_violations"] = violations
+        evidence["deterministic_review"] = {"violations": violations}
+        evidence["failures"].extend(violations)
+        evidence["evidence_gaps"] = self.evidence_gaps(evidence)
+        evidence["deterministic_ok"] = self.base_ok(active) \
+            and not active.get("deterministic_review_violations") \
+            and len(active["reviews"]) == len(self.contract["reviewers"]) \
+            and all(x["exit_code"] == 0 and not x["verdict_error"] and x["verdict"]["verdict"] == "pass"
+                    for x in active["reviews"])
         base_hash = hashlib.sha256(json_text(self.reviewer_evidence(evidence)).encode("utf-8")).hexdigest()
         for review in active["reviews"]:
             if review["verdict"] is not None and review["verdict"].get("evidence_sha256") != base_hash:
@@ -4198,6 +4546,7 @@ class Delivery:
         active["evidence_revision"] = revision
         active["evidence_sha256"] = hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()
         self.state["current_evidence"] = active["evidence"]
+        self.state["current_evidence_document"] = evidence
         return evidence
 
     def reviewer_evidence(self, evidence):
@@ -4211,6 +4560,10 @@ class Delivery:
         if base.get("review_bundle"):
             base["review_bundle"] = {"sha256": base["review_bundle"]["sha256"],
                                      "bytes": base["review_bundle"]["bytes"]}
+        if base.get("artifact_refs"):
+            base["artifact_refs"] = [{key: value for key, value in ref.items() if key != "evidence_revision"}
+                                     for ref in base["artifact_refs"]]
+        base["evidence_gaps"] = self.evidence_gaps({**base, "failures": base["failures"]})
         return base
 
     def guard_reviewer_interruptions(self, reviewer_id):
@@ -4336,7 +4689,7 @@ class Delivery:
                 "requirements": reviewer["requirements"],
                 "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
                 "evidence": current_evidence,
-                "review_bundle": load_json(bundle_path),
+                "review_bundle": self.state.get("review_bundle_payloads", {}).get(bundle_path) or load_json(bundle_path),
             }
             prompt = render(self.template("reviewer-one-shot.md"), {
                 "packet": prompt_json_text(packet),
@@ -4355,6 +4708,7 @@ class Delivery:
                 "checkpoint": checkpoint["name"], "instruction": checkpoint["instruction"],
                 "checkpoint_number": str(checkpoint["number"]),
                 "attempt": str(attempt), "evidence_hash": evidence_digest,
+                "repair_review": prompt_json_text(evidence.get("repair_review")),
                 "review_bundle": os.path.join(self.state_dir, evidence["review_bundle"]["path"])
                 if evidence.get("review_bundle") else "not present (legacy evidence)"})
         prompt = redact_text(prompt)
@@ -4433,6 +4787,8 @@ class Delivery:
             verdict = candidate
             result["thread_id"] = thread_id
             result["reviewer_identity"] = identity
+            result["delegation_metrics"] = codex_delegation_metrics(
+                identity["path"], os.path.join(directory, "stdout.log"), response.get("usage"), result["duration_seconds"])
             result["usage"] = response.get("usage")
         except (DeliveryError, UnicodeDecodeError) as exc:
             verdict = None
@@ -4544,6 +4900,8 @@ class Delivery:
             raise BudgetExhausted("saved run needs an owner-confirmed budget amendment; use amend-budgets")
         if self.state["status"] == "awaiting_reconciliation":
             raise DeliveryError("run remains stopped by the owner's reconciliation decision")
+        if self.state["status"] == "needs_input":
+            return 5
         self.sync_intents()
         self.cleanup_stale_fifos()
         if self.state["phase"] == "awaiting_owner" or self.state["status"] == "awaiting_owner":
@@ -4709,7 +5067,13 @@ class Delivery:
                 accepted = decision["action"] == "accept" and evidence["deterministic_ok"] \
                     and (evidence.get("rollout_identity") or {}).get("status") == "verified"
                 if accepted and decision["done"] and not checkpoint["final"]:
-                    raise DeliveryError("controller declared completion for a non-final stage")
+                    diagnostic = self.write_diagnostic("invalid_controller_decision", {
+                        "reason": "controller declared completion for a non-final stage",
+                        "checkpoint": checkpoint["number"], "attempt": active["number"],
+                        "evidence": self.state["current_evidence"],
+                        "intent_id": self.state["next_intent_id"] - 1})
+                    raise ControllerDecisionError("controller declared completion for a non-final stage",
+                                                  self.state["next_intent_id"] - 1, diagnostic)
                 self.state["pending_controller_decision"] = None
                 attempt = {"number": active["number"], "decision": "accepted" if accepted else "rejected",
                            "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
@@ -4792,7 +5156,14 @@ class Delivery:
                             self.save()
                             raise violation
                     if self.state is not None and self.state["status"] != "completed":
-                        if isinstance(exc, BudgetExhausted):
+                        if isinstance(exc, ControllerDecisionError):
+                            self.state["status"] = "needs_input"
+                            self.state["pending_owner_action"] = {
+                                "kind": "invalid_controller_decision", "intent_id": exc.intent_id,
+                                "diagnostic": exc.reason}
+                            self.event("invalid_controller_decision", intent_id=exc.intent_id,
+                                       diagnostic=exc.reason)
+                        elif isinstance(exc, BudgetExhausted):
                             self.state["status"] = "blocked_budget"
                             self.state["pending_owner_action"] = {
                                 "kind": "budget_amendment", "budget": exc.budget_key,
@@ -4818,6 +5189,47 @@ def executable_path(command):
     if os.path.isabs(executable):
         return executable if os.path.isfile(executable) and os.access(executable, os.X_OK) else None
     return shutil.which(executable, path=clean_environment().get("PATH"))
+
+
+def build_identity():
+    launcher_path = os.path.realpath(__file__)
+    plugin_root = os.path.realpath(os.path.join(os.path.dirname(launcher_path), "..", ".."))
+    manifest_path = os.path.join(plugin_root, ".claude-plugin", "plugin.json")
+    manifest_version = None
+    if os.path.isfile(manifest_path):
+        manifest_version = load_json(manifest_path).get("version")
+    result = {"plugin_version": VERSION, "launcher_path": launcher_path,
+              "manifest_version": manifest_version, "manifest_matches": manifest_version == VERSION,
+              "git": None}
+    completed = local_process(["git", "-C", plugin_root, "rev-parse", "--show-toplevel"], check=False)
+    if completed.returncode == 0:
+        root = completed.stdout.decode("utf-8", "replace").strip()
+        head = local_process(["git", "-C", root, "rev-parse", "HEAD"]).stdout.decode("ascii", "replace").strip()
+        branch = local_process(["git", "-C", root, "branch", "--show-current"]).stdout.decode("utf-8", "replace").strip()
+        status, dirty = git_status(root)
+        result["git"] = {"root": root, "head": head, "branch": branch,
+                         "dirty": bool(dirty), "status": sorted(status, key=lambda item: item["path"])}
+    return result
+
+
+def build_transition(saved, current):
+    if not isinstance(saved, dict):
+        return {"status": "unrecorded", "changed": True}
+    if saved.get("plugin_version") != current["plugin_version"]:
+        return {"status": "version_transition", "changed": True,
+                "from": saved.get("plugin_version"), "to": current["plugin_version"]}
+    differences = []
+    for key in ("launcher_path", "manifest_version", "manifest_matches"):
+        if saved.get(key) != current.get(key):
+            differences.append(key)
+    saved_git = saved.get("git") or {}
+    current_git = current.get("git") or {}
+    for key in ("root", "head", "branch", "dirty"):
+        if saved_git.get(key) != current_git.get(key):
+            differences.append("git." + key)
+    if differences:
+        raise ContractError("launcher build changed without a version transition: " + ", ".join(differences))
+    return {"status": "unchanged", "changed": False}
 
 
 def validate_cli(spec, kind):
@@ -4958,6 +5370,8 @@ def owner_confirmation_summary(contract):
                 role[key] = copy.deepcopy(spec[key])
         if kind == "reviewer":
             role["review_mode"] = spec.get("review_mode", "interactive")
+        if kind == "controller":
+            role["controller_acceptance_mode"] = spec.get("controller_acceptance_mode", "resume")
         roles.append(role)
     checks = []
     for check in contract["definition_of_done"]["checks"]:
@@ -4974,6 +5388,8 @@ def owner_confirmation_summary(contract):
             "executor_check_policy": contract["executor_check_policy"],
             "executor_context": copy.deepcopy(contract["executor_context"]),
             "review_context": copy.deepcopy(contract["review_context"]),
+            "deterministic_review": copy.deepcopy(contract["deterministic_review"]),
+            "declared_evidence_gaps": copy.deepcopy(contract["declared_evidence_gaps"]),
             "budget_analysis": budget_analysis(contract),
             "authorized_external_actions": copy.deepcopy(contract["authorized_external_actions"])}
 
@@ -5052,6 +5468,7 @@ def validate_dry_run(contract_path, state_dir):
         if check.get("external_call", True):
             validator.guard_cross_run_intent("check", check["id"], check["command"])
     summary = owner_confirmation_summary(contract)
+    summary["build"] = build_identity()
     analysis = summary["budget_analysis"]
     if analysis["estimate_cap_exceeded"]:
         raise ContractError("max_total_tokens is below the minimum estimated required chain: "
@@ -5063,6 +5480,7 @@ def validate_dry_run(contract_path, state_dir):
     return {"valid": True, "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
             "contract_sha256": hashlib.sha256(contract_bytes).hexdigest(), "repository": contract["repository"],
             "state_dir": canonical_state, "git_status": status, "binaries": binaries, "planned_calls": planned,
+            "build": build_identity(),
             "owner_summary": summary,
             "maximum_counts": {key: contract["budgets"][key]
                                for key in ("controller_turns", "executor_turns", "reviewer_calls", "check_invocations")},
@@ -5311,6 +5729,7 @@ def amend_budgets(contract_path, state_dir, confirmed_sha256):
     if state.get("repository") != new_contract["repository"]:
         raise ContractError("budget amendment cannot change the repository")
     eligible = state.get("status") == "blocked_budget" \
+        or state.get("status") == "needs_input" and state.get("pending_owner_action", {}).get("kind") == "invalid_controller_decision" \
         or state.get("status") == "failed" and legacy_budget_failure(canonical_state)
     if not eligible:
         raise ContractError("only a blocked-budget run (including a legacy budget-failed run) can be amended")
@@ -5704,6 +6123,80 @@ def reconcile_intent(state_dir, intent_id, observation_path, decision):
             return reconcile_intent_unlocked(canonical_state, intent_id, observation_path, decision)
 
 
+def retry_controller_decision(state_dir, intent_id):
+    canonical_state = os.path.realpath(os.path.abspath(state_dir))
+    state_path = os.path.join(canonical_state, "state.json")
+    state = load_json(state_path)
+    intent = next((item for item in state.get("intents", []) if item.get("intent_id") == intent_id), None)
+    if intent is not None and intent.get("kind") == "controller":
+        directory = os.path.join(canonical_state, intent["directory"])
+        journal_path = os.path.join(directory, "controller-decision-retry.json")
+        if os.path.isfile(journal_path):
+            journal = load_json(journal_path)
+            if journal.get("intent_id") != intent_id:
+                raise DeliveryError("controller retry journal conflicts with the requested intent")
+            return {"retried": False, "idempotent": True, "intent_id": intent_id,
+                    "spawned_roles": 0, "spawned_checks": 0, "product_writes": 0}
+    pending = state.get("pending_owner_action") or {}
+    if state.get("status") != "needs_input" or pending.get("kind") != "invalid_controller_decision" \
+            or pending.get("intent_id") != intent_id:
+        raise ContractError("no matching invalid controller decision awaits retry")
+    intent = next((item for item in state.get("intents", []) if item.get("intent_id") == intent_id), None)
+    if intent is None or intent.get("kind") != "controller" or intent.get("status") != "completed":
+        raise ContractError("retry-controller-decision requires a completed controller intent")
+    if state.get("pending_controller_decision", {}).get("binding") != intent.get("binding"):
+        raise DeliveryError("pending controller decision does not match the durable intent")
+    directory = os.path.join(canonical_state, intent["directory"])
+    journal_path = os.path.join(directory, "controller-decision-retry.json")
+    if os.path.isfile(journal_path):
+        journal = load_json(journal_path)
+        if journal.get("intent_id") != intent_id:
+            raise DeliveryError("controller retry journal conflicts with the requested intent")
+        return {"retried": False, "idempotent": True, "intent_id": intent_id,
+                    "spawned_roles": 0, "spawned_checks": 0, "product_writes": 0}
+    instance = Delivery(os.path.join(canonical_state, "contract.json"), canonical_state)
+    instance.verify_budget_amendment_safety(state)
+    atomic_json(journal_path, {"intent_id": intent_id, "decision": "retry", "created_at": utcnow()})
+    state["pending_controller_decision"] = None
+    state["pending_owner_action"] = None
+    state["status"] = "ready"
+    instance.state = state
+    instance.event("controller_decision_retry_authorized", intent_id=intent_id)
+    instance.save()
+    return {"retried": True, "idempotent": False, "intent_id": intent_id,
+            "spawned_roles": 0, "spawned_checks": 0, "product_writes": 0}
+
+
+def doctor_report(state_dir):
+    canonical_state = os.path.realpath(os.path.abspath(state_dir))
+    current = build_identity()
+    state_path = os.path.join(canonical_state, "state.json")
+    saved = load_json(state_path) if os.path.isfile(state_path) else None
+    try:
+        transition = build_transition(saved.get("build_identity") if saved else None, current)
+    except ContractError as exc:
+        transition = {"status": "mismatch", "changed": True, "error": str(exc)}
+    roles = []
+    contract_path = os.path.join(canonical_state, "contract.json")
+    if os.path.isfile(contract_path):
+        contract = load_json(contract_path)
+        for kind, name, spec in [("controller", "", contract["controller"]),
+                                 ("executor", "", contract["executor"])] + [
+                                    ("reviewer", reviewer["id"], reviewer)
+                                    for reviewer in contract["reviewers"]]:
+            roles.append({"kind": kind, "name": name, "model": spec["model"],
+                          "provider": spec["provider"], "effort": spec.get("effort"),
+                          "access_mode": spec.get("access_mode"),
+                          "controller_acceptance_mode": spec.get("controller_acceptance_mode"),
+                          "review_mode": spec.get("review_mode", "interactive"),
+                          "action": role_action(kind, name, spec)})
+    return {"status": transition["status"], "current_build": current,
+            "saved_build": saved.get("build_identity") if saved else None,
+            "transition": transition, "roles": roles,
+            "git_status": saved.get("git_status") if saved else None,
+            "product_writes": 0, "spawned_roles": 0, "spawned_checks": 0}
+
+
 def print_status(state_dir, as_json=False):
     state_path = os.path.join(os.path.realpath(os.path.abspath(state_dir)), "state.json")
     state = load_json(state_path)
@@ -5756,6 +6249,10 @@ def main(argv=None):
     amend_parser.add_argument("--state-dir", required=True)
     amend_parser.add_argument("--confirm-contract-sha256", required=True)
     amend_parser.add_argument("--json", action="store_true")
+    retry_controller_parser = subparsers.add_parser("retry-controller-decision", help="clear an invalid pending controller decision after owner authorization")
+    retry_controller_parser.add_argument("--state-dir", required=True)
+    retry_controller_parser.add_argument("--intent-id", required=True, type=int)
+    retry_controller_parser.add_argument("--json", action="store_true")
     reconcile_parser = subparsers.add_parser("reconcile", help="record an owner-observed outcome without a new call")
     reconcile_parser.add_argument("--state-dir", required=True)
     reconcile_parser.add_argument("--intent-id", required=True, type=int)
@@ -5765,12 +6262,28 @@ def main(argv=None):
     status_parser = subparsers.add_parser("status", help="read a saved delivery")
     status_parser.add_argument("--state-dir", required=True)
     status_parser.add_argument("--json", action="store_true")
+    doctor_parser = subparsers.add_parser("doctor", help="inspect launcher build and saved/current identity without starting roles")
+    doctor_parser.add_argument("--state-dir", required=True)
+    doctor_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     delivery = None
     try:
         if args.command == "status":
             print_status(args.state_dir, args.json)
             return 0
+        if args.command == "doctor":
+            result = doctor_report(args.state_dir)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            else:
+                print(f"BUILD_STATUS={result['status']}")
+                print(f"PLUGIN_VERSION={result['current_build']['plugin_version']}")
+                print(f"LAUNCHER_PATH={result['current_build']['launcher_path']}")
+                print(f"TRANSITION={json.dumps(result['transition'], sort_keys=True)}")
+                print(f"SPAWNED_ROLES={result['spawned_roles']}")
+                print(f"SPAWNED_CHECKS={result['spawned_checks']}")
+                print(f"PRODUCT_WRITES={result['product_writes']}")
+            return 0 if result["status"] != "mismatch" else 2
         if args.command == "migrate":
             result = migrate_state(args.contract, args.state_dir, args.confirm_contract_sha256)
             print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
@@ -5780,6 +6293,11 @@ def main(argv=None):
             result = amend_budgets(args.contract, args.state_dir, args.confirm_contract_sha256)
             print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
                   else f"AMENDED=true\nIDEMPOTENT={str(result['idempotent']).lower()}\nSTATUS={result['status']}")
+            return 0
+        if args.command == "retry-controller-decision":
+            result = retry_controller_decision(args.state_dir, args.intent_id)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
+                  else f"RETRIED={str(result['retried']).lower()}\nIDEMPOTENT={str(result['idempotent']).lower()}")
             return 0
         if args.command == "reconcile":
             result = reconcile_intent(args.state_dir, args.intent_id, args.observation, args.decision)

@@ -429,6 +429,126 @@ class ReadinessFixtureTest(unittest.TestCase):
         with self.assertRaises(delivery.ContractError):
             delivery.validate_contract(contract)
 
+    def test_repair_review_basis_delta_refs_and_metrics(self):
+        self.fixture.contract["declared_evidence_gaps"] = ["external literature not fetched"]
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_FAIL_ONCE="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state = self.fixture.saved()
+        evidence = json.loads(self.fixture.state.joinpath(state["current_evidence"]).read_text())
+        repair = evidence["repair_review"]
+        self.assertFalse(repair["full_review_required"])
+        self.assertEqual(repair["source_evidence"], "checkpoints/0001/attempt-01/evidence-03.json")
+        self.assertTrue(repair["previous_verdict"]["findings"])
+        self.assertEqual(repair["delta"]["result.txt"]["status"], "full")
+        self.assertEqual(evidence["artifact_refs"][0]["path"], "result.txt")
+        self.assertEqual(evidence["artifact_refs"][0]["bytes"], 5)
+        self.assertIn("external literature not fetched", evidence["evidence_gaps"])
+        summary = delivery.usage_summary(state)
+        self.assertEqual(summary["actual_totals"]["model_calls"], 7)
+        self.assertEqual(summary["reconciliation_mismatches"], [])
+        previous_bundle_path = self.fixture.state / "checkpoints/0001/attempt-01/review-bundle-03.json"
+        current_bundle_path = self.fixture.state / evidence["review_bundle"]["path"]
+        previous_bundle = json.loads(previous_bundle_path.read_text())
+        current_bundle = json.loads(current_bundle_path.read_text())
+        previous_bundle["required_artifacts"][0]["content"] = "wrong\n" + "same\n" * 99
+        current_bundle["required_artifacts"][0]["content"] = "done\n" + "same\n" * 99
+        previous_bundle_path.write_text(delivery.prompt_json_text(previous_bundle))
+        current_bundle_path.write_text(delivery.prompt_json_text(current_bundle))
+        instance = object.__new__(delivery.Delivery)
+        instance.state_dir = str(self.fixture.state)
+        instance.repository = str(self.fixture.state / "workspace")
+        instance.state = state
+        instance.state["review_bundle_payloads"][str(previous_bundle_path.relative_to(self.fixture.state))] = previous_bundle
+        instance.state["review_bundle_payloads"][str(current_bundle_path.relative_to(self.fixture.state))] = current_bundle
+        instance.contract = delivery.validate_contract(self.fixture.contract)
+        repaired = instance.repair_review_context({**state["checkpoints"][0],
+                                                   "attempts": state["checkpoints"][0]["attempts"][:-1]}, evidence)
+        self.assertEqual(repaired["delta"]["result.txt"]["status"], "delta")
+        self.assertIn("wrong", repaired["delta"]["result.txt"]["content"])
+        self.assertIn("done", repaired["delta"]["result.txt"]["content"])
+
+    def test_deterministic_tsv_unique_keys_and_links(self):
+        claims = self.fixture.repository / "claims.tsv"
+        sources = self.fixture.repository / "sources.tsv"
+        claims.write_text("claim_id\tsource_id\nC1\tS1\nC1\tS1\nC3\tS9\n")
+        sources.write_text("source_id\ttitle\nS1\tOne\n")
+        rules = {"tsv": [{"path": "claims.tsv", "columns": 2, "unique_key": "claim_id"},
+                         {"path": "sources.tsv", "columns": 2, "unique_key": "source_id"}],
+                 "links": [{"from": "claims.tsv:source_id", "to": "sources.tsv:source_id"}]}
+        violations = delivery.evaluate_deterministic_review(str(self.fixture.repository), rules)
+        self.assertTrue(any("duplicates unique key" in item for item in violations))
+        self.assertTrue(any("dangling link" in item for item in violations))
+        claims.write_text("claim_id\tsource_id\nC1\tS1\nC2\tS1\nC3\tS1\n")
+        self.assertEqual(delivery.evaluate_deterministic_review(str(self.fixture.repository), rules), [])
+        claims.write_text("claim_id\tsource_id\nC1\tS2\nC2\tS1\nC3\tS1\n")
+        self.assertTrue(any("duplicates unique key" in item for item in violations))
+        sources.write_text("source_id\ttitle\nS1\tOne\nS2\tTwo\n")
+        self.assertEqual(delivery.evaluate_deterministic_review(str(self.fixture.repository), rules), [])
+
+    def test_deterministic_review_failure_blocks_reviewer(self):
+        self.fixture.contract["deterministic_review"] = {
+            "required_strings": [{"path": "result.txt", "values": ["done\n"]}],
+            "forbidden_strings": [{"path": "result.txt", "values": ["wrong\n"]}]}
+        result = self.fixture.run(FAKE_UNSUPPORTED_AVOIDANCE="1")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.fixture.saved()["status"], "failed")
+        self.assertEqual(self.fixture.calls("reviewer"), [])
+        state = self.fixture.saved()
+        evidence = json.loads(self.fixture.state.joinpath(state["current_evidence"]).read_text())
+        self.assertTrue(evidence["deterministic_review"]["violations"])
+        self.assertFalse(evidence["deterministic_ok"])
+
+    def test_fresh_acceptance_uses_new_session_and_action(self):
+        controller = self.fixture.contract["controller"]
+        controller["controller_acceptance_mode"] = "fresh"
+        self.fixture.contract["authorized_external_actions"][0] = delivery.role_action(
+            "controller", "", controller)
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_CONTROLLER_ACCEPTANCE_FRESH="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.fixture.calls("controller")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("-S", calls[1]["argv"])
+        self.assertIn("--agent-file", calls[1]["argv"])
+        self.assertIn('"acceptance_mode":"fresh"',
+                      delivery.role_action("controller", "", controller))
+        self.assertTrue(self.fixture.saved()["controller_session_ids"])
+
+    def test_doctor_and_build_transition(self):
+        result = self.fixture.run(FAKE_START_CORRECT="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = delivery.doctor_report(str(self.fixture.state))
+        self.assertEqual(report["status"], "unchanged")
+        self.assertEqual(report["product_writes"], 0)
+        self.assertEqual(report["spawned_roles"], 0)
+        self.assertEqual(report["spawned_checks"], 0)
+        self.assertEqual(report["current_build"]["plugin_version"], delivery.VERSION)
+        self.assertTrue(report["roles"])
+        saved = copy.deepcopy(report["saved_build"])
+        saved["git"]["head"] = "different-head"
+        with self.assertRaises(delivery.ContractError):
+            delivery.build_transition(saved, report["current_build"])
+        saved["plugin_version"] = "older"
+        transition = delivery.build_transition(saved, report["current_build"])
+        self.assertEqual(transition["status"], "version_transition")
+
+    def test_invalid_controller_decision_retry_has_no_new_calls(self):
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_TWO_STAGE="1", FAKE_CONTROLLER_DONE_NONFINAL="1")
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        state = self.fixture.saved()
+        self.assertEqual(state["status"], "needs_input")
+        self.assertEqual(state["pending_owner_action"]["kind"], "invalid_controller_decision")
+        intent_id = state["pending_owner_action"]["intent_id"]
+        before = {role: len(self.fixture.calls(role)) for role in ("controller", "executor", "reviewer")}
+        with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
+            retried = delivery.retry_controller_decision(str(self.fixture.state), intent_id)
+            self.assertTrue(retried["retried"])
+            repeated = delivery.retry_controller_decision(str(self.fixture.state), intent_id)
+            self.assertTrue(repeated["idempotent"])
+        self.assertEqual({role: len(self.fixture.calls(role)) for role in before}, before)
+        self.assertEqual(self.fixture.saved()["status"], "ready")
+        self.assertIsNone(self.fixture.saved()["pending_controller_decision"])
+        self.assertFalse(self.fixture.repository.joinpath("result.txt").exists())
+
     def test_review_bundle_contains_new_file_and_raw_checks_and_scopes_prompts(self):
         self.fixture.contract["executor_context"] = {"paths": ["existing.txt"]}
         self.fixture.contract["executor_check_policy"] = "launcher_only"
@@ -500,7 +620,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                     extra = {}
                     expected = "budget exhausted: check_invocations"
                 result = fixture.run(**extra)
-                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
                 self.assertIn(expected, result.stderr)
                 attempts = fixture.saved()["checkpoints"][0]["attempts"]
                 if attempts:
@@ -522,7 +642,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.fixture.contract["authorized_external_actions"].append(
             delivery.canonical_action("check", check["id"], check["command"]))
         result = self.fixture.run()
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         self.assertIn("check budget exhausted: content", result.stderr)
         self.assertEqual(marker.read_text(), "x\n")
         self.assertEqual(len(self.fixture.calls("executor")), 2)
@@ -551,7 +671,7 @@ class ReadinessFixtureTest(unittest.TestCase):
     def test_reused_reviewer_thread_is_rejected(self):
         self.fixture.contract["budgets"]["executor_turns"] = 1
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_REUSED="1")
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         state = self.fixture.saved()
         review = json.loads((self.fixture.state / state["checkpoints"][0]["attempts"][-1]["evidence"]).read_text())["reviews"][0]
         self.assertIn("reused", review["verdict_error"])
@@ -568,7 +688,10 @@ class ReadinessFixtureTest(unittest.TestCase):
                 changed[0] = True
                 rollout = next(pathlib.Path(self.fixture.contract["reviewers"][0]["home"]).rglob("rollout-*.jsonl"))
                 events = [json.loads(line) for line in rollout.read_text().splitlines()]
-                events[-1]["payload"]["model"] = "changed-after-review"
+                for event in reversed(events):
+                    if event["type"] in ("session_meta", "turn_context"):
+                        event["payload"]["model"] = "changed-after-review"
+                        break
                 rollout.write_text("".join(json.dumps(event) + "\n" for event in events))
             return validated
 
@@ -820,7 +943,7 @@ class ReadinessFixtureTest(unittest.TestCase):
     def test_oversized_verdict_never_becomes_accepted_evidence(self):
         self.fixture.contract["budgets"]["executor_turns"] = 1
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_LARGE="1")
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         state = self.fixture.saved()
         evidence = json.loads((self.fixture.state / state["checkpoints"][0]["attempts"][-1]["evidence"]).read_text())
         self.assertFalse(evidence["deterministic_ok"])

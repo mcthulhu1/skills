@@ -208,7 +208,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual([(check["round"], check["exit_code"]) for check in evidence["checks"]], [(2, 0)])
         self.assertFalse(evidence["deterministic_ok"])
         self.assertIn("missing required string: beta", evidence["required_changes"][0]["reason"])
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         self.assertEqual(self.decisions(), ["rejected"])
         self.assertEqual(self.fixture.calls("reviewer"), [])
         self.assertFalse((self.fixture.repository / "result.txt").exists())
@@ -221,7 +221,8 @@ class FixtureTest(unittest.TestCase):
                 try:
                     fixture.contract["budgets"]["executor_turns"] = 1
                     result = fixture.run(FAKE_START_CORRECT="1", FAKE_ROLLOUT_MODE=mode)
-                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                    expected_code = 5 if mode == "missing" else 3
+                    self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
                     self.assertEqual(fixture.calls("reviewer"), [])
                     self.assertFalse((fixture.repository / "result.txt").exists())
                     if mode == "missing":
@@ -370,7 +371,8 @@ class FixtureTest(unittest.TestCase):
                     fixture.contract["budgets"]["executor_turns"] = 1
                     result = fixture.run(FAKE_START_CORRECT="1", FAKE_EXECUTOR_MODE=mode)
                     evidence = json.loads((fixture.state / fixture.saved()["current_evidence"]).read_text())
-                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                    expected_code = 3 if mode == "missing-completion" else 5
+                    self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
                     self.assertFalse(evidence["deterministic_ok"])
                     self.assertIn(error, evidence["executor_failure"] or "")
                     self.assertEqual(fixture.calls("reviewer"), [])
@@ -569,8 +571,8 @@ class FixtureTest(unittest.TestCase):
                 fixture = Fixture()
                 try:
                     result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE=mode)
-                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-                    self.assertEqual(fixture.saved()["status"], "failed")
+                    self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+                    self.assertEqual(fixture.saved()["status"], "blocked_budget")
                     attempts = fixture.saved()["checkpoints"][0]["attempts"]
                     self.assertTrue(attempts)
                     self.assertTrue(all(attempt["decision"] == "rejected" for attempt in attempts))

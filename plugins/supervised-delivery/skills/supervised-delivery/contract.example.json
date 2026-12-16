@@ -38,8 +38,11 @@
   "review_context": {
     "paths": []
   },
+  "deterministic_review": {},
+  "declared_evidence_gaps": [],
   "controller": {
     "command": ["kimi"],
+    "controller_acceptance_mode": "resume",
     "model": "kimi-for-coding",
     "provider": "openai",
     "effort": "high",

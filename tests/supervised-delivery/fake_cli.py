@@ -38,6 +38,23 @@ def state_directory(text):
     return pathlib.Path(text.split(marker, 1)[1].splitlines()[0])
 
 
+def rollout_usage():
+    if os.environ.get("FAKE_CACHED_USAGE") == "1":
+        return {"input_tokens": 10, "cached_input_tokens": 6, "output_tokens": 2,
+                "reasoning_output_tokens": 1, "total_tokens": 12}
+    return {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1,
+            "reasoning_output_tokens": 0, "total_tokens": 2}
+
+
+def rollout_identity(metadata, context):
+    identity = json.dumps({"type": "session_meta", "payload": metadata}) + "\n" + \
+        json.dumps({"type": "turn_context", "payload": context}) + "\n"
+    usage = rollout_usage()
+    identity += json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "total_token_usage": usage, "last_token_usage": usage, "model_context_window": 1000}}}) + "\n"
+    return identity
+
+
 def codex_usage():
     if os.environ.get("FAKE_CACHED_USAGE") == "1":
         return {"input_tokens": 10, "cached_input_tokens": 6, "output_tokens": 2, "cost_usd": "0.01"}
@@ -61,8 +78,11 @@ if ROLE == "controller":
     if os.environ.get("FAKE_ORIGINAL_EDIT") == "1" and COUNT == 2:
         original = json.loads((state_directory(text) / "contract.json").read_text())["repository"]
         (pathlib.Path(original) / "result.txt").write_text("concurrent owner edit\n")
-    if COUNT > 1:
+    if COUNT > 1 and os.environ.get("FAKE_CONTROLLER_ACCEPTANCE_FRESH") != "1":
         assert ARGS[:2] == ["-S", CONTROLLER_ID], ARGS
+    if os.environ.get("FAKE_CONTROLLER_ACCEPTANCE_FRESH") == "1":
+        assert "-S" not in ARGS
+        assert "--agent-file" in ARGS
     if "CURRENT PHASE: plan" in text:
         first_intermediate = os.environ.get("FAKE_TWO_STAGE") == "1" and COUNT == 1
         if os.environ.get("FAKE_NEEDS_OWNER_PLAN") == "1":
@@ -89,7 +109,8 @@ if ROLE == "controller":
             decision = {"action": "needs_authorization", "required_action": "Deploy the exact reviewed artifact to the named staging target."}
         elif evidence["deterministic_ok"]:
             current = state["checkpoints"][-1]
-            decision = {"action": "accept", "done": current["final"]}
+            done = True if os.environ.get("FAKE_CONTROLLER_DONE_NONFINAL") == "1" else current["final"]
+            decision = {"action": "accept", "done": done}
         elif os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1":
             decision = {"action": "fail", "reason": "Unsupported avoidance with zero mandatory diff; do not resume this executor."}
         else:
@@ -200,8 +221,7 @@ elif ROLE == "executor":
         metadata = {"id": session, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",
                     "model": model, "model_provider": provider, "model_reasoning_effort": effort}
         context = {"model": model, "model_provider": provider, "model_reasoning_effort": effort}
-        identity = json.dumps({"type": "session_meta", "payload": metadata}) + "\n" + \
-            json.dumps({"type": "turn_context", "payload": context}) + "\n"
+        identity = rollout_identity(metadata, context)
         rollout.joinpath("rollout-2026-12-11T00-00-00-" + session + ".jsonl").write_text(identity)
         if rollout_mode == "ambiguous":
             rollout.joinpath("rollout-2026-12-11T00-00-01-" + session + ".jsonl").write_text(identity)
@@ -262,8 +282,7 @@ elif ROLE == "reviewer":
         metadata = {"id": saved_id, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",
                     "model": model, "model_provider": provider, "model_reasoning_effort": effort}
         context = {"model": model, "model_provider": provider, "model_reasoning_effort": effort}
-        identity = json.dumps({"type": "session_meta", "payload": metadata}) + "\n" + \
-            json.dumps({"type": "turn_context", "payload": context}) + "\n"
+        identity = rollout_identity(metadata, context)
         rollout.joinpath("rollout-2026-12-11T00-00-00-" + thread + ".jsonl").write_text(identity)
         if rollout_mode == "ambiguous":
             rollout.joinpath("rollout-2026-12-11T00-00-01-" + thread + ".jsonl").write_text(identity)
