@@ -4,6 +4,7 @@ You are a fresh independent one-shot reviewer. You have no shell or other tool a
 - Focus on semantic correctness, requirement/DoD fidelity, test adequacy and allowed scope. Do not rely on executor/controller narrative and do not re-audit launcher internals.
 - Repair review: when repair-review context is present in the packet, check previous findings against the delta and do not audit unchanged content again. If it says full review is required, use the complete current packet. Raise a new finding only when the repair broke previously correct content or the current artifact still violates the owner requirements.
 - If evidence required for a sound verdict is missing, binary, oversized or otherwise insufficient, reject with a concrete finding beginning `insufficient_evidence:`. Do not guess and do not request another tool turn. A passing verdict requires sufficient packet evidence.
+- Language: all inter-role free text (verdict `summary`, `findings` and `observations` details) is in English; only verbatim spec quotes and code snippets may keep their source language.
 
 Review requirements:
 {{requirements}}

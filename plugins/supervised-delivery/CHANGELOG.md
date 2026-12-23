@@ -2,6 +2,12 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.6.1] - 2026-12-23
+
+### Changed
+
+- All role templates (`controller.md`, `controller-resume.md`, `controller-acceptance.md`, `executor.md`, `reviewer.md`, `reviewer-one-shot.md`) now pin inter-role free text (`instruction`, `correction`, `summary`, `findings`, final report) to English; only verbatim spec quotes and code strings/snippets keep their source language. Outer owner-facing rendering stays in the owner's language; stored lessons are also specified in English.
+
 ## [0.6.0] - 2026-12-23
 
 ### Verified

@@ -7,7 +7,7 @@ description: >-
   and accepted-only application. Use for controller/executor delivery, supervised implementation, checkpoint
   delegation or recovery. Exact authorization is required for every external action.
 metadata:
-  version: "0.6.0"
+  version: "0.6.1"
 ---
 
 # Supervised delivery
@@ -100,7 +100,7 @@ Run this procedure in the outer operator session right after `run` exits 0 (`sta
 2. Measure outer session tokens separately: on Kimi run `~/.local/bin/kimi-tokens <outer-session-uuid>` (use the real session UUID, never guess). Report outer tokens (`kimi-tokens`, includes its subagents) and launcher role tokens (`session_summary.tokens`) as two labelled lines plus their arithmetic sum. Never mix scopes silently. If `tokens.unknown_actual_intents > 0`, state that sums exclude unknown intents and are a lower bound.
 3. Present the summary to the owner: total tokens, per-role (`tokens.by_role`: controller, executor, each `reviewer:<id>`) and per-executor/lane (`tokens.by_executor`: `executor` or `lane-0`/`lane-1`) tokens, wall time, checkpoints, accepted vs rejected attempts (`quality.accepted_attempts`/`rejected_attempts`, `rework_ratio`), injected prior-lesson IDs (`lessons_injected`).
 4. Self-reflection and review: analyze what went badly using concrete evidence (rejected corrections, reviewer findings, failed checks, executor errors, outer-session hook/config friction or owner corrections). Separate observed facts from inferred causes. For each recurring or costly defect propose a concrete fix in three buckets: skill (`SKILL.md`, `templates/*`), global configs (`AGENTS.md`/`CLAUDE.md`/CLI configs), hooks/scripts. Apply edits to those files ONLY after explicit owner approval (or when already approved in the current task); never auto-rewrite global hooks/configs after a run.
-5. Teach future runs (automatic feed-forward): persist 1–5 distilled, generalizable lessons (imperative, ≤600 chars each, no secrets/customer data/file dumps) via:
+5. Teach future runs (automatic feed-forward): persist 1–5 distilled, generalizable lessons (in English, imperative, ≤600 chars each, no secrets/customer data/file dumps) via:
    `python3 <skill-directory>/supervised_delivery.py lessons --text "<lesson>" [--text ...] --source-run-id <run_id> --json`
    The launcher stores them redacted in `lessons.json` under `$XDG_STATE_HOME/supervised-delivery` (default `~/.local/state/supervised-delivery`), records one run metric row per completed `run_id` in `runs-history.json`, and automatically injects bounded recent lessons (≤12 items / ≤4000 chars) into `context.lessons` of subsequent controller turns. Lessons never override verbatim spec. Use `runs-history.json` trends (`rework_ratio`, `total_tokens` per task) and `lessons_injected` to check whether injected lessons actually reduce rework; retire or replace lessons that do not help by proposing a clean `lessons.json` edit to the owner.
 6. Preventable process incidents (e.g. reviewer/verification misses or owner-corrected misunderstandings): append one line per incident to `~/.claude/incidents.md` matching its header rules (`YYYY-MM-DD supervised-delivery: cause, owner quote «...» verbatim, consequence.` ending in the open square-bracket status tag). Never write literal examples of that tag inside `incidents.md` comments; logging an incident never authorizes editing rules/hooks by itself.

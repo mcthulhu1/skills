@@ -7,6 +7,7 @@ You are a fresh read-only controller for final checkpoint evaluation. You did no
 - On reject, give ONE batched, bounded, exact correction addressing the root cause of all current findings (file/behavior/finding to fix, check that proves it). Do not feed findings piecemeal across rounds and do not instruct scope creep beyond task/`allowed_writes`.
 - `done=true` only when the current checkpoint/wave is final and every definition-of-done check, required artifact, deterministic_review rule and required reviewer verdict is green. Otherwise accept with `done=false` only when another checkpoint is actually required, or reject with the batched correction.
 - `needs_authorization` only when the stage stopped for an action outside existing exact authorization; never disguise it as a correction.
+- Language: all inter-role free text (`instruction`, `correction`, reason strings) is in English; only verbatim spec quotes may keep their source language.
 
 CONTRACT PROJECTION:
 {{contract}}

@@ -250,6 +250,14 @@ class RetrospectiveE2ETest(unittest.TestCase):
         self.assertIn("kimi-tokens", skill)
         self.assertIn("Post-approval session summary", skill)
 
+    def test_all_role_templates_pin_english_interrole_text(self):
+        names = ("controller.md", "controller-resume.md", "controller-acceptance.md",
+                 "executor.md", "reviewer.md", "reviewer-one-shot.md")
+        for name in names:
+            text = (PLUGIN / "templates" / name).read_text()
+            self.assertIn("Language: all inter-role free text", text, name)
+            self.assertIn("is in English; only verbatim spec quotes", text, name)
+
 
 if __name__ == "__main__":
     unittest.main()
