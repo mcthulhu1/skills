@@ -11,6 +11,7 @@ import decimal
 import difflib
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import json
 import os
@@ -1418,20 +1419,30 @@ def bounded_communicate(process, stdin_text, timeout, captured=None):
         os.set_blocking(stream.fileno(), False)
         selector.register(stream, selectors.EVENT_READ)
 
-    def supply_input():
+    stdin_stream = process.stdin
+
+    def supply_input(stream=stdin_stream, text=stdin_text):
         try:
-            if stdin_text is not None:
-                process.stdin.write(stdin_text.encode("utf-8"))
-                process.stdin.flush()
+            if text is not None:
+                stream.write(text.encode("utf-8"))
+                stream.flush()
         except (BrokenPipeError, OSError):
             pass
         try:
-            process.stdin.close()
-        except OSError:
+            stream.close()
+        except (AttributeError, OSError):
             pass
 
-    writer = threading.Thread(target=supply_input, daemon=True)
-    writer.start()
+    if stdin_stream is not None and stdin_text is not None:
+        writer = threading.Thread(target=supply_input, daemon=True)
+        writer.start()
+    else:
+        if stdin_stream is not None:
+            try:
+                stdin_stream.close()
+            except OSError:
+                pass
+        writer = None
     while selector.get_map() or process.poll() is None:
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
@@ -1459,8 +1470,9 @@ def bounded_communicate(process, stdin_text, timeout, captured=None):
         if not selector.get_map() and process.poll() is not None:
             break
     process.wait()
-    writer.join(timeout=1)
-    for stream in (process.stdin, process.stdout, process.stderr):
+    if writer is not None:
+        writer.join(timeout=1)
+    for stream in (stdin_stream, process.stdout, process.stderr):
         if stream is not None:
             try:
                 stream.close()
@@ -1522,16 +1534,62 @@ def git_output(repository, args):
     return completed.stdout.decode("utf-8", "surrogateescape")
 
 
+@functools.lru_cache(maxsize=2048)
 def git_path(repository, name):
     path = git_output(repository, ["rev-parse", "--git-path", name]).strip()
     return path if os.path.isabs(path) else os.path.join(repository, path)
 
 
+def _git_head_fields(repository):
+    try:
+        head_path = git_path(repository, "HEAD")
+        with open(head_path, encoding="utf-8", errors="surrogateescape") as stream:
+            head_text = stream.read().strip()
+    except (OSError, DeliveryError):
+        return None
+    if head_text.startswith("ref:"):
+        refname = head_text[4:].strip()
+        if not refname.startswith("refs/heads/") or ".." in refname.split("/"):
+            return None
+        branch = refname[len("refs/heads/"):]
+        loose_path = os.path.join(os.path.dirname(head_path), *refname.split("/"))
+        sha = None
+        try:
+            if os.path.isfile(loose_path):
+                with open(loose_path, encoding="ascii", errors="ignore") as stream:
+                    parts = stream.read().strip().split()
+                sha = parts[0] if parts else None
+            else:
+                packed_path = git_path(repository, "packed-refs")
+                if os.path.isfile(packed_path):
+                    with open(packed_path, encoding="ascii", errors="ignore") as stream:
+                        for line in stream:
+                            if line.startswith(("#", "^")):
+                                continue
+                            fields = line.strip().split(None, 1)
+                            if len(fields) == 2 and fields[1] == refname:
+                                sha = fields[0]
+                                break
+        except OSError:
+            return None
+        if sha and re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", sha):
+            return sha.lower(), branch
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", head_text):
+        return head_text.lower(), "DETACHED"
+    return None
+
+
 def git_state(repository):
-    branch = local_process(["git", "-C", repository, "-c", f"core.worktree={repository}",
-                            "symbolic-ref", "--short", "-q", "HEAD"], check=False).stdout.decode(
-                                "utf-8", "surrogateescape").strip() or "DETACHED"
-    state = {"head": git_output(repository, ["rev-parse", "HEAD"]).strip(), "branch": branch}
+    resolved = _git_head_fields(repository)
+    if resolved is not None:
+        head, branch = resolved
+    else:
+        branch = local_process(["git", "-C", repository, "-c", f"core.worktree={repository}",
+                                "symbolic-ref", "--short", "-q", "HEAD"], check=False).stdout.decode(
+                                    "utf-8", "surrogateescape").strip() or "DETACHED"
+        head = git_output(repository, ["rev-parse", "HEAD"]).strip()
+    state = {"head": head, "branch": branch}
     for name in ("index", "config"):
         path = git_path(repository, name)
         state[name + "_sha256"] = sha256_file(path) if os.path.isfile(path) else None

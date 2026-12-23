@@ -153,8 +153,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests/supervised-delivery -p 'test_*.py' -v 2>&1 | tee supervised-unit.log
+          PYTHONDONTWRITEBYTECODE=1 python tests/supervised-delivery/run_parallel.py 2>&1 | tee supervised-unit.log
           grep -Eq '^Ran [1-9][0-9]* tests?' supervised-unit.log || { echo "no tests ran"; exit 1; }
+          grep -q '^OK$' supervised-unit.log || { echo "suite not OK"; exit 1; }
 
   appsec-integration:
     # scan.sh on fixture repositories, only with the test rules in tests/appsec-scan/rules (never the Semgrep registry)

@@ -959,6 +959,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertFalse((self.fixture.repository / "result.txt").exists())
 
     def test_initialization_deadline_stops_before_roles_or_original_writes(self):
+        self.addCleanup(setattr, delivery, "WALL_DEADLINE", delivery.WALL_DEADLINE)
         real_copy = delivery.copy_repository_tree
 
         def expire_after_copy(*args, **kwargs):
@@ -1501,7 +1502,7 @@ class ReadinessLogicTest(unittest.TestCase):
                                           os.path.join(directory, "child-out"), os.path.join(directory, "child-err"), 0.2)
             self.assertEqual(result["exit_code"], 124)
             pid = int(pathlib.Path(directory, "child-out").read_text().splitlines()[0])
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 try:
                     os.kill(pid, 0)

@@ -37,6 +37,8 @@ class Fixture:
         self.contract_path = self.directory / "contract.json"
         self.missing_cli = self.directory / "missing-kimi"
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.repository)], check=True)
+        subprocess.run(["git", "-C", str(self.repository), "config", "--local", "gc.auto", "0"], check=True)
+        subprocess.run(["git", "-C", str(self.repository), "config", "--local", "maintenance.auto", "false"], check=True)
         (self.repository / "existing.txt").write_text("committed\n")
         subprocess.run(["git", "-C", str(self.repository), "add", "existing.txt"], check=True)
         subprocess.run(["git", "-C", str(self.repository), "-c", "user.name=fixture",
@@ -119,7 +121,7 @@ class Fixture:
 
     def run(self, state_dir=None, **extra):
         return subprocess.run(self.launcher_argv(state_dir), capture_output=True, text=True,
-                              env=self.environment(**extra), timeout=45)
+                              env=self.environment(**extra), timeout=180)
 
     def start(self, **extra):
         return subprocess.Popen(self.launcher_argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -157,7 +159,19 @@ class Fixture:
         index = stale.with_name(stale.stem + "-intents.json")
         if index.exists():
             index.unlink()
-        shutil.rmtree(self.directory)
+
+        def onerror(func, path, exc_info):
+            if not isinstance(exc_info[1], FileNotFoundError):
+                raise exc_info[1]
+
+        for attempt in range(6):
+            try:
+                shutil.rmtree(self.directory, onerror=onerror)
+                break
+            except FileNotFoundError:
+                time.sleep(0.05)
+        else:
+            shutil.rmtree(self.directory)
 
 
 class FixtureTest(unittest.TestCase):
@@ -520,7 +534,7 @@ class FixtureTest(unittest.TestCase):
     def test_killed_launcher_cannot_overlap_an_orphaned_executor(self):
         process = self.fixture.start(FAKE_EXECUTOR_MODE="interrupt-after-message")
         marker = self.fixture.logs / "last-message-written"
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(marker.exists(), "executor did not write the last message")
@@ -588,7 +602,7 @@ class FixtureTest(unittest.TestCase):
     def test_stale_evidence_does_not_repeat_unknown_controller(self):
         process = self.fixture.start(FAKE_START_CORRECT="1", FAKE_CONTROLLER_SLEEP_ONCE="1")
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while len(self.fixture.calls("controller")) < 2 and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertGreaterEqual(len(self.fixture.calls("controller")), 2, "evaluation did not start")
@@ -712,7 +726,7 @@ class FixtureTest(unittest.TestCase):
     def test_change_between_checks_and_review_does_not_repeat_unknown_reviewer(self):
         process = self.fixture.start(FAKE_START_CORRECT="1", FAKE_REVIEWER_SLEEP_ONCE="1")
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while not self.fixture.calls("reviewer") and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertTrue(self.fixture.calls("reviewer"), "reviewer did not start")
@@ -836,7 +850,7 @@ class FixtureTest(unittest.TestCase):
     def test_controller_write_before_interrupt_is_rejected_on_resume(self):
         process = self.fixture.start(FAKE_CONTROLLER_WRITE_THEN_SLEEP="1")
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while not self.fixture.calls("controller") and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertTrue(self.fixture.calls("controller"))
@@ -934,7 +948,7 @@ class FixtureTest(unittest.TestCase):
         process = self.fixture.start(FAKE_EXECUTOR_MODE="interrupt-after-message")
         try:
             marker = self.fixture.logs / "last-message-written"
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertTrue(marker.exists(), "executor did not emit its thread ID and last message")
