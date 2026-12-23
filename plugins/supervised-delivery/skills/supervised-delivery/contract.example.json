@@ -10,7 +10,7 @@
         "cwd": ".",
         "timeout_seconds": 60,
         "external_call": false,
-        "max_calls": 4
+        "max_calls": 20
       },
       {
         "id": "tests",
@@ -18,7 +18,7 @@
         "cwd": ".",
         "timeout_seconds": 300,
         "external_call": false,
-        "max_calls": 4
+        "max_calls": 20
       }
     ],
     "artifacts": ["result.txt"]
@@ -31,7 +31,8 @@
     "Do not change any other path.",
     "No Git mutations, push, deploy, migration, upload or dependency installation."
   ],
-  "executor_check_policy": "run_before_launcher",
+  "executor_check_policy": "launcher_only",
+  "max_parallel_executors": 2,
   "executor_context": {
     "paths": []
   },
@@ -42,58 +43,66 @@
   "declared_evidence_gaps": [],
   "controller": {
     "command": ["kimi"],
+    "cli": "kimi",
     "controller_acceptance_mode": "resume",
-    "model": "kimi-for-coding",
+    "model": "k3.2-flash",
+    "model_alias": "kimi-code/k3.2-flash",
     "provider": "openai",
     "effort": "high",
     "service_type": "kimi",
     "service_vendor": "moonshot",
     "service_endpoint": "https://api.kimi.ai/coding/v1",
-    "model_alias": "kimi-code/kimi-for-coding",
-    "home": "/absolute/path/to/kimi-home",
+    "home": "/absolute/path/to/kimi-controller-home",
     "estimated_tokens": 20000,
     "access_mode": "subscription",
-    "external_call": true
+    "external_call": true,
+    "timeout_seconds": 1200
   },
   "executor": {
-    "command": ["codex", "exec"],
-    "model": "gpt-6.3-astra",
-    "effort": "medium",
-    "provider": "openai",
-    "home": "/absolute/path/to/executor-codex-home",
-    "estimated_tokens": 30000,
+    "command": ["pi-muse"],
+    "cli": "pi",
+    "model": "muse-ember-1.1",
+    "provider": "opencode-go",
+    "effort": "max",
+    "home": "~/.pi-muse/agent",
+    "estimated_tokens": 40000,
     "access_mode": "subscription",
-    "external_call": true
+    "external_call": true,
+    "timeout_seconds": 3600
   },
   "reviewers": [
     {
-      "id": "codex",
+      "id": "kimi",
+      "cli": "kimi",
       "review_mode": "interactive",
-      "command": ["codex", "exec"],
-      "model": "gpt-6.3-astra",
-      "effort": "medium",
+      "command": ["kimi"],
+      "model": "k3.2-flash",
+      "model_alias": "kimi-code/k3.2-flash",
       "provider": "openai",
-      "home": "/absolute/path/to/reviewer-codex-home",
-      "estimated_tokens": 20000,
+      "effort": "max",
+      "service_type": "kimi",
+      "service_vendor": "moonshot",
+      "service_endpoint": "https://api.kimi.ai/coding/v1",
+      "home": "/absolute/path/to/kimi-reviewer-home",
+      "estimated_tokens": 25000,
       "access_mode": "subscription",
-      "requirements": "Review the complete diff and evidence. Reject incorrect behavior, missing tests and changes outside the requested scope.",
+      "requirements": "Max 5 blocking findings, ranked. Each: reachable defect on this diff with file:line or log evidence, consequence, how to fix. Reject incorrect behavior, missing tests, scope violations. No style nits or speculative hardening. Repair review: previous findings vs delta only.",
       "required": true,
       "external_call": true,
-      "timeout_seconds": 600,
-      "max_calls": 2
+      "timeout_seconds": 900,
+      "max_calls": 10
     }
   ],
   "budgets": {
-    "controller_turns": 8,
-    "executor_turns": 4,
-    "reviewer_calls": 2,
-    "check_invocations": 8,
-    "wall_seconds": 3600,
-    "max_total_tokens": 100000
+    "controller_turns": 80,
+    "executor_turns": 80,
+    "reviewer_calls": 40,
+    "check_invocations": 400,
+    "wall_seconds": 14400
   },
   "authorized_external_actions": [
-    "controller:{\"command\":[\"kimi\"],\"model\":\"kimi-for-coding\",\"provider\":\"openai\",\"effort\":\"high\",\"service_type\":\"kimi\",\"service_vendor\":\"moonshot\",\"service_endpoint\":\"https://api.kimi.ai/coding/v1\",\"model_alias\":\"kimi-code/kimi-for-coding\"}",
-    "executor:{\"command\":[\"codex\",\"exec\"],\"model\":\"gpt-6.3-astra\",\"provider\":\"openai\",\"effort\":\"medium\"}",
-    "reviewer:codex:{\"command\":[\"codex\",\"exec\"],\"model\":\"gpt-6.3-astra\",\"provider\":\"openai\",\"effort\":\"medium\"}"
+    "controller:{\"command\":[\"kimi\"],\"model\":\"k3.2-flash\",\"provider\":\"openai\",\"effort\":\"high\",\"service_type\":\"kimi\",\"service_vendor\":\"moonshot\",\"service_endpoint\":\"https://api.kimi.ai/coding/v1\",\"model_alias\":\"kimi-code/k3.2-flash\"}",
+    "executor:{\"command\":[\"pi-muse\"],\"model\":\"muse-ember-1.1\",\"provider\":\"opencode-go\",\"effort\":\"max\"}",
+    "reviewer:kimi:{\"command\":[\"kimi\"],\"model\":\"k3.2-flash\",\"provider\":\"openai\",\"effort\":\"max\",\"service_type\":\"kimi\",\"service_vendor\":\"moonshot\",\"service_endpoint\":\"https://api.kimi.ai/coding/v1\",\"model_alias\":\"kimi-code/k3.2-flash\"}"
   ]
 }

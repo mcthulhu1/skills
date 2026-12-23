@@ -1,149 +1,106 @@
 ---
 name: supervised-delivery
 description: >-
-  Supervise a coding delivery through a fresh Kimi controller and a resumable Codex CLI executor: explicit
-  machine-checkable done criteria, protected preflight, verified diffs/tests/logs/artifacts, fresh Codex reviewers
-  with rollout identity proof, durable budgets, owner reconciliation and accepted-only application. Use for
-  controller/executor delivery, supervised implementation, checkpoint delegation or recovery. Requires exact
-  authorization for every external model/reviewer/check action; never bypass repository or owner boundaries.
+  Supervise a coding delivery with a read-only controller, resumable executor and fresh independent reviewers
+  across Kimi, Codex and Pi adapters (including pi-muse): explicit machine-checkable done criteria, protected
+  preflight, verified diffs/tests/logs/artifacts, durable budgets, owner reconciliation, parallel executor waves
+  and accepted-only application. Use for controller/executor delivery, supervised implementation, checkpoint
+  delegation or recovery. Exact authorization is required for every external action.
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 # Supervised delivery
 
-Use the launcher; do not emulate its state machine with background PIDs or replace a required reviewer with the controller's own reading. The current agent prepares the contract and operates the launcher. Supported role configuration is a Kimi controller with Codex executor and Codex reviewers. Supported discovery hosts are Kimi Code and Claude Code.
+Use the launcher; never emulate its state machine with background PIDs or replace a required reviewer with the controller's reading. Discovery hosts: Kimi Code, Claude Code.
 
-## 1. Establish the owner's contract
+## 1. Roles and adapters
 
-Copy [contract.example.json](contract.example.json) outside the product worktree and fill every field from the owner's instructions. Schema 2 requires:
+`cli` is selectable per role (`kimi | codex | pi`; inferred from `command` when omitted: `kimi`→kimi, `codex`→codex, `pi`/`pi-muse`→pi). Defaults: controller `["kimi"]` `k3.2-flash` (`model_alias: kimi-code/k3.2-flash`) effort `high`; executor `["pi-muse"]` cli `pi` `muse-ember-1.1` effort `max`; reviewer `["kimi"]` `k3.2-flash` effort `max`; reviewer alternative `["codex", "exec"]` `gpt-6.3-astra` effort `max`.
 
-- `repository`, `task`, machine-checkable `definition_of_done`, narrow `allowed_writes`, `allowed_actions` and `forbidden_actions`. Relative repository and state paths resolve from the contract and invocation directories respectively. Required artifacts must be allowed writes. No case variant of a `.git` segment is accepted at any depth, including paths admitted by broad globs.
-- Base role argv only: `kimi` for controller and `codex exec` for executor/reviewers. Every role requires explicit `model`, `provider`, `home` and positive `estimated_tokens`; Codex roles also require `effort` (`low`, `medium`, `high`, `xhigh` or `max`). A real Kimi controller additionally declares `service_type`, `service_vendor`, HTTPS `service_endpoint` and `model_alias`; the launcher checks them against the isolated configuration, requires a positive `max_context_size` in the actual selected model section before spawn, and verifies model, alias and `thinkingEffort` in the saved session. The wire provider alone is not vendor evidence. Provider-spend attestation follows `service_vendor` when present. The launcher supplies session, sandbox, JSONL, prompt and verdict flags. User-supplied session, resume/fork, sandbox, trust, bypass, remote/cloud, write-access or launcher-owned flags are rejected before spawn.
-- Every role home must be an existing owner-only isolated directory outside and disjoint from repository/state. Existing homes must also resolve to distinct directories, including case-variant aliases on case-insensitive filesystems. Real homes must contain owner-prepared native CLI authentication/configuration. For subscriptions, clone the complete native auth setup without printing secrets: Kimi `config.toml` + `credentials/` + `oauth/`, Codex `auth.json` + `config.toml`; config-only placeholders are insufficient. Keep credentials out of contract, prompts, source and tests.
-- At least one required Codex reviewer with concrete `requirements`, `timeout_seconds` and `max_calls`. Every accepted verdict binds checkpoint, attempt, immutable evidence digest, fresh thread and actual rollout identity.
-- `budgets.controller_turns`, `executor_turns`, `reviewer_calls`, `check_invocations` and `wall_seconds`. Every check has `max_calls`. Optional `max_total_tokens`, `max_input_tokens`, `max_output_tokens` and offline-testable `max_cost_usd` are enforced **at admission between calls**, not as a hard mid-turn provider cutoff; one CLI turn can exceed the cap before its actual usage is known. Retries, corrections, resumed attempts and additional check rounds consume the same ceilings. Usage is raw provider usage: cached input remains part of input/total tokens, while uncached input is reported separately. Validation shows the minimum required chain (`2 controller + 1 executor + each reviewer`), estimate and historical p95 forecasts, and rejects a cap below either complete forecast.
-- Optional `executor_check_policy` is `run_before_launcher` (default) or `launcher_only`. The latter avoids duplicate model-driven checks on the success path; the launcher still always runs the selected definition-of-done checks. Optional `executor_context.paths` preloads bounded owner-declared UTF-8 source files into the executor prompt (64 KiB/file and 256 KiB total by default, with validated upper bounds). Context/read guidance is not an additional OS read sandbox. Role prompts receive only the contract projection they need, and prompt/bundle JSON is UTF-8; persisted state/evidence serialization remains unchanged for hash compatibility.
-- Optional per-reviewer `review_mode` is `interactive` (default) or `one_shot`. Interactive behavior and existing canonical actions are unchanged. One-shot mode adds `"review_mode":"one_shot"` to the exact reviewer authorization, validates `--disable`/`--output-schema` and stable `shell_tool` capabilities, inlines a complete evidence packet, disables `shell_tool` and uses a launcher-generated verdict schema. Optional top-level `review_context.paths` declares bounded UTF-8 requirement sources; relative paths resolve in the repository and explicit absolute regular files are also shown in owner summary. Default per-file/total limits are 64 KiB/256 KiB with validated maxima of 1 MiB/4 MiB. Secret paths, symlinks, missing files and limit violations fail validation.
-- Optional `controller_acceptance_mode` is `resume` (default) or `fresh`. Fresh acceptance uses a new Kimi session with a compact contract/evidence packet and adds `acceptance_mode` to the canonical controller action. Planning and correction behavior is unchanged; every controller session is retained for audit.
-- Optional `deterministic_review` declares pre-review checks: `required_strings`/`forbidden_strings`, `tsv` (column count, unique key, required columns) and `links` (TSV foreign keys). Violations block semantic review and drive correction instead of spending model calls on schema defects. Optional `declared_evidence_gaps` records owner-known missing verification as strings.
-- Non-secret actual usage profiles are stored under the user state root, keyed by exact role action and deduplicated by run/intent. They contain numeric usage only, not repository/task text or credentials. Missing profiles are unknown, not zero.
-- `authorized_external_actions`: exact canonical role identity for every role and exact argv for every external check. Only genuinely local checks may use `external_call:false`. An external check with `estimated_tokens` or `estimated_cost_usd` is metered and must return stdout consisting of exactly one JSON object with a `usage` object, for example `{"usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1,"cost_usd":"0.01"}}`. The launcher persists this usage before the next paid admission. Missing/malformed usage remains unknown and blocks the next relevant paid call; unmetered external checks still consume call budgets and require exact authorization.
+- Base argv only: kimi `["kimi"]`, codex `["codex", "exec"]`, pi `["pi"]`/`["pi-muse"]`. Launcher supplies session/sandbox/mode/prompt/tool/verdict flags; user session/resume/fork, sandbox, trust, bypass, remote, write-access, `--yolo` or `--agent-dir` flags are rejected pre-spawn.
+- Every role: explicit `model`, `provider`, `home`, positive `estimated_tokens`, `access_mode` (`subscription`|`metered_api`), adapter-valid `effort` (kimi `low|high|max`; codex `low|medium|high|xhigh|max|ultra`; pi `off|minimal|low|medium|high|xhigh|max`).
+- `service_type`/`service_vendor`/`service_endpoint` (all three, HTTPS) and `model_alias`: kimi roles only; `service_type` requires `model_alias`. Real kimi controller requires all four. Launcher checks them against the isolated config, requires positive `max_context_size` in the selected model section, writes `[thinking] effort` into the kimi home `config.toml` pre-spawn, and verifies model/alias/`thinkingEffort` in the saved session. Wire provider alone is not vendor evidence.
+- `review_mode: one_shot` only for codex/pi reviewers (kimi reviewers are interactive). `controller_acceptance_mode` (`resume` default, `fresh`) is controller-only.
+- Homes: non-pi homes existing, owner-only, pairwise distinct (case variants count as identical), outside repository/state. Pi homes may be shared; pi-muse default `~/.pi-muse/agent`. `--agent-dir` only for plain `pi`; launcher never overrides `HOME` for pi. Real homes carry cloned native auth (Kimi `config.toml`+`credentials/`+`oauth/`; Codex `auth.json`+`config.toml`); never print secrets. Codex on macOS Keychain (`cli_auth_credentials_store = "auto"` without `auth.json`) has home-scoped or default keyring entries: provide `auth.json` or verified keyring access for that isolated `home`; isolated Codex Keychain homes are unverified.
 
-Canonical role action format is `controller:<compact-json>`, `executor:<compact-json>` and `reviewer:<id>:<compact-json>`. The object has `command`, `model`, `provider` and `effort` in that order. A fresh-acceptance controller additionally has `acceptance_mode` after `effort`; a one-shot reviewer has `review_mode` after `effort`. Check format is `check:<id>:<compact-json-argv>`. Compact JSON has no spaces after commas or colons. Changing any identity field, review/acceptance mode or check argv requires a new exact authorization.
+## 2. Contract (schema 2)
 
-Every real role declares `access_mode`: `subscription` or `metered_api`. Subscription access uses the CLI's existing subscription and forbids `provider_spend_limit`; do not ask the owner for a dollar cap. Metered-API access makes the non-secret `provider_spend_limit` attestation optional; when present, validate its provider, positive cap, currency and confirmation time without treating it as billing API verification. Legacy schema 2 contracts with an attestation but no `access_mode` remain valid as `metered_api`. A real role with neither an explicit mode nor a legacy attestation fails validation. Exact action authorization and call/token/wall budgets apply in both modes. The launcher never reads or prints credentials.
+Copy [contract.example.json](contract.example.json) outside the worktree; fill every field from the owner's instructions.
 
-## 2. Validate, confirm and run
+- Required: `repository`, `task`, machine-checkable `definition_of_done` (checks each with `max_calls`; artifacts), narrow `allowed_writes`, `allowed_actions`, `forbidden_actions`. Artifacts must be allowed writes. No case variant of a `.git` segment at any depth, even via globs.
+- Budget defaults when absent: `controller_turns: 80`, `executor_turns: 80`, `reviewer_calls: 40`, `check_invocations: 400`, `wall_seconds: 14400`. Reviewer `max_calls` default 10; check `max_calls` default 1000. Optional role `timeout_seconds` (positive int) caps one call at `min(timeout_seconds, remaining wall)`.
+- Token/cost ceilings (`max_total_tokens`, `max_input_tokens`, `max_output_tokens`, `max_cost_usd`) are optional, admission-only (between calls vs actual usage; never mid-turn — one turn can exceed a cap). Validation never rejects a cap below estimate/p95 forecasts; it exposes `estimate_cap_exceeded`/`historical_cap_exceeded` warnings. Unknown usage blocks admission only with a token/cost ceiling configured or for an unknown metered check intent; subscription roles without caps never stop on it. Retries/corrections consume the same ceilings. Raw usage: cached input stays in input/total. Missing profiles are unknown, not zero.
+- Limits: stdout/stderr capture 32 MiB/process; session/wire/rollout logs 64 MiB; persisted evidence bounded separately. Codex rollout lookup streams candidates, not every file.
+- `executor_check_policy` default `launcher_only` (launcher always runs selected DoD checks; executor does not duplicate). Explicit `run_before_launcher` makes the executor run them first.
+- `max_parallel_executors`: 1 or 2, default 2 (§4).
+- `executor_context.paths`/`review_context.paths`: bounded UTF-8 preloads (default 64 KiB/file, 256 KiB total); guidance, not a sandbox. Prompts carry only the role's projection.
+- `deterministic_review` (strings, `tsv`, `links`) blocks semantic review on violation. `declared_evidence_gaps`: owner-known missing verification. Usage profiles (user state root) are numeric-only, keyed by exact action.
+- `authorized_external_actions`: exact canonical action per role/check; only genuinely local checks may use `external_call:false`. Metered checks (`estimated_tokens`/`estimated_cost_usd`) must print exactly one JSON object with `usage` to stdout.
+- Canonical action: `controller:<json>`, `executor:<json>`, `reviewer:<id>:<json>`, `check:<id>:<argv-json>`; compact JSON, key order `command, model, provider, effort`, then `acceptance_mode` (fresh), `review_mode` (one-shot), then kimi `service_type, service_vendor, service_endpoint, model_alias`. `cli` is never in the action. Any identity change needs a new exact authorization.
 
-Always validate the exact contract bytes first:
-
-```bash
-python3 <skill-directory>/supervised_delivery.py validate /absolute/path/contract.json \
-  --state-dir /absolute/persistent/state-directory --json
-```
-
-The result contains `owner_summary`, the contract SHA-256, resolved paths, CLI capabilities, planned calls and maximum counts. Validation starts no controller, executor, reviewer or check and writes neither product worktree nor state. Show the owner a human-readable rendering of `owner_summary` in their language: repository, task, exact writes/actions/artifacts, roles and access modes, checks, budgets, existing Git status and exact external authorizations. Ask only «Запускаем этот контракт?» (or the owner's language equivalent). Do not ask the owner to interpret, compare or retype the digest. After the owner explicitly confirms that summary, the current agent—not the owner—supplies the emitted digest to bind the run to the validated bytes:
+## 3. Validate, confirm, run
 
 ```bash
-python3 <skill-directory>/supervised_delivery.py run /absolute/path/contract.json \
-  --state-dir /absolute/persistent/state-directory \
-  --confirm-contract-sha256 <digest-from-validate>
+python3 <skill-directory>/supervised_delivery.py validate /absolute/path/contract.json --state-dir /absolute/state --json
+python3 <skill-directory>/supervised_delivery.py run /absolute/path/contract.json --state-dir /absolute/state --confirm-contract-sha256 <digest>
 ```
 
-Resume with the unchanged contract and state directory; the confirmation is needed only for a new run. Ambiguous repository, task, done criteria, writes/actions, reviewers, budgets or authorizations require an owner answer, not invented defaults.
+- Validate first: no role/check starts, no writes. Show the owner a human rendering of `owner_summary` (repository, task, writes/actions/artifacts, roles, checks, budgets, Git status, authorizations); ask only «Запускаем этот контракт?» Never ask the owner to retype the digest; the agent supplies it after confirmation. Resume unchanged contract+state without new confirmation. Ambiguity needs an owner answer, never invented defaults.
+- State dir outside the repository, same filesystem/user. Validate/init share full inspection (HEAD/branch/Git state, non-secret hashes, symlink/ignored checks, disjointness). The launcher copies the repo into its private workspace; secret files are neither opened nor hashed (content-free ledgers + digests; empty placeholders).
+- Wall time covers init→apply. Timeout/cancellation terminates and reaps the process group. Completed valid results recover without a new call; unknown external outcomes never repeat automatically.
 
-The state directory must be outside the target repository, on the same filesystem and owned by the same user. Validation and initialization share the complete repository inspection and CLI-home/repository/state disjointness checks, including symlinks, ignored/untracked allowed paths and assume-unchanged/skip-worktree flags. The launcher records HEAD, branch, Git state and every non-secret worktree hash, then copies the repository into its private workspace. Common secret files are not opened or hashed; content-free size/timestamp/inode ledgers detect changes after roles, checks, recovery and during apply, while independent state digests prevent ledger replacement from rebasing those records. Empty placeholders prevent accidental use from the copy. Source paths and prompts remain sensitive operational data.
+## 4. Stages and parallel waves
 
-Controller and reviewer tree/Git/original/state checks are defense in depth. The generated Kimi profile enforces Read/Grep/Glob only. Codex reviewers run in `read-only`; the executor runs in `workspace-write`. Codex network access is disabled and launcher argv rejects weakening flags. Codex `read-only` does not confine reads to the workspace, and `workspace-write` can permit writes in shared temporary directories. Real runtime requires probes and an owner-approved external sandbox for credential reads and original/state writes outside the CLI's enforced roots.
+- Reference = verbatim `task`/DoD/spec files — never prod/legacy defaults. Ground plan in inspected real entry points, callers and interfaces.
+- Author Pre-Flight (before first code stage, extended in later ones): embed in stage `instruction` a mapping table `| field | spec anchor | product/case | null/missing/empty | units/rounding | error/exception | expected test |` covering every touched field/flag/branch (null vs missing vs empty, units/rounding, both flag branches, error guards). Executor traces rows against entry/callers before editing; controller acceptance and reviewers audit rows vs code/tests within max-5-finding budget.
+- Slice-first: 1 narrow end-to-end vertical slice per stage (~50–150 product lines as boundary guide, never pad/split an indivisible rule or make layer-only stages) + tests derived from requirement values → selected checks → fresh review → controller accept → next slice. Never merge independent slices into a big-bang or split one vertical slice into micro-fragments; every slice still pays its check+review round.
+- Single stage: `{"action":"execute","checkpoint":"...","instruction":"...","final":false,"checks":["..."],"artifacts":[],"required_changes":[...]}`. Intermediate: relevant non-empty check subset + stage artifacts. Final: `final=true`, ALL checks and artifacts.
+- Parallel wave (only with `max_parallel_executors: 2`): `{"action":"execute","final":false,"stages":[{...},{...}]}`. Two stages only when BOTH are independent vertical slices with disjoint `writes` (inside `allowed_writes`; required_changes paths inside own lane, outside other's) and independent tests/logic. Lanes run concurrently in ONE shared isolated workspace (not separate worktrees); a post-wave scope check rejects paths outside all lane writes. One check+review+evaluate cycle covers the wave.
+- Executor instructions are self-contained: exact files, mapping rows, interface/signature changes, tests with expected values, non-goals. `required_changes` is rendered into the executor prompt and enforced deterministically — satisfy it first pass.
+- Rejection resumes the same session(s) with ONE batched, bounded, root-cause correction for all findings — never piecemeal, never scope creep. `accept` only when selected deterministic conditions are green AND every required reviewer passes; `done=true` only when a final stage/wave completes the whole task. `needs_authorization` only for actions outside exact authorization; it ends the run with no further executor call.
 
-Every process has bounded stdout/stderr, reviewer FIFO and persisted evidence. Wall time covers initialization, Git, hashing, copying, role calls, checks, review, evaluation and apply. Timeout or cancellation terminates and reaps the process group. Completed valid results recover without another call. Unknown external outcomes never repeat automatically.
+## 5. Review and acceptance
 
-## 3. Review and acceptance
+- Reviewers are always fresh sessions/processes, never executor/controller identities. Verdict binds checkpoint, attempt, evidence SHA-256, fresh session/thread and verified identity (Kimi wire/log, Codex rollout, Pi session file: model/provider/effort/cwd must match). Ambiguous identity fails closed.
+- Rubric: max 5 blocking findings, ranked; each a reachable defect with `file:line`/log evidence, consequence, fix. No style nits or speculative hardening. Verdict JSON keys: `checkpoint, attempt, evidence_sha256, verdict, summary, findings, observations`. Pass: no findings + ≥1 observation referencing a real `check:<id>`/`artifact:<path>`/`file:<changed-path>`. Empty/malformed/mismatched/rejecting verdicts block acceptance even at exit zero.
+- `one_shot` (Codex/Pi): inline hash-bound packet, tools disabled, reject insufficient evidence. Interactive: start from the review bundle; inspect the workspace only for omitted/binary/oversized content or unsettled requirements.
+- Repair review (`repair_review`): previous findings vs artifact delta only; first review or changed rubric needs the full packet. Bundle tampering blocks acceptance; verdicts bind the bundle digest.
+- Only deterministic-green, independently reviewed, controller-accepted work reaches the original. Apply: journaled backups, atomic publication, concurrent-edit preservation, no Git mutation.
 
-The controller plans one stage. The executor performs that stage; a rejection resumes its assigned Codex thread with exact corrections. Reviewers are always fresh processes: resume/fork, reused executor/reviewer threads, missing or ambiguous rollouts, wrong model/provider/effort/cwd/originator and identity changes fail closed.
-
-Reviewer final output is one JSON `pass`/`reject` object. The launcher supplies `--output-last-message`; no user `{output}` substitution is used. A verdict binds checkpoint, attempt and evidence digest, then receives verified `thread_id` and `identity_sha256`. A pass needs concrete observations referencing current checks, artifacts or changed files. Empty, oversized, malformed, mismatched and rejecting verdicts block acceptance even at exit zero.
-
-Only a deterministic green, independently reviewed and controller-accepted attempt reaches the original. Application uses journaled backups and atomic publication, preserves concurrent owner changes and never performs a Git mutation.
-
-The launcher writes a deterministic, hash-bound review bundle with the tracked diff, changed text-file contents, raw check logs and launcher-verified facts. Fresh reviewers use it to assess semantics, correctness and scope without repeatedly recomputing launcher-owned Git/identity/ledger invariants. Binary, oversized or bundle-limit content is explicitly marked and must be inspected in the actual workspace. Bundle tampering blocks acceptance; verdicts bind the bundle content digest, not a revision filename. Bundle schema 2 additionally includes every required artifact, even when unchanged, and any declared `review_context.paths` contents/hashes. In `one_shot` mode the complete bounded packet is inlined and `shell_tool` is disabled. The reviewer judges the hash-bound snapshot and does not claim live workspace exploration. Missing required evidence produces a rejection rather than another tool turn. Interactive mode remains available when a complete packet is insufficient.
-
-Repair reviews use `repair_review`: previous verdict/findings, source evidence hash and artifact deltas. First review or a changed rubric requires the full packet; repair review focuses on old findings and changed lines rather than re-auditing unchanged content. `artifact_refs` normalizes path/SHA-256/bytes/required/evidence revision for handoff, and `evidence_gaps` combines declared gaps, deterministic failures and bundle omissions. Delegation metrics record model/tool calls, per-call sums and reconciliation with `turn.completed`; resumed mismatches are reported, never silently re-budgeted.
-
-## 4. Status and durable reconciliation
+## 6. Status, reconciliation, amendments
 
 ```bash
-python3 <skill-directory>/supervised_delivery.py status --state-dir /absolute/persistent/state-directory
-python3 <skill-directory>/supervised_delivery.py status --state-dir /absolute/persistent/state-directory --json
+python3 <skill-directory>/supervised_delivery.py status --state-dir /absolute/state [--json]
+python3 <skill-directory>/supervised_delivery.py reconcile --state-dir /absolute/state --intent-id 2 --observation /absolute/obs.json --decision allow_retry --json
 ```
 
-After compaction, read `state.json`, `report.md`, `events.jsonl`, `contract.json` and turn evidence instead of reconstructing status from memory. `status` is read-only.
+- After compaction read `state.json`, `report.md`, `events.jsonl`, `contract.json`, turn evidence — never reconstruct from memory. `status` is read-only.
+- Unresolved intent: inspect its directory; owner observation outside the repo (`not_started`/`completed`+full `process`/`ambiguous`), then exactly one `allow_retry`/`accept_result` (exit zero after parser/identity/hash checks)/`record_failure`/`keep_stopped` (ambiguous blocks equivalent actions cross-run). No role/check starts; journaled, idempotent; conflicting observations fail.
+- Budget exhaustion → `blocked_budget` (exit 5). Raise only existing budgets; validate with a separate empty state; `amend-budgets` with that digest. Increases only; no role/check/product write; wall deadline never shortened; journal replay idempotent.
+- `doctor --state-dir DIR [--json]` (read-only): launcher path/version/commit/dirty state, manifest agreement, canonical roles, saved/current build transitions; same-version build change fails closed, version transition is logged.
+- Controller `done=true` on a non-final checkpoint → typed `invalid_controller_decision`. After inspection, `retry-controller-decision --state-dir DIR --intent-id ID [--json]` clears only that decision; no role/check runs, no budget changes.
 
-For an unresolved intent, inspect its durable directory and create an owner observation outside the repository. Example for a proven unstarted call:
+## 7. Schema 1 migration
 
-```json
-{"observed_outcome":"not_started"}
-```
+Completed schema 1 state stays readable via `status`; unfinished runs stop with `migration_required`. Validate a schema 2 contract with a separate empty state, then `migrate` with that digest. Migration preserves evidence/unresolved actions, recovers legacy usage from hash-bound records (unrecoverable stays unknown, §2), and establishes a non-content secret baseline (v1 predating secret edits are undetectable retrospectively). It never repeats an unresolved action or reverse-applies.
 
-Then authorize exactly one retry:
+## 8. Boundaries
 
-```bash
-python3 <skill-directory>/supervised_delivery.py reconcile \
-  --state-dir /absolute/persistent/state-directory --intent-id 2 \
-  --observation /absolute/path/observation.json --decision allow_retry --json
-```
+- Never push, deploy, migrate production, upload, install packages, or mutate original-worktree Git. Exact authorization covers one declared action. Any further external effect needs an owner decision first.
+- Tool boundaries (launcher flags/profiles + snapshots): Kimi controller/reviewer `Read,Grep,Glob`, Kimi executor `Read,Grep,Glob,Edit,Write,Bash` in the isolated copy; Codex reviewer `read-only`/executor `workspace-write`, network off; Pi allowlists (`read,grep,find,ls`; executor adds `bash,edit,write`; one-shot none) with `--no-mcp`.
+- Pi has no built-in OS filesystem sandbox: tool allowlist + launcher snapshots are its boundary. Every CLI still executes local code via allowed tools. Credentials/secret-bearing sources need an owner-approved external OS sandbox (run the whole launcher inside it for hostile workloads). Redaction is defense in depth. The launcher installs nothing.
+- Runtime: stdlib-only Python 3.9–3.13, macOS/Linux, POSIX `flock`/process groups. CI: Python 3.9–3.13 on Ubuntu/macOS; each declared combination needs actual CI evidence.
 
-For a completed result, observation contains `observed_outcome:"completed"` and the complete `process` object with the intent's argv, cwd, exit code, relative log paths and actual log hashes. Use `accept_result` only for exit zero after parser, semantic, identity and hash verification succeeds. Use `record_failure` for a nonzero known result. `failed` observations accept `record_failure` or `keep_stopped`.
+## 9. Post-approval session summary and self-improvement
 
-For an ambiguous outcome:
+Run this procedure in the outer operator session right after `run` exits 0 (`status=completed`, i.e. after controller `done=true` approval and accepted-only apply). It adds no launcher model call, gate or counter.
 
-```json
-{"observed_outcome":"ambiguous"}
-```
-
-Use `keep_stopped`; it leaves the run stopped and blocks an equivalent action from another state directory. Reconciliation starts no role/check, writes a journal before applying the decision, and is idempotent across repeated commands and interruption. A conflicting observation fails. Resume only after a safe `accept_result`, `record_failure` or `allow_retry` decision.
-
-### Budget amendment without repeating completed roles
-
-Token/cost exhaustion creates `blocked_budget` and exit 5. To raise only existing budgets, edit the contract, validate its exact new bytes with a separate **empty** validation state, then supply that digest to the journaled amendment command:
-
-```bash
-python3 <skill-directory>/supervised_delivery.py validate /absolute/path/contract-more-budget.json \
-  --state-dir /absolute/path/empty/amendment-validation-state --json
-python3 <skill-directory>/supervised_delivery.py amend-budgets /absolute/path/contract-more-budget.json \
-  --state-dir /absolute/path/existing-delivery-state \
-  --confirm-contract-sha256 <digest-from-that-validate> --json
-```
-
-Amendment permits increases only; adding/removing budget fields or changing task, roles, writes, checks, actions or any other non-budget field is rejected. It verifies original/workspace/Git/evidence state and unresolved intents, performs no role/check and writes no product file. `wall_seconds` can extend but never shorten the saved deadline. Journal replay is idempotent across interruption, including a crash between state and contract writes. A legacy 0.2.7 run whose last failure is token/cost exhaustion is eligible. Unreviewed old evidence receives a bundled evidence revision without another executor call; existing old reviewer verdicts are not rebound to a new bundle.
-
-Resume afterwards with the amended contract and existing state. A hard mid-turn token stop is not claimed; a future CLI capability probe would require separate authorization.
-
-### Build doctor and invalid controller decisions
-
-`doctor --state-dir DIR [--json]` is read-only: it reports launcher path/version/commit/dirty state, manifest agreement, canonical roles and saved/current build transitions. A same-version build change fails closed; a version transition is logged. Use it when a launcher might have changed between validation and resume.
-
-A controller `done=true` on a non-final checkpoint becomes typed `invalid_controller_decision` with a diagnostic separate from accepted attempts. After inspecting it, the owner may call `retry-controller-decision --state-dir DIR --intent-id ID [--json]`; this starts no role/check and clears only the invalid pending decision. Turn budgets are unchanged; if exhausted, raise them through the same `amend-budgets` flow rather than repeating executor or reviewer.
-
-## 5. Schema 1 migration
-
-Completed schema 1 state remains readable through `status`. An unfinished run stops with `migration_required` and cannot continue under schema 1. Prepare a complete schema 2 contract and validate it with a separate empty validation state directory; new-run `validate` intentionally rejects the nonempty saved migration state. Then explicitly migrate the saved state with the digest from that validation:
-
-```bash
-python3 <skill-directory>/supervised_delivery.py validate /absolute/path/contract-v2.json \
-  --state-dir /absolute/empty/migration-validation-state --json
-python3 <skill-directory>/supervised_delivery.py migrate /absolute/path/contract-v2.json \
-  --state-dir /absolute/persistent/state-directory \
-  --confirm-contract-sha256 <digest-from-that-validate> --json
-```
-
-Validation does not create the separate state directory. Migration preserves evidence, applied originals and unresolved actions, records backups/journal and applies new admission rules before another paid call. Available legacy usage is recovered from hash-bound Kimi session and Codex JSONL records without another provider call; unrecoverable usage remains unknown and blocks later paid calls. V1 had no secret-content metadata, so migration verifies current original/workspace/Git state and establishes a new non-content secret baseline with trusted digests; same-mode secret edits predating that baseline cannot be detected retrospectively. Migration never repeats an unresolved action or reverse-applies a product change. A v1 `validate` result identifies missing v2 decisions and a candidate digest; it is not authorization to run.
-
-## 6. Preserve boundaries
-
-The launcher performs no push, deploy, production migration, upload, package installation or original-worktree Git mutation. Exact authorization covers one declared action only. Executor instructions must stop and request an owner decision for any additional external effect.
-
-Runtime is standard-library-only Python 3.9–3.13 on macOS/Linux with POSIX `flock` and process groups. The CI matrix covers Python 3.9, 3.10, 3.11, 3.12 and 3.13 on Ubuntu/macOS; every declared combination requires actual CI evidence before readiness is claimed.
-
-Trust boundary: Kimi tool enforcement and Codex sandbox are CLI security boundaries; snapshots are tamper detection. Agent CLIs and checks execute local code. Authentication files and unusually named secret-bearing source files require an owner-approved external OS sandbox that denies generated tools access to them. Use trusted CLIs, repositories and contracts; for hostile workloads run the entire launcher inside that sandbox. Redaction is defense in depth, not primary secret isolation. The launcher does not install missing programs or dependencies.
+1. Read deterministic facts: `python3 <skill-directory>/supervised_delivery.py status --state-dir DIR --json` (`session_summary`), `<state-dir>/session-summary.json` and `report.md` (`## Session summary`, `### Corrections and rework notes`). Do not reconstruct numbers from memory.
+2. Measure outer session tokens separately: on Kimi run `~/.local/bin/kimi-tokens <outer-session-uuid>` (use the real session UUID, never guess). Report outer tokens (`kimi-tokens`, includes its subagents) and launcher role tokens (`session_summary.tokens`) as two labelled lines plus their arithmetic sum. Never mix scopes silently. If `tokens.unknown_actual_intents > 0`, state that sums exclude unknown intents and are a lower bound.
+3. Present the summary to the owner: total tokens, per-role (`tokens.by_role`: controller, executor, each `reviewer:<id>`) and per-executor/lane (`tokens.by_executor`: `executor` or `lane-0`/`lane-1`) tokens, wall time, checkpoints, accepted vs rejected attempts (`quality.accepted_attempts`/`rejected_attempts`, `rework_ratio`), injected prior-lesson IDs (`lessons_injected`).
+4. Self-reflection and review: analyze what went badly using concrete evidence (rejected corrections, reviewer findings, failed checks, executor errors, outer-session hook/config friction or owner corrections). Separate observed facts from inferred causes. For each recurring or costly defect propose a concrete fix in three buckets: skill (`SKILL.md`, `templates/*`), global configs (`AGENTS.md`/`CLAUDE.md`/CLI configs), hooks/scripts. Apply edits to those files ONLY after explicit owner approval (or when already approved in the current task); never auto-rewrite global hooks/configs after a run.
+5. Teach future runs (automatic feed-forward): persist 1–5 distilled, generalizable lessons (imperative, ≤600 chars each, no secrets/customer data/file dumps) via:
+   `python3 <skill-directory>/supervised_delivery.py lessons --text "<lesson>" [--text ...] --source-run-id <run_id> --json`
+   The launcher stores them redacted in `lessons.json` under `$XDG_STATE_HOME/supervised-delivery` (default `~/.local/state/supervised-delivery`), records one run metric row per completed `run_id` in `runs-history.json`, and automatically injects bounded recent lessons (≤12 items / ≤4000 chars) into `context.lessons` of subsequent controller turns. Lessons never override verbatim spec. Use `runs-history.json` trends (`rework_ratio`, `total_tokens` per task) and `lessons_injected` to check whether injected lessons actually reduce rework; retire or replace lessons that do not help by proposing a clean `lessons.json` edit to the owner.
+6. Preventable process incidents (e.g. reviewer/verification misses or owner-corrected misunderstandings): append one line per incident to `~/.claude/incidents.md` matching its header rules (`YYYY-MM-DD supervised-delivery: cause, owner quote «...» verbatim, consequence.` ending in the open square-bracket status tag). Never write literal examples of that tag inside `incidents.md` comments; logging an incident never authorizes editing rules/hooks by itself.

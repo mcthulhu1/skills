@@ -2,6 +2,30 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.6.0] - 2026-12-23
+
+### Verified
+
+- Passed 306 offline tests on macOS (Python 3.10, `umask 0022`) and the CI plugin-manifest step; all changed Python files parse under Python 3.9 grammar (`ast.parse(feature_version=(3, 9))`). CI matrix across Python 3.9–3.13 on Ubuntu/macOS was not executed locally.
+- Live default smoke completed and applied in one wave with zero rejections in 2m03s: Kimi `k3.2-flash` `high` controller (resumed on evaluation) → `pi-muse` `muse-ember-1.1` `max` executor → fresh Kimi `k3.2-flash` `max` reviewer (`pass`); saved session/log identities verified for all three roles. Re-run on final Author Pre-Flight templates completed in 1m39s with zero rejections (`40,379` reported tokens vs `52,864` in first run, single-run observation): controller embedded a spec-anchored 5-row pre-flight mapping table in the stage instruction.
+- Live two-lane parallel wave completed and applied with two concurrent `pi-muse` `muse-ember-1.1` `max` lanes in disjoint `writes`: lane processes overlapped 56.6s (0.16s apart start) with distinct session files, one combined review (`k3.2-flash` `max` `pass`), zero rejections, 3m36s wall.
+- Live Codex role execution is not verified end-to-end: `codex` Keychain auth fails with `--ignore-user-config` unless `cli_auth_credentials_store="auto"` is passed explicitly (flag added to all Codex argv builders, covered by offline tests), and the provider returned `usage limit ... try again at Dec 27th, 2026 5:46 AM` for `gpt-6.3-astra` on this account.
+
+### Added
+
+- Per-role CLI adapters (`kimi`, `codex`, `pi` including `pi-muse`) selectable for controller, executor and every reviewer; no role is hardcoded to one CLI. Defaults: controller Kimi `k3.2-flash` effort `high`, executor `pi-muse` `muse-ember-1.1` effort `max`, reviewer Kimi `k3.2-flash` effort `max` (Codex `gpt-6.3-astra` effort `max` alternative).
+- Parallel executor waves: `max_parallel_executors` 1 or 2 (default 2); two stages with disjoint `writes` and independent logic run concurrently in one shared isolated workspace under one check+review+evaluate cycle, lane-persistent sessions and a post-wave changed-path scope check.
+- `required_changes` rendered into the executor prompt (`REQUIRED CHANGES`, `STAGE NAME`, `ROLE` sections); controller prompts document single-stage and parallel `stages` responses, grounded pre-plan inspection, and one batched root-cause correction per rejection.
+- Author Pre-Flight and Slice-first in role prompts: pre-code mapping table (`field | spec anchor | product/case | null/missing/empty | units/rounding | error/exception | expected test`) inside stage `instruction` anchored to verbatim spec; one narrow vertical slice (~50–150 product lines as boundary guide, tests from requirement values) per stage → checks → review → accept → next slice; executor pre-edit mapping trace and reviewer mapping audit. Codex argv passes `cli_auth_credentials_store="auto"` explicitly alongside `--ignore-user-config`.
+- Post-approval session summary and self-improvement loop: `session-summary.json` + `report.md` session-summary section with per-role and per-executor-lane token totals (`usage_summary` `by_role`/`by_executor`), rework/corrections and wall time; `status --json` `session_summary`; bounded redacted cross-run lessons store (`lessons` CLI, `lessons.json`) auto-injected into controller `context.lessons` and `runs-history.json` trend tracking; SKILL.md post-approval retrospective procedure (outer tokens via `kimi-tokens` reported separately, incidents logged, config/hook/skill edits proposed as patches only with owner approval).
+- Optional per-role `timeout_seconds`; raised defaults (`controller_turns`/`executor_turns` 80, `executor_turns` 80, `reviewer_calls` 40, `check_invocations` 400, `wall_seconds` 14400; reviewer `max_calls` 10, check `max_calls` 1000).
+
+### Changed
+
+- Budgets are admission-only and non-blocking at validation: token/cost ceilings are optional, estimate/p95 breaches are warnings (`estimate_cap_exceeded`/`historical_cap_exceeded`), and unknown subscription usage without token caps no longer blocks admission. `executor_check_policy` defaults to `launcher_only`.
+- Capture/session limits raised (32 MiB stdout/stderr, 64 MiB session logs); Codex rollout lookup streams filename-matched candidates instead of loading every rollout.
+- Prompts are CLI-neutral and denser (`read-only controller`, role-labelled executor, launcher-enforced read-only reviewers); reviewer rubric caps blocking findings at 5 reachable defects with evidence, consequence and fix. Pi boundaries are documented honestly: tool allowlist plus launcher snapshots, no launcher `--agent-dir`/`HOME` override for `pi-muse`, shared Pi homes allowed while non-Pi homes stay pairwise distinct.
+
 ## [0.5.0] - 2026-12-15
 
 ### Verified

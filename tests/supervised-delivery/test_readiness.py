@@ -230,12 +230,16 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertTrue(self.amend()["idempotent"])
         self.assertEqual({role: len(self.fixture.calls(role)) for role in before}, before)
 
-    def test_validate_rejects_impossible_estimated_and_historical_forecasts(self):
+    def test_validate_warns_on_low_estimated_and_historical_forecast_caps(self):
         self.fixture.contract["budgets"]["max_total_tokens"] = 20
         self.fixture.write_contract()
         with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
-            with self.assertRaisesRegex(delivery.ContractError, "minimum estimated required chain"):
-                delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
+            result = delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
+        self.assertIs(result["valid"], True)
+        self.assertIs(result["owner_summary"]["budget_analysis"]["estimate_cap_exceeded"], True)
+        self.assertTrue(result["owner_summary"]["budget_analysis"]["warnings"])
+        self.assertEqual(result["spawned_roles"], 0)
+        self.assertEqual(self.fixture.calls("controller"), [])
         self.fresh()
         with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
             for kind, name, spec, total in (
@@ -246,9 +250,13 @@ class ReadinessFixtureTest(unittest.TestCase):
                           "action": delivery.role_action(kind, name, spec), "paid": True, "status": "completed",
                           "actual": {"total_tokens": total, "input_tokens": total - 1, "output_tokens": 1}}
                 delivery.record_usage_profile("manual-forecast-" + kind, intent)
+            self.fixture.contract["budgets"]["max_total_tokens"] = 20
             self.fixture.write_contract()
-            with self.assertRaisesRegex(delivery.ContractError, "historical p95 forecast"):
-                delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
+            result = delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
+        self.assertIs(result["valid"], True)
+        self.assertIs(result["owner_summary"]["budget_analysis"]["historical_cap_exceeded"], True)
+        self.assertTrue(result["owner_summary"]["budget_analysis"]["warnings"])
+        self.assertEqual(result["spawned_roles"], 0)
         self.assertEqual(self.fixture.calls("controller"), [])
 
     def test_budget_amendment_adds_bundle_to_unreviewed_legacy_evidence(self):
@@ -1341,7 +1349,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertEqual(summary["budgets"], self.fixture.contract["budgets"])
         self.assertEqual(summary["budget_analysis"]["enforcement"], "admission_only")
         self.assertEqual(summary["budget_analysis"]["minimum_estimated_total_tokens"], 40)
-        self.assertEqual(summary["executor_check_policy"], "run_before_launcher")
+        self.assertEqual(summary["executor_check_policy"], "launcher_only")
         self.assertEqual(summary["executor_context"]["paths"], [])
         self.assertEqual(summary["authorized_external_actions"],
                          self.fixture.contract["authorized_external_actions"])
@@ -1479,12 +1487,14 @@ class ReadinessFixtureTest(unittest.TestCase):
 class ReadinessLogicTest(unittest.TestCase):
     def test_bounded_output_and_process_group_reaping(self):
         with tempfile.TemporaryDirectory() as directory:
-            command = [sys.executable, "-c", "import sys; sys.stdout.write('x' * (1024 * 1024 + 100))"]
+            command = [sys.executable, "-c", "import sys; sys.stdout.write('x' * %d)" % (delivery.MAX_CAPTURE_BYTES + 100)]
+            started = time.monotonic()
             result = delivery.run_process(command, directory, os.path.join(directory, "out"),
                                           os.path.join(directory, "err"), 5)
             self.assertEqual(result["exit_code"], 125)
             self.assertTrue(result["output_truncated"])
             self.assertLessEqual(os.path.getsize(os.path.join(directory, "out")), delivery.MAX_CAPTURE_BYTES)
+            self.assertLess(time.monotonic() - started, 20)
             child_script = ("import subprocess,sys,time; child=subprocess.Popen([sys.executable,'-c',"
                             "'import time; time.sleep(30)']); print(child.pid, flush=True); time.sleep(30)")
             result = delivery.run_process([sys.executable, "-c", child_script], directory,

@@ -1,7 +1,9 @@
 """Local deterministic CLI doubles for supervised-delivery tests. No model calls."""
+import fcntl
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -15,17 +17,44 @@ ARGS = sys.argv[2:]
 LOG_DIR = pathlib.Path(os.environ["FAKE_LOG_DIR"])
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 COUNT_FILE = LOG_DIR / (ROLE + ".count")
-COUNT = int(COUNT_FILE.read_text()) + 1 if COUNT_FILE.exists() else 1
-COUNT_FILE.write_text(str(COUNT))
-with (LOG_DIR / (ROLE + ".jsonl")).open("a") as stream:
-    stream.write(json.dumps({"count": COUNT, "pid": os.getpid(), "argv": ARGS}) + "\n")
+_lock_stream = (LOG_DIR / (ROLE + ".count.lock")).open("a+")
+try:
+    fcntl.flock(_lock_stream.fileno(), fcntl.LOCK_EX)
+    _existing = COUNT_FILE.read_text().strip() if COUNT_FILE.exists() else ""
+    COUNT = int(_existing) + 1 if _existing else 1
+    COUNT_FILE.write_text(str(COUNT))
+    with (LOG_DIR / (ROLE + ".jsonl")).open("a") as stream:
+        stream.write(json.dumps({"count": COUNT, "pid": os.getpid(), "argv": ARGS}) + "\n")
+finally:
+    fcntl.flock(_lock_stream.fileno(), fcntl.LOCK_UN)
+    _lock_stream.close()
+
+
+def _adapter():
+    if "--mode" in ARGS:
+        idx = ARGS.index("--mode")
+        if idx + 1 < len(ARGS) and ARGS[idx + 1] == "json":
+            return "pi"
+    if "--output-format" in ARGS:
+        return "kimi"
+    return "codex"
+
+
+ADAPTER = _adapter()
+
+
+def arg_after(flag, default=None):
+    if flag in ARGS:
+        idx = ARGS.index(flag)
+        if idx + 1 < len(ARGS):
+            return ARGS[idx + 1]
+    return default
 
 CONTROLLER_ID = "01KCONTROLLER000000000000001"
 EXECUTOR_ID = "abcdefab-cdef-4abc-8def-abcdefabcdef"
 
 
-def prompt():
-    text = ARGS[ARGS.index("-p") + 1]
+def resolve_prompt_text(text):
     marker = "prompt from the saved file "
     if text.startswith("Read the complete") and marker in text:
         path = text.split(marker, 1)[1].split(" before acting.", 1)[0]
@@ -33,9 +62,246 @@ def prompt():
     return text
 
 
+def prompt(text=None):
+    if text is None:
+        text = ARGS[ARGS.index("-p") + 1]
+    return resolve_prompt_text(text)
+
+
+def pi_prompt_text():
+    if "--" in ARGS:
+        idx = ARGS.index("--")
+        raw = ARGS[idx + 1] if idx + 1 < len(ARGS) else ""
+    else:
+        raw = ARGS[-1] if ARGS else ""
+    return resolve_prompt_text(raw)
+
+
 def state_directory(text):
     marker = "STATE DIRECTORY (read the evidence and logs here):\n"
     return pathlib.Path(text.split(marker, 1)[1].splitlines()[0])
+
+
+def controller_decision(text):
+    if "CURRENT PHASE: plan" in text:
+        if os.environ.get("FAKE_PARALLEL_STAGES_JSON"):
+            return {"action": "execute", "final": True,
+                    "stages": json.loads(os.environ["FAKE_PARALLEL_STAGES_JSON"])}
+        first_intermediate = os.environ.get("FAKE_TWO_STAGE") == "1" and COUNT == 1
+        if os.environ.get("FAKE_NEEDS_OWNER_PLAN") == "1":
+            return {"action": "needs_authorization", "required_action": "Make the exact named paid provider call once."}
+        decision = {"action": "execute", "checkpoint": "write-result",
+                "instruction": "Write exactly the required content to result.txt and no other path.",
+                "final": not first_intermediate,
+                "checks": ["directory"] if os.environ.get("FAKE_EMPTY_DIR") == "1" else
+                (["content", "generate"] if os.environ.get("FAKE_TWO_CHECKS") == "1" else ["content"]),
+                "artifacts": [] if first_intermediate or os.environ.get("FAKE_EMPTY_DIR") == "1"
+                or os.environ.get("FAKE_DELETE_RESULT") == "1" else
+                (["generated/result.txt"] if os.environ.get("FAKE_NESTED") == "1" else
+                 (["result.txt", "second.txt"] if os.environ.get("FAKE_TWO_FILES") == "1" else ["result.txt"]))}
+        if os.environ.get("FAKE_REQUIRED_CHANGES") == "1":
+            decision["required_changes"] = [{"path": "result.txt", "must_change": True,
+                                             "required_strings": ["beta"], "forbidden_strings": ["alpha"]}]
+        if os.environ.get("FAKE_MUST_CHANGE_ONLY") == "1":
+            decision["required_changes"] = [{"path": "result.txt", "must_change": True}]
+        return decision
+    state = json.loads((state_directory(text) / "state.json").read_text())
+    evidence = json.loads((state_directory(text) / state["current_evidence"]).read_text())
+    if os.environ.get("FAKE_NEEDS_OWNER") == "1":
+        return {"action": "needs_authorization", "required_action": "Deploy the exact reviewed artifact to the named staging target."}
+    if evidence["deterministic_ok"]:
+        current = state["checkpoints"][-1]
+        done = True if os.environ.get("FAKE_CONTROLLER_DONE_NONFINAL") == "1" else current["final"]
+        return {"action": "accept", "done": done}
+    if os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1":
+        return {"action": "fail", "reason": "Unsupported avoidance with zero mandatory diff; do not resume this executor."}
+    return {"action": "reject",
+            "correction": "Read checkpoints evidence and its logs. Make the mandatory edit, remove the reported failure, and rerun the check."}
+
+
+def _label_line(text, label):
+    if label in text:
+        return text.split(label, 1)[1].splitlines()[0].strip()
+    return ""
+
+
+def make_reviewer_verdict(text):
+    try:
+        checkpoint = int(_label_line(text, "Checkpoint number: "))
+    except ValueError:
+        checkpoint = 0
+    try:
+        attempt = int(_label_line(text, "Attempt: "))
+    except ValueError:
+        attempt = 0
+    evidence_hash = _label_line(text, "Evidence SHA-256: ")
+    evidence_path_text = _label_line(text, "Evidence JSON: ")
+    if os.environ.get("FAKE_REVIEWER_TAMPER_INPUT") == "1" and evidence_path_text:
+        evidence_path = pathlib.Path(evidence_path_text)
+        changed = json.loads(evidence_path.read_text())
+        changed["checks"][0]["exit_code"] = 1
+        evidence_path.write_text(json.dumps(changed))
+    if os.environ.get("FAKE_REVIEWER_BUNDLE_WRITE") == "1":
+        bundle_path = pathlib.Path(_label_line(text, "Review bundle: "))
+        bundle = json.loads(bundle_path.read_text())
+        bundle["tree_sha256"] = "tampered-bundle"
+        bundle_path.write_text(json.dumps(bundle))
+    if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1" or os.environ.get("FAKE_REVIEWER_EVIDENCE_WRITE") == "1":
+        state_dir = pathlib.Path(_label_line(text, "Run state directory: "))
+        if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1":
+            original = json.loads(state_dir.joinpath("contract.json").read_text())["repository"]
+            pathlib.Path(original, "reviewer-original.txt").write_text("rejected\n")
+        else:
+            pathlib.Path(evidence_path_text).write_text("{}\n")
+    rejected = os.environ.get("FAKE_REVIEWER_FAIL_ONCE") == "1" and COUNT == 1
+    rejected = rejected or os.environ.get("FAKE_REVIEWER_MODE") == "reject-zero"
+    summary = "actual evidence rejected" if rejected else "actual diff and evidence satisfy the requirement"
+    if os.environ.get("FAKE_REVIEWER_BEARER") == "1":
+        summary = "Bearer synthetic-marker"
+    if os.environ.get("FAKE_EMPTY_DIR") == "1":
+        reference = "check:directory"
+    else:
+        reference = "check:content"
+        if evidence_path_text:
+            try:
+                ev = json.loads(pathlib.Path(evidence_path_text).read_text())
+                checks = ev.get("checks") or []
+                if checks and checks[0].get("id"):
+                    reference = "check:" + str(checks[0]["id"])
+            except Exception:
+                reference = "check:content"
+    verdict = {"checkpoint": checkpoint, "attempt": attempt, "evidence_sha256": evidence_hash,
+               "verdict": "reject" if rejected else "pass", "summary": summary,
+               "findings": ["result.txt: evidence does not satisfy the requirement"] if rejected else [],
+               "observations": [{"reference": reference,
+                                 "detail": "selected check exited zero on the reviewed tree"}]}
+    if os.environ.get("FAKE_REVIEWER_NUMERIC") == "1":
+        verdict["diagnostic"] = 123456
+    if os.environ.get("FAKE_REVIEWER_MODE") == "invalid-ref":
+        verdict["observations"][0]["reference"] = ["not", "a", "string"]
+    return verdict
+
+
+def _target_content(text):
+    m = re.search(r"CONTENT=([^\s]+)", text)
+    if m:
+        value = m.group(1).strip("`\"'").replace("\\n", "\n")
+        return value if value.endswith("\n") else value + "\n"
+    return "done\n"
+
+
+def write_lane_target(text):
+    m = re.search(r"TARGET_FILE=([^\s]+)", text)
+    if not m:
+        return False
+    target_name = m.group(1).strip("`\"',;:")
+    target = pathlib.Path(target_name)
+    if str(target.parent) not in (".", ""):
+        target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(_target_content(text))
+    return True
+
+
+def write_executor_target_default(text):
+    if os.environ.get("FAKE_EMPTY_DIR") == "1":
+        pathlib.Path("generated").mkdir(mode=int(os.environ.get("FAKE_EMPTY_DIR_MODE", "700"), 8), exist_ok=True)
+        return
+    if write_lane_target(text):
+        return
+    if os.environ.get("FAKE_NESTED") == "1":
+        pathlib.Path("generated").mkdir(mode=0o755, exist_ok=True)
+        pathlib.Path("generated", "result.txt").write_text("done\n")
+        return
+    if os.environ.get("FAKE_EXECUTOR_MODE") == "unauthorized-write":
+        pathlib.Path("forbidden.txt").write_text("not allowed\n")
+        return
+    target = pathlib.Path("result.txt")
+    if os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1":
+        pass
+    elif os.environ.get("FAKE_REQUIRED_CHANGES") == "1":
+        target.write_text("beta\n" if COUNT > 1 or os.environ.get("FAKE_START_CORRECT") == "1" else "alpha\n")
+    elif os.environ.get("FAKE_START_CORRECT") == "1":
+        target.write_text("done\n")
+    elif not target.exists() or target.read_text() != "done\n":
+        target.write_text("wrong\n" if COUNT == 1 else "done\n")
+    if os.environ.get("FAKE_TWO_FILES") == "1":
+        pathlib.Path("second.txt").write_text("done\n")
+    if os.environ.get("FAKE_EXECUTOR_MODE") == "delete-result" and target.exists():
+        target.unlink()
+
+
+def lane_sleep(sid):
+    raw = os.environ.get("FAKE_LANE_SLEEP")
+    if not raw:
+        return
+    (LOG_DIR / f"lane-start-{sid}.json").write_text(json.dumps({"t": time.time(), "session_id": sid}) + "\n")
+    time.sleep(float(raw))
+    (LOG_DIR / f"lane-end-{sid}.json").write_text(json.dumps({"t": time.time(), "session_id": sid}) + "\n")
+
+
+def write_pi_session(session_dir_text, sid_arg, provider, model, thinking, final_text):
+    mode = os.environ.get("FAKE_PI_MODE", "")
+    effective_sid = sid_arg
+    if mode == "wrong-session":
+        effective_sid = "99999999-9999-4999-8999-999999999999"
+    wrong_thinking = "low" if thinking != "low" else "high"
+    thinking_msg = wrong_thinking if mode == "wrong-effort" else thinking
+    stop_reason = "error" if mode == "error-stop" else "stop"
+    message = {"role": "assistant", "provider": provider, "model": model,
+               "thinkingLevel": thinking_msg, "stopReason": stop_reason,
+               "usage": {"input": 10, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 12},
+               "content": [{"type": "text", "text": final_text}]}
+    header = {"type": "session", "version": 3, "id": effective_sid,
+              "timestamp": "2026-12-23T00:00:00.000Z", "cwd": str(pathlib.Path.cwd())}
+    entries = [
+        {"type": "model_change", "id": "m" + uuid.uuid4().hex[:8], "provider": provider, "modelId": model},
+        {"type": "thinking_level_change", "id": "t" + uuid.uuid4().hex[:8], "thinkingLevel": thinking_msg},
+        {"type": "message", "id": "a" + uuid.uuid4().hex[:8], "message": message},
+    ]
+    session_dir = pathlib.Path(session_dir_text)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    path = session_dir / f"session_{effective_sid}.jsonl"
+    exists = path.exists() and path.stat().st_size > 0
+    with path.open("a") as stream:
+        if not exists:
+            stream.write(json.dumps(header) + "\n")
+        for entry in entries:
+            stream.write(json.dumps(entry) + "\n")
+    return effective_sid, header, message
+
+
+def run_fake_pi(final_text, sid_arg=None):
+    provider = arg_after("--provider", "opencode-go")
+    model = arg_after("--model", "muse-ember-1.1")
+    thinking = arg_after("--thinking", "max")
+    session_dir = arg_after("--session-dir", str(LOG_DIR / "pi-sessions" / ROLE))
+    sid = sid_arg or arg_after("--session-id") or str(uuid.uuid4())
+    _effective, header, message = write_pi_session(session_dir, sid, provider, model, thinking, final_text)
+    print(json.dumps(header), flush=True)
+    print(json.dumps({"type": "agent_start"}), flush=True)
+    print(json.dumps({"type": "message_end", "message": message}), flush=True)
+    print(json.dumps({"type": "agent_end", "messages": [message]}), flush=True)
+    if os.environ.get("FAKE_PI_MODE") != "no-settle":
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+    return 1 if os.environ.get("FAKE_PI_MODE") == "error-stop" else 0
+
+
+def write_kimi_session(sid, wire_model, provider, effort, alias, include_usage=True):
+    home = pathlib.Path(os.environ.get("KIMI_CODE_HOME", str(LOG_DIR / "kimi-home")))
+    session = home / "sessions" / "fixture" / ("session_" + sid)
+    wire_dir = session / "agents" / "main"
+    wire_dir.mkdir(parents=True, exist_ok=True)
+    records = [{"session_id": sid, "type": "meta", "model": wire_model, "provider": provider,
+                "effort": effort, "modelAlias": alias}]
+    if include_usage:
+        records.append({"session_id": sid, "type": "usage.record",
+                        "usage": {"inputCacheCreation": 1, "inputCacheRead": 2, "inputOther": 3, "output": 4}})
+    wire_dir.joinpath("wire.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    logs = session / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    logs.joinpath("kimi-code.log").write_text(
+        "2026-12-23T00:00:00.000Z INFO  llm config  turnStep=0.1 "
+        f"provider={provider} model={wire_model} modelAlias={alias} thinkingEffort={effort}\n")
 
 
 def rollout_usage():
@@ -61,7 +327,11 @@ def codex_usage():
     return {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}
 
 
-if ROLE == "controller":
+if ROLE == "controller" and ADAPTER == "pi":
+    text = pi_prompt_text()
+    decision = controller_decision(text)
+    sys.exit(run_fake_pi(json.dumps(decision)))
+elif ROLE == "controller":
     text = prompt()
     if os.environ.get("FAKE_CONTROLLER_CONFIG_ERROR") == "1":
         print(json.dumps({"role": "meta", "type": "system.version", "version": "fixture"}))
@@ -83,39 +353,7 @@ if ROLE == "controller":
     if os.environ.get("FAKE_CONTROLLER_ACCEPTANCE_FRESH") == "1":
         assert "-S" not in ARGS
         assert "--agent-file" in ARGS
-    if "CURRENT PHASE: plan" in text:
-        first_intermediate = os.environ.get("FAKE_TWO_STAGE") == "1" and COUNT == 1
-        if os.environ.get("FAKE_NEEDS_OWNER_PLAN") == "1":
-            decision = {"action": "needs_authorization", "required_action": "Make the exact named paid provider call once."}
-        else:
-            decision = {"action": "execute", "checkpoint": "write-result",
-                    "instruction": "Write exactly the required content to result.txt and no other path.",
-                    "final": not first_intermediate,
-                    "checks": ["directory"] if os.environ.get("FAKE_EMPTY_DIR") == "1" else
-                    (["content", "generate"] if os.environ.get("FAKE_TWO_CHECKS") == "1" else ["content"]),
-                    "artifacts": [] if first_intermediate or os.environ.get("FAKE_EMPTY_DIR") == "1"
-                    or os.environ.get("FAKE_DELETE_RESULT") == "1" else
-                    (["generated/result.txt"] if os.environ.get("FAKE_NESTED") == "1" else
-                     (["result.txt", "second.txt"] if os.environ.get("FAKE_TWO_FILES") == "1" else ["result.txt"]))}
-            if os.environ.get("FAKE_REQUIRED_CHANGES") == "1":
-                decision["required_changes"] = [{"path": "result.txt", "must_change": True,
-                                                 "required_strings": ["beta"], "forbidden_strings": ["alpha"]}]
-            if os.environ.get("FAKE_MUST_CHANGE_ONLY") == "1":
-                decision["required_changes"] = [{"path": "result.txt", "must_change": True}]
-    else:
-        state = json.loads((state_directory(text) / "state.json").read_text())
-        evidence = json.loads((state_directory(text) / state["current_evidence"]).read_text())
-        if os.environ.get("FAKE_NEEDS_OWNER") == "1":
-            decision = {"action": "needs_authorization", "required_action": "Deploy the exact reviewed artifact to the named staging target."}
-        elif evidence["deterministic_ok"]:
-            current = state["checkpoints"][-1]
-            done = True if os.environ.get("FAKE_CONTROLLER_DONE_NONFINAL") == "1" else current["final"]
-            decision = {"action": "accept", "done": done}
-        elif os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1":
-            decision = {"action": "fail", "reason": "Unsupported avoidance with zero mandatory diff; do not resume this executor."}
-        else:
-            decision = {"action": "reject",
-                        "correction": "Read checkpoints evidence and its logs. Make the mandatory edit, remove the reported failure, and rerun the check."}
+    decision = controller_decision(text)
     print(json.dumps({"role": "assistant", "content": json.dumps(decision)}))
     print(json.dumps({"type": "session.resume_hint", "session_id": CONTROLLER_ID}))
     session = pathlib.Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "fixture" / ("session_" + CONTROLLER_ID)
@@ -134,6 +372,38 @@ if ROLE == "controller":
     logs.joinpath("kimi-code.log").write_text(
         "2026-12-15T00:00:00.000Z INFO  llm config  turnStep=0.1 "
         f"provider=moonshot model={records[0]['model']} modelAlias={model} thinkingEffort=high\n")
+elif ROLE == "executor" and ADAPTER == "pi":
+    text = pi_prompt_text()
+    sid_arg = arg_after("--session-id") or str(uuid.uuid4())
+    lane_sleep(sid_arg)
+    write_executor_target_default(text)
+    if os.environ.get("FAKE_GIT_WRITE_PATH"):
+        target = pathlib.Path(os.environ["FAKE_GIT_WRITE_PATH"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("rejected Git metadata write\n")
+    failed = os.environ.get("FAKE_EXECUTOR_MODE") == "cli-error" and COUNT == 1
+    code = run_fake_pi("stage finished", sid_arg=sid_arg)
+    sys.exit(1 if failed else code)
+elif ROLE == "executor" and ADAPTER == "kimi":
+    text = prompt()
+    sid = os.environ.get("FAKE_KIMI_EXECUTOR_SESSION", "01KFAKEEXECUTORSESSION0001")
+    if os.environ.get("FAKE_EXECUTOR_MODE") == "changed-session" and COUNT > 1:
+        sid = "01KFAKEEXECUTORSESSION0002"
+    lane_sleep(sid)
+    write_executor_target_default(text)
+    if os.environ.get("FAKE_GIT_WRITE_PATH"):
+        target = pathlib.Path(os.environ["FAKE_GIT_WRITE_PATH"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("rejected Git metadata write\n")
+    wire_model = os.environ.get("FAKE_KIMI_EXECUTOR_MODEL", "k3.2-flash")
+    provider = os.environ.get("FAKE_KIMI_EXECUTOR_PROVIDER", "openai")
+    effort = os.environ.get("FAKE_KIMI_EXECUTOR_EFFORT", "max")
+    alias = arg_after("--model", wire_model)
+    write_kimi_session(sid, wire_model, provider, effort, alias,
+                       include_usage=os.environ.get("FAKE_EXECUTOR_MODE") != "missing-usage")
+    print(json.dumps({"role": "assistant", "content": "stage finished"}))
+    print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
+    sys.exit(1 if os.environ.get("FAKE_EXECUTOR_MODE") == "cli-error" and COUNT == 1 else 0)
 elif ROLE == "executor":
     resumed = COUNT > 1
     if resumed:
@@ -226,46 +496,45 @@ elif ROLE == "executor":
         if rollout_mode == "ambiguous":
             rollout.joinpath("rollout-2026-12-11T00-00-01-" + session + ".jsonl").write_text(identity)
     sys.exit(1 if failed or mode == "nonzero-completed" else 0)
+elif ROLE == "reviewer" and ADAPTER == "pi":
+    text = pi_prompt_text()
+    verdict = make_reviewer_verdict(text)
+    mode = os.environ.get("FAKE_REVIEWER_MODE")
+    if mode == "invalid-object":
+        final_text = "{}"
+    elif mode == "empty":
+        final_text = ""
+    else:
+        final_text = json.dumps(verdict)
+    code = run_fake_pi(final_text)
+    if os.environ.get("FAKE_REVIEWER_FAIL_ONCE") == "1" and COUNT == 1:
+        code = 1
+    sys.exit(code)
+elif ROLE == "reviewer" and ADAPTER == "kimi":
+    text = prompt()
+    verdict = make_reviewer_verdict(text)
+    sid = "01K" + uuid.uuid4().hex[:24].upper()
+    wire_model = os.environ.get("FAKE_KIMI_REVIEWER_MODEL", "k3.2-flash")
+    provider = os.environ.get("FAKE_KIMI_REVIEWER_PROVIDER", "openai")
+    effort = os.environ.get("FAKE_KIMI_REVIEWER_EFFORT", "max")
+    alias = arg_after("--model", wire_model)
+    write_kimi_session(sid, wire_model, provider, effort, alias)
+    mode = os.environ.get("FAKE_REVIEWER_MODE")
+    if mode == "invalid-object":
+        content = "{}"
+    elif mode == "empty":
+        content = ""
+    else:
+        content = json.dumps(verdict)
+    print(json.dumps({"role": "assistant", "content": content}))
+    print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
+    sys.exit(1 if os.environ.get("FAKE_REVIEWER_FAIL_ONCE") == "1" and COUNT == 1 else 0)
 elif ROLE == "reviewer":
     assert not set(ARGS).intersection({"--resume", "-S", "--continue", "resume"}), ARGS
     text = sys.stdin.read()
     if os.environ.get("FAKE_REVIEWER_SLEEP_ONCE") == "1" and COUNT == 1:
         time.sleep(30)
-    checkpoint = int(text.split("Checkpoint number: ", 1)[1].splitlines()[0])
-    attempt = int(text.split("Attempt: ", 1)[1].splitlines()[0])
-    evidence_hash = text.split("Evidence SHA-256: ", 1)[1].splitlines()[0]
-    if os.environ.get("FAKE_REVIEWER_TAMPER_INPUT") == "1":
-        evidence_path = pathlib.Path(text.split("Evidence JSON: ", 1)[1].splitlines()[0])
-        changed = json.loads(evidence_path.read_text())
-        changed["checks"][0]["exit_code"] = 1
-        evidence_path.write_text(json.dumps(changed))
-    if os.environ.get("FAKE_REVIEWER_BUNDLE_WRITE") == "1":
-        bundle_path = pathlib.Path(text.split("Review bundle: ", 1)[1].splitlines()[0])
-        bundle = json.loads(bundle_path.read_text())
-        bundle["tree_sha256"] = "tampered-bundle"
-        bundle_path.write_text(json.dumps(bundle))
-    if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1" or os.environ.get("FAKE_REVIEWER_EVIDENCE_WRITE") == "1":
-        state_dir = pathlib.Path(text.split("Run state directory: ", 1)[1].splitlines()[0])
-        if os.environ.get("FAKE_REVIEWER_ORIGINAL_WRITE") == "1":
-            original = json.loads(state_dir.joinpath("contract.json").read_text())["repository"]
-            pathlib.Path(original, "reviewer-original.txt").write_text("rejected\n")
-        else:
-            evidence_path = pathlib.Path(text.split("Evidence JSON: ", 1)[1].splitlines()[0])
-            evidence_path.write_text("{}\n")
-    rejected = os.environ.get("FAKE_REVIEWER_FAIL_ONCE") == "1" and COUNT == 1
-    rejected = rejected or os.environ.get("FAKE_REVIEWER_MODE") == "reject-zero"
-    summary = "actual evidence rejected" if rejected else "actual diff and evidence satisfy the requirement"
-    if os.environ.get("FAKE_REVIEWER_BEARER") == "1":
-        summary = "Bearer synthetic-marker"
-    verdict = {"checkpoint": checkpoint, "attempt": attempt, "evidence_sha256": evidence_hash,
-               "verdict": "reject" if rejected else "pass", "summary": summary,
-               "findings": ["result.txt: evidence does not satisfy the requirement"] if rejected else [],
-               "observations": [{"reference": "check:directory" if os.environ.get("FAKE_EMPTY_DIR") == "1" else "check:content",
-                                 "detail": "selected check exited zero on the reviewed tree"}]}
-    if os.environ.get("FAKE_REVIEWER_NUMERIC") == "1":
-        verdict["diagnostic"] = 123456
-    if os.environ.get("FAKE_REVIEWER_MODE") == "invalid-ref":
-        verdict["observations"][0]["reference"] = ["not", "a", "string"]
+    verdict = make_reviewer_verdict(text)
     thread = "abcdefab-cdef-4abc-8def-abcdefabcdef" if os.environ.get("FAKE_REVIEWER_REUSED") == "1" else str(uuid.UUID(int=COUNT))
     print(json.dumps({"type": "thread.started", "thread_id": thread}))
     completed_usage = codex_usage()

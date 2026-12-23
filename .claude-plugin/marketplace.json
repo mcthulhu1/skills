@@ -23,7 +23,7 @@
     {
       "name": "supervised-delivery",
       "source": "./plugins/supervised-delivery",
-      "description": "Evidence-based checkpoints with a fresh Kimi controller, a resumable Codex CLI executor, mandatory diff verification, independent reviewers and recoverable state.",
+      "description": "Evidence-based checkpoints with a read-only controller, a resumable executor (up to two parallel lanes), mandatory diff verification, fresh independent reviewers and recoverable state across Kimi, Codex and Pi adapters.",
       "category": "engineering",
       "keywords": ["engineering", "supervision", "checkpoints", "code-review"]
     }

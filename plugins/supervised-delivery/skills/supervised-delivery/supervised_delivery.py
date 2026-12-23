@@ -2,6 +2,7 @@
 """Sequential, evidence-based Kimi controller and Codex CLI executor delivery runs."""
 
 import argparse
+import concurrent.futures
 import copy
 import csv
 import ctypes
@@ -27,14 +28,20 @@ import threading
 import time
 import uuid
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SCHEMA_VERSION = 2
-MAX_CAPTURE_BYTES = 1024 * 1024
+MAX_CAPTURE_BYTES = 32 * 1024 * 1024
+MAX_SESSION_BYTES = 64 * 1024 * 1024
 MAX_VERDICT_BYTES = 256 * 1024
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
 MAX_REVIEW_FILE_BYTES = 256 * 1024
 MAX_REVIEW_BUNDLE_BYTES = 2 * 1024 * 1024
 USAGE_PROFILE_SAMPLES = 20
+LESSONS_LIMIT = 100
+LESSONS_PROMPT_MAX = 12
+LESSONS_PROMPT_MAX_CHARS = 4000
+LESSON_TEXT_MAX_CHARS = 600
+RUN_HISTORY_LIMIT = 100
 GIT_TIMEOUT_SECONDS = 30
 SECRET_KEY = re.compile(r"(?:password|passwd|secret|token|api[_-]?key|credential|private[_-]?key)", re.I)
 SECRET_VALUE = re.compile(
@@ -77,6 +84,8 @@ GIT_STATE_KEYS = ("head", "branch", "index_sha256", "config_sha256", "metadata_s
 SAFE_USAGE_FIELDS = {"max_total_tokens", "max_input_tokens", "max_output_tokens", "estimated_tokens",
                      "input_tokens", "output_tokens", "total_tokens", "cached_input_tokens",
                      "uncached_input_tokens"}
+SECRET_KW_MARKERS = ("password", "passwd", "secret", "token", "key", "credential")
+SECRET_ALL_MARKERS = SECRET_KW_MARKERS + ("sk-", "bearer")
 
 
 class DeliveryError(Exception):
@@ -249,6 +258,8 @@ def check_no_secrets(value, path="contract"):
         for index, item in enumerate(value):
             check_no_secrets(item, f"{path}[{index}]")
     elif isinstance(value, str):
+        if re.fullmatch(r"cli_auth_credentials_store\s*=\s*[\"']?(?:auto|file|keyring|keychain)[\"']?", value):
+            return
         if SECRET_VALUE.search(value) or re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", value):
             raise ContractError(f"possible secret value is not accepted at {path}")
         decoder = json.JSONDecoder()
@@ -286,7 +297,87 @@ def secret_file_path(path):
         or "credential" in name or "private_key" in name
 
 
-def validate_command(command, label, reviewer=False, agent=True):
+ADAPTER_EFFORTS = {
+    "kimi": ("low", "high", "max"),
+    "codex": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+}
+SUPPORTED_ADAPTERS = ("kimi", "codex", "pi")
+
+
+def _role_base_word(role):
+    if not role:
+        return ""
+    words = [word for word in re.split(r"[^A-Za-z0-9]+", str(role)) if word]
+    return words[0].casefold() if words else ""
+
+
+def _cli_from_executable(executable):
+    if executable == "kimi":
+        return "kimi"
+    if executable == "codex":
+        return "codex"
+    if executable in ("pi", "pi-muse"):
+        return "pi"
+    return None
+
+
+def role_cli(spec, role=None):
+    if not isinstance(spec, dict):
+        raise ContractError("unsupported CLI adapter: role spec must be an object; supported adapters are kimi, codex and pi")
+    explicit = spec.get("cli")
+    if explicit is not None:
+        if explicit not in SUPPORTED_ADAPTERS:
+            raise ContractError(f"unsupported CLI adapter {explicit!r}: supported adapters are kimi, codex and pi")
+        return explicit
+    command = spec.get("command")
+    if isinstance(command, list) and command and isinstance(command[0], str):
+        inferred = _cli_from_executable(os.path.basename(command[0]).lower())
+        if inferred is not None:
+            return inferred
+    if offline_fake_enabled():
+        return "kimi" if _role_base_word(role) == "controller" else "codex"
+    raise ContractError(
+        f"unsupported CLI for role {role!r}: supported adapters are kimi, codex and pi (pi-muse uses the pi adapter); "
+        "set cli or use a kimi/codex/pi/pi-muse base command")
+
+
+def is_pi_muse(spec):
+    if not isinstance(spec, dict):
+        return False
+    command = spec.get("command")
+    if not isinstance(command, list) or not command or not isinstance(command[0], str):
+        return False
+    return os.path.basename(command[0]).lower() == "pi-muse"
+
+
+def _pi_model_args(spec):
+    model = spec["model"]
+    provider = spec.get("provider")
+    if provider:
+        bare = model[len(provider) + 1:] if model.startswith(provider + "/") else model
+        return ["--provider", provider, "--model", bare]
+    return ["--model", model]
+
+
+def _pi_bare_model(spec):
+    model = spec.get("model", "")
+    provider = spec.get("provider")
+    if provider and isinstance(model, str) and model.startswith(provider + "/"):
+        return model[len(provider) + 1:]
+    return model
+
+
+def _pi_common_flags(spec):
+    flags = ["--mode", "json", "--print"]
+    if not is_pi_muse(spec):
+        flags += ["--agent-dir", spec["home"]]
+    flags += _pi_model_args(spec)
+    flags += ["--thinking", spec["effort"]]
+    return flags
+
+
+def validate_command(command, label, reviewer=False, agent=True, cli=None):
     if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
         raise ContractError(f"{label}.command must be a non-empty array of non-empty strings")
     if any(x.startswith("-") for x in command[:1]):
@@ -302,13 +393,32 @@ def validate_command(command, label, reviewer=False, agent=True):
     if overlap:
         raise ContractError(f"{label}.command must not fix launcher/session flags or unsafe flags: {sorted(overlap)}")
     executable = os.path.basename(command[0]).lower()
-    if not offline_fake_enabled() and ((label == "controller" and executable != "kimi")
-                                      or (label != "controller" and executable != "codex")):
-        raise ContractError(f"{label} is unsupported: use Kimi for the controller and Codex for executor/reviewer roles")
-    if executable == "codex" and command != ["codex", "exec"]:
-        raise ContractError(f"{label}.command must contain only the base codex exec command")
-    if label == "controller" and executable == "kimi" and command != ["kimi"]:
-        raise ContractError("controller.command must contain only the base kimi command")
+    if cli is not None:
+        if cli not in SUPPORTED_ADAPTERS:
+            raise ContractError(f"unsupported CLI adapter {cli!r}: supported adapters are kimi, codex and pi")
+        adapter = cli
+    else:
+        adapter = _cli_from_executable(executable)
+        if adapter is None:
+            if offline_fake_enabled():
+                adapter = "kimi" if _role_base_word(label) == "controller" else "codex"
+            else:
+                raise ContractError(
+                    f"{label} is unsupported: supported adapters are kimi, codex and pi "
+                    "(pi-muse uses the pi adapter); use a kimi, codex or pi/pi-muse base command")
+    known_executable = _cli_from_executable(executable) is not None
+    if not offline_fake_enabled() or known_executable:
+        if adapter == "kimi":
+            if executable != "kimi" or len(command) != 1:
+                raise ContractError(f"{label}.command must contain only the base kimi command")
+        elif adapter == "codex":
+            if executable != "codex" or command[1:] != ["exec"]:
+                raise ContractError(f"{label}.command must contain only the base codex exec command")
+        elif adapter == "pi":
+            if executable not in ("pi", "pi-muse") or len(command) != 1:
+                raise ContractError(
+                    f"{label} is unsupported: use a pi or pi-muse base command for the pi adapter "
+                    "(supported adapters are kimi, codex and pi)")
 
 
 def role_action(kind, name, spec):
@@ -368,7 +478,9 @@ def validate_home_boundaries(homes, repository, state_dir):
 
 
 def validate_role(spec, label, reviewer=False):
-    validate_command(spec.get("command"), label, reviewer=reviewer)
+    validate_command(spec.get("command"), label, reviewer=reviewer, cli=spec.get("cli") if isinstance(spec, dict) else None)
+    cli = role_cli(spec, label)
+    spec["cli"] = cli
     if not reviewer and "review_mode" in spec:
         raise ContractError(f"{label}.review_mode is supported only for reviewers")
     if label != "controller" and "controller_acceptance_mode" in spec:
@@ -382,26 +494,30 @@ def validate_role(spec, label, reviewer=False):
         mode = spec.get("review_mode", "interactive")
         if mode not in ("interactive", "one_shot"):
             raise ContractError(f"{label}.review_mode must be interactive or one_shot")
+        if mode == "one_shot" and cli == "kimi":
+            raise ContractError(f"{label}.review_mode one_shot is supported for codex and pi adapters only, not kimi")
         spec["review_mode"] = mode
     for key in ("model", "provider"):
         if not isinstance(spec.get(key), str) or not spec[key].strip():
             raise ContractError(f"{label}.{key} must be a non-empty string")
-    if label != "controller" and spec.get("effort") not in ("low", "medium", "high", "xhigh", "max"):
-        raise ContractError(f"{label}.effort must be low, medium, high, xhigh or max")
-    if spec.get("effort") is not None and spec.get("effort") not in ("low", "medium", "high", "xhigh", "max"):
-        raise ContractError(f"{label}.effort must be low, medium, high, xhigh or max")
-    service_fields = [key for key in ("service_type", "service_vendor", "service_endpoint", "model_alias") if key in spec]
-    if label != "controller" and service_fields:
-        raise ContractError(f"{label}: Kimi service identity fields are controller-only")
-    if service_fields and len(service_fields) != 4:
+    allowed_efforts = ADAPTER_EFFORTS[cli]
+    if spec.get("effort") not in allowed_efforts:
+        raise ContractError(f"{label}.effort must be {', '.join(allowed_efforts)} for the {cli} adapter")
+    service_group = [key for key in ("service_type", "service_vendor", "service_endpoint") if key in spec]
+    service_fields = service_group + (["model_alias"] if "model_alias" in spec else [])
+    if service_fields and cli != "kimi":
+        raise ContractError(f"{label}: Kimi service identity fields are supported only for the kimi adapter")
+    if service_group and (len(service_group) != 3 or "model_alias" not in spec):
         raise ContractError("controller.service_type, service_vendor, service_endpoint and model_alias must be provided together")
-    if label == "controller" and not offline_fake_enabled() and not service_fields:
+    if label == "controller" and cli == "kimi" and not offline_fake_enabled() and len(service_fields) != 4:
         raise ContractError("real Kimi controller needs service_type, service_vendor, service_endpoint and model_alias; wire provider alone is not vendor evidence")
     for key in service_fields:
         if not isinstance(spec.get(key), str) or not spec[key].strip():
-            raise ContractError(f"controller.{key} must be a non-empty string")
+            raise ContractError(f"{label}.{key} must be a non-empty string")
     if "service_endpoint" in spec and not spec["service_endpoint"].startswith("https://"):
         raise ContractError("controller.service_endpoint must use HTTPS")
+    if "timeout_seconds" in spec and (type(spec["timeout_seconds"]) is not int or spec["timeout_seconds"] <= 0):
+        raise ContractError(f"{label}.timeout_seconds must be positive")
     role_home(spec, label)
     if type(spec.get("estimated_tokens")) is not int or spec["estimated_tokens"] <= 0:
         raise ContractError(f"{label}.estimated_tokens must be a positive integer")
@@ -494,6 +610,7 @@ def validate_contract(source, base_dir=None):
         if check["id"] in ids:
             raise ContractError(f"duplicate check id: {check['id']}")
         ids.add(check["id"])
+        check.setdefault("max_calls", 1000)
         validate_command(check.get("command"), f"check {check['id']}", agent=False)
         if not isinstance(check.get("cwd", "."), str):
             raise ContractError(f"check {check['id']}.cwd must be a string")
@@ -520,10 +637,14 @@ def validate_contract(source, base_dir=None):
         if not allowed(path, contract["allowed_writes"]):
             raise ContractError(f"artifact is not in allowed_writes: {path}")
 
-    executor_policy = contract.get("executor_check_policy", "run_before_launcher")
+    executor_policy = contract.get("executor_check_policy", "launcher_only")
     if executor_policy not in ("run_before_launcher", "launcher_only"):
         raise ContractError("executor_check_policy must be run_before_launcher or launcher_only")
     contract["executor_check_policy"] = executor_policy
+    max_parallel = contract.get("max_parallel_executors", 2)
+    if type(max_parallel) is not int or max_parallel not in (1, 2):
+        raise ContractError("max_parallel_executors must be 1 or 2")
+    contract["max_parallel_executors"] = max_parallel
     executor_context = contract.get("executor_context", {})
     if not isinstance(executor_context, dict) \
             or set(executor_context) - {"paths", "max_file_bytes", "max_total_bytes"}:
@@ -665,6 +786,7 @@ def validate_contract(source, base_dir=None):
         if folded_id in reviewer_ids:
             raise ContractError(f"duplicate reviewer id ignoring case: {reviewer['id']}")
         reviewer_ids.add(folded_id)
+        reviewer.setdefault("max_calls", 10)
         validate_role(reviewer, f"reviewer {reviewer['id']}", reviewer=True)
         homes.append(reviewer["home"])
         if not isinstance(reviewer.get("requirements"), str) or not reviewer["requirements"].strip():
@@ -673,15 +795,21 @@ def validate_contract(source, base_dir=None):
             raise ContractError("schema 2 requires every configured reviewer to pass")
         if type(reviewer.get("timeout_seconds", 600)) is not int or reviewer.get("timeout_seconds", 600) <= 0:
             raise ContractError(f"reviewer {reviewer['id']}.timeout_seconds must be positive")
-        if type(reviewer.get("max_calls", 1)) is not int or reviewer.get("max_calls", 1) <= 0:
+        if type(reviewer.get("max_calls", 10)) is not int or reviewer.get("max_calls", 10) <= 0:
             raise ContractError(f"reviewer {reviewer['id']}.max_calls must be positive")
-    validate_distinct_homes(homes)
+    all_specs = [contract["controller"], contract["executor"]] + reviewers
+    non_pi_homes = [spec["home"] for spec, label in zip(all_specs, ["controller", "executor"]
+                  + [f"reviewer {reviewer['id']}" for reviewer in reviewers])
+                  if role_cli(spec, label) != "pi"]
+    validate_distinct_homes(non_pi_homes)
 
     budgets = contract.get("budgets")
     if not isinstance(budgets, dict):
         raise ContractError("budgets must be an object")
-    for key, maximum in (("controller_turns", 1000), ("executor_turns", 1000),
-                         ("reviewer_calls", 1000), ("check_invocations", 100000), ("wall_seconds", 86400)):
+    for key, default, maximum in (("controller_turns", 80, 1000), ("executor_turns", 80, 1000),
+                                  ("reviewer_calls", 40, 1000), ("check_invocations", 400, 100000),
+                                  ("wall_seconds", 14400, 86400)):
+        budgets.setdefault(key, default)
         if type(budgets.get(key)) is not int or not 0 < budgets[key] <= maximum:
             raise ContractError(f"budgets.{key} must be an integer in 1..{maximum}")
     for key in ("max_total_tokens", "max_input_tokens", "max_output_tokens"):
@@ -808,19 +936,51 @@ def usage_statistics(action):
             "max_total_tokens": totals[-1], "last_total_tokens": samples[-1]["total_tokens"]}
 
 
+USAGE_BUCKET_TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "uncached_input_tokens",
+                           "output_tokens", "total_tokens")
+
+
+def usage_bucket():
+    bucket = {key: 0 for key in USAGE_BUCKET_TOKEN_KEYS}
+    bucket.update({"model_calls": 0, "tool_calls": 0, "intents": 0, "unknown_actual": 0})
+    return bucket
+
+
+def accumulate_usage_bucket(bucket, intent):
+    if intent.get("status") not in ("completed", "failed"):
+        return
+    actual = intent.get("actual") or {}
+    metrics = intent.get("delegation_metrics") or {}
+    bucket["intents"] += 1
+    if type(actual.get("total_tokens")) is not int:
+        bucket["unknown_actual"] += 1
+    for key in USAGE_BUCKET_TOKEN_KEYS:
+        value = actual.get(key)
+        if type(value) is int and value >= 0:
+            bucket[key] += value
+    for key in ("model_calls", "tool_calls"):
+        value = metrics.get(key)
+        if type(value) is int and value >= 0:
+            bucket[key] += value
+
+
 def usage_summary(state):
     intents = []
     totals = {key: 0 for key in ("input_tokens", "cached_input_tokens", "uncached_input_tokens",
                                  "output_tokens", "total_tokens", "model_calls", "tool_calls")}
+    by_role = {}
+    by_executor = {}
     unknown = 0
     reconciliation_mismatches = []
     for intent in state.get("intents", []):
         if not intent.get("paid"):
             continue
-        actual = intent.get("actual", {})
-        item = {"intent_id": intent.get("intent_id"), "kind": intent.get("kind"),
-                "name": intent.get("name", ""), "status": intent.get("status"),
-                "estimated": copy.deepcopy(intent.get("estimated")), "actual": copy.deepcopy(actual),
+        actual = intent.get("actual") or {}
+        kind = intent.get("kind")
+        name = intent.get("name", "")
+        item = {"intent_id": intent.get("intent_id"), "kind": kind,
+                "name": name, "status": intent.get("status"),
+                "estimated": copy.deepcopy(intent.get("estimated")), "actual": copy.deepcopy(intent.get("actual")),
                 "delegation_metrics": copy.deepcopy(intent.get("delegation_metrics"))}
         intents.append(item)
         metrics = intent.get("delegation_metrics") or {}
@@ -829,6 +989,15 @@ def usage_summary(state):
                 totals[key] += metrics[key]
         if metrics.get("reconciliation") == "differs":
             reconciliation_mismatches.append(intent.get("intent_id"))
+        role_key = kind if kind in ("controller", "executor") else f"{kind}:{name}"
+        role_bucket = by_role.setdefault(role_key, usage_bucket())
+        accumulate_usage_bucket(role_bucket, intent)
+        if kind == "executor":
+            lane = (intent.get("binding") or {}).get("lane")
+            exec_key = f"lane-{lane}" if lane is not None else "executor"
+            exec_bucket = by_executor.setdefault(exec_key, usage_bucket())
+            exec_bucket["lane"] = lane
+            accumulate_usage_bucket(exec_bucket, intent)
         if intent.get("status") not in ("completed", "failed"):
             continue
         if type(actual.get("total_tokens")) is not int:
@@ -837,9 +1006,190 @@ def usage_summary(state):
             value = actual.get(key)
             if type(value) is int and value >= 0:
                 totals[key] += value
-    return {"intents": intents, "actual_totals": totals, "unknown_actual_intents": unknown,
+    return {"intents": intents, "actual_totals": totals, "by_role": by_role, "by_executor": by_executor,
+            "unknown_actual_intents": unknown,
             "reconciliation_mismatches": reconciliation_mismatches,
             "semantics": "raw provider usage; cached input is included in input and total tokens"}
+
+
+def session_summary(state, task=None):
+    usage = usage_summary(state)
+    totals = usage["actual_totals"]
+    accepted = rejected = 0
+    corrections = []
+    checkpoints = state.get("checkpoints", [])
+    for checkpoint in checkpoints:
+        for attempt in checkpoint.get("attempts", []):
+            decision = attempt.get("decision")
+            if decision == "accepted":
+                accepted += 1
+            elif decision == "rejected":
+                rejected += 1
+            note = attempt.get("correction")
+            if isinstance(note, str) and note.strip():
+                compact_note = " ".join(redact_text(note).split())
+                corrections.append({"checkpoint": checkpoint.get("number"),
+                                    "attempt": attempt.get("number"), "decision": decision,
+                                    "correction": compact_note[:4000]})
+    wall_seconds = None
+    try:
+        created = datetime.datetime.fromisoformat(state["created_at"])
+        updated = datetime.datetime.fromisoformat(state.get("completed_at") or state["updated_at"])
+        wall_seconds = round(max(0.0, (updated - created).total_seconds()), 3)
+    except (KeyError, TypeError, ValueError):
+        pass
+    decided = accepted + rejected
+    summary = {
+        "schema_version": 1,
+        "run_id": state.get("run_id"),
+        "status": state.get("status"),
+        "phase": state.get("phase"),
+        "wall_seconds": wall_seconds,
+        "tokens": {
+            "total": totals["total_tokens"], "input": totals["input_tokens"],
+            "cached_input": totals["cached_input_tokens"], "uncached_input": totals["uncached_input_tokens"],
+            "output": totals["output_tokens"], "model_calls": totals["model_calls"],
+            "tool_calls": totals["tool_calls"],
+            "unknown_actual_intents": usage["unknown_actual_intents"],
+            "by_role": usage["by_role"], "by_executor": usage["by_executor"],
+            "semantics": usage["semantics"],
+        },
+        "quality": {
+            "checkpoints_total": len(checkpoints),
+            "accepted_attempts": accepted,
+            "rejected_attempts": rejected,
+            "rework_ratio": (round(rejected / decided, 4) if decided else None),
+            "corrections": corrections,
+        },
+        "lessons_injected": list(state.get("lessons_injected", [])),
+        "scope_note": "tokens cover launcher-paid role intents only; outer operator session tokens are measured "
+                      "separately (e.g. kimi-tokens) and never summed here",
+    }
+    if task is not None:
+        summary["task"] = task
+    return summary
+
+
+def persistent_memory_enabled():
+    return not (offline_fake_enabled() and not os.environ.get("XDG_STATE_HOME"))
+
+
+def lessons_path():
+    return os.path.join(user_state_root(create=True), "lessons.json")
+
+
+def run_history_path():
+    return os.path.join(user_state_root(create=True), "runs-history.json")
+
+
+def load_lessons():
+    path = os.path.join(user_state_root(), "lessons.json")
+    if not os.path.isfile(path):
+        return {"version": 1, "lessons": []}
+    if os.path.getsize(path) > MAX_EVIDENCE_BYTES:
+        raise DeliveryError("lessons store exceeds its size limit")
+    value = load_json(path)
+    if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("lessons"), list) \
+            or any(not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                   or not isinstance(item.get("text"), str) for item in value["lessons"]):
+        raise DeliveryError("lessons store has an invalid structure")
+    return value
+
+
+def normalize_lesson_input(item):
+    if isinstance(item, str):
+        raw_text, tags = item, []
+    elif isinstance(item, dict):
+        raw_text, tags = item.get("text"), item.get("tags", [])
+    else:
+        raise ContractError("each lesson must be a string or an object with text and optional tags")
+    if not isinstance(raw_text, str):
+        raise ContractError("lesson text must be a string")
+    text = " ".join(redact_text(raw_text).split())
+    if not 1 <= len(text) <= LESSON_TEXT_MAX_CHARS:
+        raise ContractError(f"lesson text must be 1..{LESSON_TEXT_MAX_CHARS} characters after redaction")
+    if not isinstance(tags, list) or len(tags) > 5 \
+            or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 40 for tag in tags):
+        raise ContractError("lesson tags must be up to 5 non-empty strings of at most 40 characters")
+    return text, list(dict.fromkeys(tag.strip() for tag in tags))
+
+
+def add_lessons(items, source_run_id=None):
+    if not isinstance(items, list) or not 1 <= len(items) <= 8:
+        raise ContractError("add 1..8 lessons per call")
+    normalized = [normalize_lesson_input(item) for item in items]
+    if source_run_id is not None and (not isinstance(source_run_id, str) or not source_run_id.strip()):
+        raise ContractError("source_run_id must be a non-empty string")
+    path = lessons_path()
+    with FileLock(path + ".lock"):
+        data = load_lessons()
+        lessons = list(data["lessons"])
+        changed = []
+        for text, tags in normalized:
+            existing = next((item for item in lessons if item["text"].casefold() == text.casefold()), None)
+            if existing is not None:
+                merged_tags = list(dict.fromkeys(list(existing.get("tags", [])) + tags))[:5]
+                existing["tags"] = merged_tags
+                if source_run_id:
+                    existing["source_run_id"] = source_run_id
+                changed.append(existing)
+            else:
+                entry = {"id": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
+                         "text": text, "tags": tags, "source_run_id": source_run_id,
+                         "created_at": utcnow()}
+                lessons.append(entry)
+                changed.append(entry)
+        lessons = lessons[-LESSONS_LIMIT:]
+        atomic_json(path, {"version": 1, "lessons": lessons})
+        return changed
+
+
+def lessons_for_prompt(limit=LESSONS_PROMPT_MAX, max_chars=LESSONS_PROMPT_MAX_CHARS):
+    if not persistent_memory_enabled():
+        return []
+    try:
+        lessons = load_lessons()["lessons"]
+    except (DeliveryError, OSError):
+        return []
+    selected = []
+    total_chars = 0
+    for item in reversed(lessons[-limit:]):
+        if total_chars + len(item["text"]) > max_chars:
+            break
+        selected.insert(0, {"id": item["id"], "text": item["text"]})
+        total_chars += len(item["text"])
+    return selected
+
+
+def record_run_history(summary, source_repository):
+    if not persistent_memory_enabled():
+        return False
+    path = run_history_path()
+    with FileLock(path + ".lock"):
+        runs = []
+        if os.path.isfile(path):
+            if os.path.getsize(path) > MAX_EVIDENCE_BYTES:
+                raise DeliveryError("run history exceeds its size limit")
+            value = load_json(path)
+            if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("runs"), list):
+                raise DeliveryError("run history has an invalid structure")
+            runs = list(value["runs"])
+        run_id = summary.get("run_id")
+        if any(item.get("run_id") == run_id for item in runs if isinstance(item, dict)):
+            return False
+        tokens = summary["tokens"]
+        quality = summary["quality"]
+        runs.append({
+            "run_id": run_id, "recorded_at": utcnow(), "repository": source_repository,
+            "status": summary.get("status"), "wall_seconds": summary.get("wall_seconds"),
+            "total_tokens": tokens["total"], "unknown_actual_intents": tokens["unknown_actual_intents"],
+            "by_role_tokens": {key: bucket["total_tokens"] for key, bucket in tokens["by_role"].items()},
+            "by_executor_tokens": {key: bucket["total_tokens"] for key, bucket in tokens["by_executor"].items()},
+            "accepted_attempts": quality["accepted_attempts"], "rejected_attempts": quality["rejected_attempts"],
+            "rework_ratio": quality["rework_ratio"], "lessons_injected": list(summary.get("lessons_injected", [])),
+        })
+        atomic_json(path, {"version": 1, "runs": runs[-RUN_HISTORY_LIMIT:]})
+        return True
 
 
 def sha256_file(path, dir_fd=None):
@@ -1157,6 +1507,8 @@ def clean_environment(home=None):
         environment["KIMI_CODE_HOME"] = home
         environment["XDG_CONFIG_HOME"] = os.path.join(home, ".config")
         environment["XDG_STATE_HOME"] = os.path.join(home, ".state")
+    else:
+        environment["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
     environment["GIT_CONFIG_NOSYSTEM"] = "1"
     environment["GIT_CONFIG_GLOBAL"] = os.devnull
     environment["GIT_CONFIG_SYSTEM"] = os.devnull
@@ -1349,6 +1701,42 @@ def contains_environment_secret(text):
                for key, value in os.environ.items())
 
 
+def pattern_spans_sub(pattern, text, repl, markers=SECRET_ALL_MARKERS):
+    if len(text) <= 65536:
+        return pattern.sub(repl, text)
+    spans = []
+    position = 0
+    size = len(text)
+    while position < size:
+        end = min(size, position + 32768)
+        window = text[position:end]
+        window_lower = window.lower()
+        if not any(marker in window_lower for marker in markers):
+            if end == size:
+                break
+            position += 32768 - 1024
+            continue
+        for match in pattern.finditer(window):
+            start, stop = position + match.start(), position + match.end()
+            if start < stop:
+                spans.append((start, stop))
+        if end == size:
+            break
+        position += 32768 - 1024
+    merged = []
+    for start, stop in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], stop)
+        else:
+            merged.append([start, stop])
+    parts, cursor = [], 0
+    for start, stop in merged:
+        parts.extend((text[cursor:start], repl))
+        cursor = stop
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def redact_text(text):
     text = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
                   "[REDACTED PRIVATE KEY]", text, flags=re.S)
@@ -1358,32 +1746,36 @@ def redact_text(text):
     matches = list(re.finditer(r"[\{\[]", text))
     for match in reversed(matches):
         try:
-            value, length = decoder.raw_decode(text[match.start():])
+            value, end = decoder.raw_decode(text, match.start())
         except json.JSONDecodeError:
             continue
         if isinstance(value, (dict, list)):
             redacted = redact_value(value)
             if redacted != value:
                 replacement = json.dumps(redacted, ensure_ascii=True)
-                text = text[:match.start()] + replacement + text[match.start() + length:]
+                text = text[:match.start()] + replacement + text[end:]
     for _, start in reversed(secret_value_starts(text)):
         try:
-            value, length = json.JSONDecoder().raw_decode(text[start:])
+            value, end = json.JSONDecoder().raw_decode(text, start)
         except json.JSONDecodeError:
             text = text[:start] + "[REDACTED]"
             continue
         replacement = json.dumps("[REDACTED]") if isinstance(value, str) else "[REDACTED]"
-        text = text[:start] + replacement + text[start + length:]
+        text = text[:start] + replacement + text[end:]
     text = INCOMPLETE_SECRET.sub(lambda match: match.group(1) + "[REDACTED]", text)
     text = INCOMPLETE_UNQUOTED_SECRET.sub(lambda match: match.group(1) + "[REDACTED]", text)
-    text = INCOMPLETE_QUOTED_SECRET.sub("[REDACTED]", text)
-    return SECRET_VALUE.sub("[REDACTED]", text)
+    low = text.lower()
+    if "=" in text and any(marker in low for marker in SECRET_KW_MARKERS):
+        text = pattern_spans_sub(INCOMPLETE_QUOTED_SECRET, text, "[REDACTED]", SECRET_KW_MARKERS)
+    if any(marker in low for marker in SECRET_ALL_MARKERS):
+        text = pattern_spans_sub(SECRET_VALUE, text, "[REDACTED]")
+    return text
 
 
 def incomplete_secret_structure(text):
     for prefix_start, value_start in secret_structure_starts(text):
         try:
-            json.JSONDecoder().raw_decode(text[value_start:])
+            json.JSONDecoder().raw_decode(text, value_start)
         except json.JSONDecodeError:
             return prefix_start, value_start
     return None
@@ -2067,13 +2459,14 @@ def external_check_usage(path):
     return document.get("usage") if isinstance(document, dict) and isinstance(document.get("usage"), dict) else None
 
 
-def parse_kimi_bytes(data):
+def parse_kimi_stream(data, expect_json=True):
     events = []
     try:
-        for line in data.decode("utf-8").split("\n"):
+        text = data if isinstance(data, str) else data.decode("utf-8")
+        for line in text.split("\n"):
             if line.strip():
                 events.append(json.loads(line))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError) as exc:
         raise DeliveryError("Kimi returned malformed stream-json; see the saved stdout log") from exc
     hints = [event for event in events if isinstance(event, dict) and event.get("type") == "session.resume_hint"]
     if len(hints) != 1 or not valid_id(hints[0].get("session_id"), "kimi"):
@@ -2081,7 +2474,168 @@ def parse_kimi_bytes(data):
     assistants = [event for event in events if isinstance(event, dict) and event.get("role") == "assistant"]
     if not assistants or not isinstance(assistants[-1].get("content"), str) or assistants[-1].get("tool_calls"):
         raise DeliveryError("Kimi stream-json has no final assistant message")
-    return hints[0]["session_id"], parse_json_document(assistants[-1]["content"], "Kimi controller")
+    if expect_json:
+        return hints[0]["session_id"], parse_json_document(assistants[-1]["content"], "Kimi controller")
+    return hints[0]["session_id"], assistants[-1]["content"]
+
+
+def parse_kimi_bytes(data):
+    return parse_kimi_stream(data, expect_json=True)
+
+
+def parse_pi_bytes(data):
+    events = []
+    try:
+        text = data if isinstance(data, str) else data.decode("utf-8")
+        for line in text.split("\n"):
+            if line.strip():
+                events.append(json.loads(line))
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError) as exc:
+        raise DeliveryError("Pi returned malformed JSONL; see the saved stdout log") from exc
+    dict_events = [event for event in events if isinstance(event, dict)]
+    headers = [event for event in dict_events if event.get("type") == "session"]
+    if not headers or not valid_id(headers[0].get("id"), "codex") or not isinstance(headers[0].get("cwd"), str):
+        raise DeliveryError("Pi response needs a valid session header")
+    session_id = headers[0]["id"]
+    assistants = [event for event in dict_events if event.get("type") == "message_end"
+                  and isinstance(event.get("message"), dict) and event["message"].get("role") == "assistant"]
+    if not assistants:
+        raise DeliveryError("Pi stream-json has no final assistant message")
+    last_message = assistants[-1]["message"]
+    content = last_message.get("content")
+    if isinstance(content, str):
+        final_text = content
+    elif isinstance(content, list):
+        final_text = "".join(item.get("text", "") for item in content
+                             if isinstance(item, dict) and item.get("type") == "text"
+                             and isinstance(item.get("text"), str))
+    else:
+        final_text = ""
+    total_tokens = 0
+    output_tokens = 0
+    cached_tokens = 0
+    cost_total = 0.0
+    has_cost = False
+    has_usage = False
+    for event in assistants:
+        usage = event["message"].get("usage")
+        if not isinstance(usage, dict):
+            continue
+        has_usage = True
+        output = usage.get("output") if type(usage.get("output")) is int else 0
+        cache_read = usage.get("cacheRead") if type(usage.get("cacheRead")) is int else 0
+        cache_write = usage.get("cacheWrite") if type(usage.get("cacheWrite")) is int else 0
+        inputs = usage.get("input") if type(usage.get("input")) is int else 0
+        total = usage.get("totalTokens") if type(usage.get("totalTokens")) is int else inputs + output + cache_read + cache_write
+        total_tokens += total
+        output_tokens += output
+        cached_tokens += cache_read + cache_write
+        cost = usage.get("cost")
+        if isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)) and not isinstance(cost.get("total"), bool):
+            has_cost = True
+            cost_total += float(cost["total"])
+    usage = None
+    if has_usage:
+        usage = {"input_tokens": max(0, total_tokens - output_tokens), "output_tokens": output_tokens,
+                 "total_tokens": total_tokens, "cached_input_tokens": cached_tokens,
+                 "cost_usd": str(cost_total) if has_cost else None}
+    completed = any(event.get("type") == "agent_settled" and not event.get("aborted") for event in dict_events)
+    is_error = last_message.get("stopReason") in ("error", "aborted") or any(
+        event.get("type") == "agent_settled" and event.get("aborted") for event in dict_events)
+    return session_id, final_text, usage, {"completed": completed, "is_error": is_error}
+
+
+def verify_pi_session(session_id, spec, session_dir, cwd):
+    matches = []
+    if isinstance(session_dir, str) and os.path.isdir(session_dir):
+        suffix = "_" + str(session_id) + ".jsonl"
+        exact = str(session_id) + ".jsonl"
+        direct = [os.path.join(session_dir, name) for name in sorted(os.listdir(session_dir))
+                  if name.endswith(suffix) or name == exact]
+        if direct:
+            matches = direct
+        else:
+            for directory, _, files in os.walk(session_dir, followlinks=False, onerror=raise_walk_error):
+                for name in sorted(files):
+                    if name.endswith(suffix) or name == exact:
+                        matches.append(os.path.join(directory, name))
+    if len(matches) != 1:
+        raise DeliveryError("Pi saved session identity is missing or ambiguous")
+    path = matches[0]
+    if os.path.getsize(path) > MAX_SESSION_BYTES:
+        raise DeliveryError(f"saved JSONL identity record exceeds {MAX_SESSION_BYTES} bytes: {path}")
+    header = None
+    model_changes = []
+    thinking_changes = []
+    assistant_messages = []
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            check_deadline()
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise DeliveryError(f"saved JSONL identity record is malformed: {path}") from exc
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "session" and header is None:
+                header = event
+            elif event.get("type") == "model_change":
+                model_changes.append(event)
+            elif event.get("type") == "thinking_level_change":
+                thinking_changes.append(event)
+            elif event.get("type") == "message" and isinstance(event.get("message"), dict) \
+                    and event["message"].get("role") == "assistant":
+                assistant_messages.append(event)
+    if header is None or header.get("id") != session_id:
+        raise DeliveryError("Pi saved session header differs from the assigned session")
+    if os.path.realpath(header.get("cwd", "")) != os.path.realpath(cwd):
+        raise DeliveryError("Pi saved session cwd differs from the isolated workspace")
+    model = None
+    provider = None
+    effort = None
+    if assistant_messages:
+        message = assistant_messages[-1].get("message", {})
+        model = message.get("model")
+        provider = message.get("provider")
+        effort = message.get("thinkingLevel")
+    if model is None and model_changes:
+        model = model_changes[-1].get("modelId", model_changes[-1].get("model"))
+    if provider is None and model_changes:
+        provider = model_changes[-1].get("providerId", model_changes[-1].get("provider"))
+    if effort is None and thinking_changes:
+        effort = thinking_changes[-1].get("thinkingLevel", thinking_changes[-1].get("level", thinking_changes[-1].get("value")))
+    bare_model = _pi_bare_model(spec)
+    expected_models = {spec.get("model"), bare_model}
+    expected_provider = spec.get("provider")
+    if model not in expected_models or (expected_provider is not None and provider != expected_provider) or \
+            (spec.get("effort") is not None and effort != spec.get("effort")):
+        raise DeliveryError("Pi saved session model, provider or thinking effort differs from the contract")
+    identity_records = [record for record in (header,
+                        model_changes[-1] if model_changes else None,
+                        thinking_changes[-1] if thinking_changes else None,
+                        assistant_messages[-1] if assistant_messages else None) if record is not None]
+    digest = hashlib.sha256(json_text(identity_records).encode("utf-8")).hexdigest()
+    return {"status": "verified", "adapter": "pi", "path": path, "session_id": session_id,
+            "thread_id": session_id, "model": model, "provider": provider, "effort": effort,
+            "identity_sha256": digest}
+
+
+def verify_role_identity(spec, session_id, cwd, session_dir=None):
+    cli = role_cli(spec)
+    if cli == "kimi":
+        identity, _usage = verify_kimi_session(session_id, spec)
+        identity = dict(identity)
+        identity.setdefault("thread_id", session_id)
+        identity["adapter"] = "kimi"
+        return identity
+    if cli == "pi":
+        return verify_pi_session(session_id, spec, session_dir, cwd)
+    identity = dict(verify_codex_rollout(session_id, spec, cwd))
+    if identity.get("status") == "verified":
+        identity["adapter"] = "codex"
+    return identity
 
 
 def parse_kimi(path):
@@ -2124,10 +2678,10 @@ def parse_codex_bytes(data, last_message_bytes):
                        "completed": completions == 1, "usage": usage}
 
 
-def read_jsonl_bounded(path):
+def read_jsonl_bounded(path, limit=MAX_SESSION_BYTES):
     check_deadline()
-    if not os.path.isfile(path) or os.path.getsize(path) > MAX_EVIDENCE_BYTES:
-        raise DeliveryError(f"JSONL evidence is missing or exceeds {MAX_EVIDENCE_BYTES} bytes: {path}")
+    if not os.path.isfile(path) or os.path.getsize(path) > limit:
+        raise DeliveryError(f"JSONL evidence is missing or exceeds {limit} bytes: {path}")
     events = []
     with open(path, encoding="utf-8") as stream:
         for line in stream:
@@ -2139,29 +2693,56 @@ def read_jsonl_bounded(path):
     return events
 
 
+def _stream_rollout_identity_records(path):
+    check_deadline()
+    if not os.path.isfile(path) or os.path.getsize(path) > MAX_SESSION_BYTES:
+        raise DeliveryError(f"saved JSONL identity record exceeds {MAX_SESSION_BYTES} bytes: {path}")
+    metadata = []
+    identity_records = []
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            check_deadline()
+            if '"session_meta"' not in line and '"turn_context"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise DeliveryError(f"saved JSONL identity record is malformed: {path}") from exc
+            if not isinstance(event, dict) or event.get("type") not in ("session_meta", "turn_context"):
+                continue
+            if event.get("type") == "session_meta":
+                metadata.append(event.get("payload"))
+            identity_records.append(event)
+    return metadata, identity_records
+
+
 def verify_codex_rollout(thread_id, spec, cwd):
     sessions = os.path.join(spec["home"], "sessions")
     if not os.path.isdir(sessions):
         return {"status": "unavailable"}
-    candidates = []
+    rollout_paths = []
     for directory, dirs, files in os.walk(sessions, followlinks=False, onerror=raise_walk_error):
         dirs[:] = sorted(dirs)
         for name in sorted(files):
             check_deadline()
-            if not name.startswith("rollout-") or not name.endswith(".jsonl"):
-                continue
-            path = os.path.join(directory, name)
-            events = read_jsonl_bounded(path)
-            metadata = [event.get("payload") for event in events
-                        if isinstance(event, dict) and event.get("type") == "session_meta"]
-            if any(isinstance(payload, dict) and payload.get("id") == thread_id for payload in metadata) \
-                    or thread_id in name:
-                candidates.append((path, events, metadata))
+            if name.startswith("rollout-") and name.endswith(".jsonl"):
+                rollout_paths.append(os.path.join(directory, name))
+    if isinstance(thread_id, str):
+        by_name = [path for path in rollout_paths if thread_id in os.path.basename(path)]
+    else:
+        by_name = []
+    by_name_set = set(by_name)
+    candidates = []
+    for path in (by_name if by_name else rollout_paths):
+        metadata, identity_records = _stream_rollout_identity_records(path)
+        if path in by_name_set or any(isinstance(payload, dict) and payload.get("id") == thread_id
+                                       for payload in metadata):
+            candidates.append((path, identity_records, metadata))
     if not candidates:
         return {"status": "unavailable"}
     if len(candidates) != 1:
         raise DeliveryError("Codex rollout identity is ambiguous for the assigned thread")
-    path, events, metadata = candidates[0]
+    path, identity_events, metadata = candidates[0]
     if len(metadata) != 1 or not isinstance(metadata[0], dict) or metadata[0].get("id") != thread_id:
         raise DeliveryError("Codex saved rollout session_meta.id is missing or differs from the assigned thread")
     session_meta = metadata[0]
@@ -2170,14 +2751,11 @@ def verify_codex_rollout(thread_id, spec, cwd):
     origin = (session_meta.get("source"), session_meta.get("originator"))
     if origin not in (("cli", "codex_cli_rs"), ("exec", "codex_exec")):
         raise DeliveryError("Codex saved rollout is not a fresh top-level CLI session")
-    observed = [event.get("payload") for event in events
-                if isinstance(event, dict) and event.get("type") in ("session_meta", "turn_context")
-                and isinstance(event.get("payload"), dict)]
     model = None
     effort = None
     provider = None
     identity_records = []
-    for event in events:
+    for event in identity_events:
         if not isinstance(event, dict) or event.get("type") not in ("session_meta", "turn_context"):
             continue
         payload = event.get("payload", {})
@@ -2199,10 +2777,21 @@ def codex_delegation_metrics(identity_path, stdout_path, final_usage, duration_s
     if not isinstance(identity_path, str) or not os.path.isfile(identity_path):
         return {"model_calls": 0, "tool_calls": 0, "reconciliation": "unavailable",
                 "duration_seconds": duration_seconds}
-    events = read_jsonl_bounded(identity_path)
-    token_events = [event.get("payload", {}).get("info", {}) for event in events
-                    if isinstance(event, dict) and event.get("type") == "event_msg"
-                    and isinstance(event.get("payload"), dict) and event["payload"].get("type") == "token_count"]
+    if os.path.getsize(identity_path) > MAX_SESSION_BYTES:
+        raise DeliveryError(f"saved JSONL identity record exceeds {MAX_SESSION_BYTES} bytes: {identity_path}")
+    token_events = []
+    with open(identity_path, encoding="utf-8") as stream:
+        for line in stream:
+            check_deadline()
+            if '"token_count"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise DeliveryError(f"saved JSONL identity record is malformed: {identity_path}") from exc
+            if isinstance(event, dict) and event.get("type") == "event_msg" \
+                    and isinstance(event.get("payload"), dict) and event["payload"].get("type") == "token_count":
+                token_events.append(event.get("payload", {}).get("info", {}))
     usages = [info.get("last_token_usage", {}) for info in token_events]
     sums = {}
     for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"):
@@ -2278,8 +2867,8 @@ def kimi_session_evidence(session_id, spec):
             usage = candidate
     session_log = os.path.join(session_roots[matches[0]], "logs", "kimi-code.log")
     if os.path.isfile(session_log):
-        if os.path.getsize(session_log) > MAX_EVIDENCE_BYTES:
-            raise DeliveryError(f"Kimi session log exceeds {MAX_EVIDENCE_BYTES} bytes")
+        if os.path.getsize(session_log) > MAX_SESSION_BYTES:
+            raise DeliveryError(f"Kimi session log exceeds {MAX_SESSION_BYTES} bytes")
         with open(session_log, encoding="utf-8") as stream:
             for line in stream:
                 if " llm config " not in line:
@@ -2313,6 +2902,48 @@ def toml_positive_int(section, key):
     if not match or int(match.group(1)) <= 0:
         raise DeliveryError(f"Kimi isolated config needs a positive {key}")
     return int(match.group(1))
+
+
+def ensure_kimi_thinking_effort(home, effort):
+    if offline_fake_enabled() or not isinstance(effort, str) or not effort:
+        return
+    config = os.path.join(os.path.expanduser(str(home)), "config.toml")
+    if os.path.islink(config) or not os.path.isfile(config):
+        return
+    with open(config, encoding="utf-8") as stream:
+        text = stream.read()
+    section_match = re.search(r"(?ms)^\s*\[thinking\]\s*\n(.*?)(?=^\s*\[|\Z)", text)
+    if section_match:
+        section = section_match.group(1)
+        effort_match = re.search(r"(?m)^[ \t]*effort[ \t]*=[^\n]*$", section)
+        current = None
+        if effort_match:
+            value_match = re.search(r"\"([^\"]*)\"", effort_match.group(0))
+            current = value_match.group(1) if value_match else None
+        if current == effort:
+            return
+        if effort_match:
+            start = section_match.start(1) + effort_match.start()
+            end = section_match.start(1) + effort_match.end()
+            new_text = text[:start] + f'effort = "{effort}"' + text[end:]
+        else:
+            insert_at = section_match.start(1)
+            new_text = text[:insert_at] + f'effort = "{effort}"\n' + text[insert_at:]
+    else:
+        separator = "" if not text or text.endswith("\n") else "\n"
+        new_text = text + separator + f"[thinking]\neffort = \"{effort}\"\n"
+    directory = os.path.dirname(config)
+    descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(new_text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, os.stat(config).st_mode & 0o777)
+        os.replace(temporary, config)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def verify_kimi_service(spec):
@@ -2369,11 +3000,30 @@ def recover_legacy_usage(kind, directory, process, spec):
         raise DeliveryError(f"legacy {kind} stdout is missing or differs from its process hash")
     with open(path, "rb") as stream:
         stdout = stream.read()
+    cli = role_cli(spec, kind) if isinstance(spec, dict) else ("kimi" if kind == "controller" else "codex")
     if kind == "controller":
+        if cli == "pi":
+            _session_id, _final_text, usage, _meta = parse_pi_bytes(stdout)
+            return usage
+        if cli == "codex":
+            message = b""
+            message_path = os.path.join(directory, "last-message.txt")
+            if os.path.isfile(message_path):
+                with open(message_path, "rb") as stream:
+                    message = stream.read()
+            _thread_id, response = parse_codex_bytes(stdout, message)
+            return response.get("usage") if response["completed"] else None
         session_id, _ = parse_kimi_bytes(stdout)
         _, _, usage = kimi_session_evidence(session_id, spec)
         return usage
     if kind in ("executor", "reviewer"):
+        if cli == "kimi":
+            session_id, _text = parse_kimi_stream(stdout, expect_json=False)
+            _, _, usage = kimi_session_evidence(session_id, spec)
+            return usage
+        if cli == "pi":
+            _session_id, _final_text, usage, _meta = parse_pi_bytes(stdout)
+            return usage
         _, response = parse_codex_bytes(stdout, b"")
         return response.get("usage") if response["completed"] else None
     return external_check_usage(path)
@@ -2542,9 +3192,9 @@ class Delivery:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ContractError(f"cannot read a valid JSON contract: {self.contract_path}") from exc
         self.contract_sha256 = hashlib.sha256(self.contract_bytes).hexdigest()
-        requested_wall = source.get("budgets", {}).get("wall_seconds", 86400) if isinstance(source, dict) else 86400
+        requested_wall = source.get("budgets", {}).get("wall_seconds", 14400) if isinstance(source, dict) else 14400
         if type(requested_wall) is not int or requested_wall <= 0:
-            requested_wall = 86400
+            requested_wall = 14400
         WALL_DEADLINE = time.monotonic() + requested_wall
         self.contract = validate_contract(source, os.path.dirname(self.contract_path))
         self.source_repository = self.contract["repository"]
@@ -2574,10 +3224,12 @@ class Delivery:
 
     def prepare_homes(self):
         specs = [self.contract["controller"], self.contract["executor"]] + self.contract["reviewers"]
+        labels = ["controller", "executor"] + [f"reviewer {reviewer['id']}" for reviewer in self.contract["reviewers"]]
         if offline_fake_enabled():
             for spec in specs:
                 os.makedirs(spec["home"], mode=0o700, exist_ok=True)
-        validate_distinct_homes([spec["home"] for spec in specs])
+        validate_distinct_homes([spec["home"] for spec, label in zip(specs, labels)
+                                 if role_cli(spec, label) != "pi"])
         for spec in specs:
             home = spec["home"]
             if not os.path.isdir(home) or os.path.islink(home):
@@ -2587,8 +3239,10 @@ class Delivery:
                 raise ContractError(f"isolated CLI home must be owner-only: {home}")
             if not offline_fake_enabled() and not os.listdir(home):
                 raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
-        if not offline_fake_enabled() and self.contract["controller"].get("service_type") is not None:
-            verify_kimi_service(self.contract["controller"])
+        if not offline_fake_enabled():
+            for spec, label in zip(specs, labels):
+                if role_cli(spec, label) == "kimi" and spec.get("service_type") is not None:
+                    verify_kimi_service(spec)
 
     def role_contract(self, kind):
         keys = ("schema_version", "task", "definition_of_done", "allowed_writes",
@@ -2598,6 +3252,7 @@ class Delivery:
         contract["note"] = "This is the isolated worktree copy. Never access or modify the original repository path."
         if kind == "controller":
             contract["budgets"] = copy.deepcopy(self.contract["budgets"])
+            contract["max_parallel_executors"] = self.contract.get("max_parallel_executors", 2)
             contract["executor_check_policy"] = self.contract["executor_check_policy"]
             contract["reviewers"] = [{"id": item["id"], "requirements": item["requirements"],
                                       "required": item.get("required", True)}
@@ -2684,6 +3339,37 @@ class Delivery:
             calls = f"; model_calls={metrics['model_calls']}; tool_calls={metrics['tool_calls']}" if metrics else ""
             lines.append(f"- Intent {item['intent_id']} {item['kind']} {item['name']}: "
                          f"estimated={estimated}; actual={actual}; status={item['status']}{calls}")
+        summary_doc = session_summary(state, self.contract.get("task"))
+        by_role = summary_doc["tokens"]["by_role"]
+        if by_role:
+            lines.extend(["", "## Session summary (tokens by role and executor)", "",
+                          "Launcher-paid role intents only; outer operator session tokens are measured separately.", "",
+                          "| Role | Total tokens | Input | Cached input | Output | Paid intents | Unknown actual |",
+                          "|---|---:|---:|---:|---:|---:|---:|"])
+            for role_key, bucket in sorted(by_role.items()):
+                lines.append(f"| `{role_key}` | {bucket['total_tokens']} | {bucket['input_tokens']} | "
+                             f"{bucket['cached_input_tokens']} | {bucket['output_tokens']} | "
+                             f"{bucket['intents']} | {bucket['unknown_actual']} |")
+            by_executor = summary_doc["tokens"]["by_executor"]
+            if by_executor:
+                lines.extend(["", "| Executor group | Total tokens | Input | Output | Paid intents | Unknown actual |",
+                              "|---|---:|---:|---:|---:|---:|"])
+                for exec_key, bucket in sorted(by_executor.items()):
+                    lines.append(f"| `{exec_key}` | {bucket['total_tokens']} | {bucket['input_tokens']} | "
+                                 f"{bucket['output_tokens']} | {bucket['intents']} | {bucket['unknown_actual']} |")
+            quality = summary_doc["quality"]
+            lines.extend(["", f"- Rework: accepted attempts={quality['accepted_attempts']}, "
+                          f"rejected attempts={quality['rejected_attempts']}, rework_ratio={quality['rework_ratio']}",
+                          "", "### Corrections and rework notes", ""])
+            if quality["corrections"]:
+                for entry in quality["corrections"]:
+                    lines.append(f"- Checkpoint {entry['checkpoint']} attempt {entry['attempt']} "
+                                 f"({entry['decision']}): {entry['correction']}")
+            else:
+                lines.append("- No corrections recorded.")
+            if summary_doc["lessons_injected"]:
+                lines.append(f"- Prior-run lessons injected: {', '.join(summary_doc['lessons_injected'])}")
+            lines.append("")
         if state.get("pending_owner_action") is not None:
             lines.append(f"- Pending owner action: `{json.dumps(state['pending_owner_action'], sort_keys=True)}`")
         lines.append("")
@@ -2843,14 +3529,12 @@ class Delivery:
         self.finish_initialization()
 
     def remaining_seconds(self):
-        global WALL_DEADLINE
         deadline = datetime.datetime.fromisoformat(self.state["wall_deadline_at"]).timestamp()
         remaining = deadline - time.time()
         if WALL_DEADLINE is not None:
             remaining = min(remaining, WALL_DEADLINE - time.monotonic())
         if remaining <= 0:
             raise DeliveryError("wall-clock budget exhausted")
-        WALL_DEADLINE = time.monotonic() + remaining
         return max(0.001, remaining)
 
     def check_budget(self, kind):
@@ -3027,13 +3711,22 @@ class Delivery:
             unknown_usage = next((item for item in self.state["intents"] if item.get("paid")
                                   and item["status"] not in ("intended", "started", "reconciliation_required")
                                   and item.get("actual", {}).get("availability") == "unknown"), None)
-            if unknown_usage is not None:
+            has_token_caps = any(key in self.contract["budgets"] for key in
+                                 ("max_total_tokens", "max_input_tokens", "max_output_tokens", "max_cost_usd"))
+            if unknown_usage is not None and (has_token_caps or unknown_usage.get("kind") == "check"):
                 raise DeliveryError(f"actual usage is unreconciled for paid intent {unknown_usage['intent_id']}; "
                                     "no further paid call is admitted")
         self.guard_cross_run_intent(kind, name, argv, spec)
-        if unresolved and external:
+        effective_unresolved = unresolved
+        if kind == "executor" and isinstance(binding, dict) and binding.get("lane") is not None:
+            effective_unresolved = [item for item in unresolved if not (
+                item.get("kind") == "executor" and isinstance(item.get("binding"), dict)
+                and item["binding"].get("lane") is not None
+                and item["binding"].get("checkpoint") == binding.get("checkpoint")
+                and item["binding"].get("attempt") == binding.get("attempt"))]
+        if effective_unresolved and external:
             raise DeliveryError(f"owner reconciliation is required for unresolved external intent "
-                                f"{unresolved[0]['intent_id']}; no new external call will be made")
+                                f"{effective_unresolved[0]['intent_id']}; no new external call will be made")
         estimated = spec.get("estimated_tokens", 0) if spec else 0
         budgets = self.contract["budgets"]
         for budget_key, usage_key in (("max_total_tokens", "total_tokens"), ("max_input_tokens", "input_tokens"),
@@ -3593,56 +4286,189 @@ class Delivery:
         if not isinstance(action, str) or action not in expected:
             raise DeliveryError(f"controller action {action!r} is invalid for phase {phase}")
         if action == "execute":
-            if not isinstance(response.get("checkpoint"), str) or not response["checkpoint"].strip() \
-                    or not isinstance(response.get("instruction"), str) or not response["instruction"].strip():
-                raise DeliveryError("execute response needs non-empty checkpoint and instruction")
-            if not isinstance(response.get("final"), bool) \
-                    or not isinstance(response.get("checks"), list) or not response["checks"] \
-                    or not isinstance(response.get("artifacts"), list):
-                raise DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
-            if not all(isinstance(item, str) for item in response["checks"] + response["artifacts"]):
-                raise DeliveryError("stage checks/artifacts must contain strings")
             check_ids = {check["id"] for check in self.contract["definition_of_done"]["checks"]}
             artifacts = set(self.contract["definition_of_done"].get("artifacts", []))
-            if len(set(response["checks"])) != len(response["checks"]) or not set(response["checks"]) <= check_ids \
-                    or not set(response["artifacts"]) <= artifacts:
-                raise DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
-            if response["final"] and (set(response["checks"]) != check_ids or set(response["artifacts"]) != artifacts):
-                raise DeliveryError("a final stage must select every definition-of-done check and artifact")
-            supplied = response.get("required_changes")
-            manifest = []
-            if supplied is not None:
-                if not isinstance(supplied, list) or not supplied:
-                    raise DeliveryError("required_changes, when supplied, must be a non-empty list")
-                paths = set()
-                for item in supplied:
-                    if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                        raise DeliveryError("each required_changes item needs a path")
-                    path = item["path"]
+
+            def validate_manifest(supplied):
+                manifest = []
+                if supplied is not None:
+                    if not isinstance(supplied, list) or not supplied:
+                        raise DeliveryError("required_changes, when supplied, must be a non-empty list")
+                    paths = set()
+                    for item in supplied:
+                        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                            raise DeliveryError("each required_changes item needs a path")
+                        path = item["path"]
+                        try:
+                            validate_repository_path(path, "required_changes path")
+                        except ContractError as exc:
+                            raise DeliveryError(f"required_changes path is invalid: {path}") from exc
+                        if secret_file_path(path) or not allowed(path, self.contract["allowed_writes"]):
+                            raise DeliveryError(f"required_changes path is secret or outside allowed_writes: {path}")
+                        if path in paths or self.baseline.get(path, {}).get("type") in ("dir", "dirlink", "link"):
+                            raise DeliveryError(f"required_changes path is duplicated or not a regular-file path: {path}")
+                        paths.add(path)
+                        must_change = item.get("must_change", True)
+                        required_strings = item.get("required_strings", [])
+                        forbidden_strings = item.get("forbidden_strings", [])
+                        if type(must_change) is not bool or not isinstance(required_strings, list) \
+                                or not isinstance(forbidden_strings, list) \
+                                or any(not isinstance(value, str) or not value for value in required_strings + forbidden_strings) \
+                                or ("required_strings" in item and not required_strings) \
+                                or set(required_strings) & set(forbidden_strings) \
+                                or (not must_change and not required_strings and not forbidden_strings):
+                            raise DeliveryError(f"required_changes item is empty or contradictory: {path}")
+                        manifest.append({"path": path, "must_change": must_change,
+                                         "required_strings": required_strings, "forbidden_strings": forbidden_strings})
+                return manifest
+
+            def literal_prefix_parts(pattern):
+                parts = []
+                for part in pattern.split("/"):
+                    if any(character in part for character in "*?["):
+                        break
+                    parts.append(part)
+                return parts
+
+            def writes_overlap(first, second):
+                first_parts = literal_prefix_parts(first)
+                second_parts = literal_prefix_parts(second)
+                shared = min(len(first_parts), len(second_parts))
+                return first_parts[:shared] == second_parts[:shared]
+
+            def writes_inside_allowed(pattern):
+                for allowed_pattern in self.contract["allowed_writes"]:
+                    if pattern == allowed_pattern or allowed(pattern, [allowed_pattern]):
+                        return True
+                    if allowed_pattern.endswith("/**") and pattern == allowed_pattern[:-3]:
+                        return True
+                return False
+
+            def validate_writes(raw_writes, require_nonempty):
+                if raw_writes is None:
+                    if require_nonempty:
+                        raise DeliveryError("parallel stages require a non-empty writes list")
+                    return None
+                if not isinstance(raw_writes, list) or not raw_writes \
+                        or not all(isinstance(item, str) and item for item in raw_writes):
+                    raise DeliveryError("parallel stage writes must be a non-empty list of globs")
+                for pattern in raw_writes:
                     try:
-                        validate_repository_path(path, "required_changes path")
+                        validate_repository_path(pattern, "parallel stage writes", glob=True)
                     except ContractError as exc:
-                        raise DeliveryError(f"required_changes path is invalid: {path}") from exc
-                    if secret_file_path(path) or not allowed(path, self.contract["allowed_writes"]):
-                        raise DeliveryError(f"required_changes path is secret or outside allowed_writes: {path}")
-                    if path in paths or self.baseline.get(path, {}).get("type") in ("dir", "dirlink", "link"):
-                        raise DeliveryError(f"required_changes path is duplicated or not a regular-file path: {path}")
-                    paths.add(path)
-                    must_change = item.get("must_change", True)
-                    required_strings = item.get("required_strings", [])
-                    forbidden_strings = item.get("forbidden_strings", [])
-                    if type(must_change) is not bool or not isinstance(required_strings, list) \
-                            or not isinstance(forbidden_strings, list) \
-                            or any(not isinstance(value, str) or not value for value in required_strings + forbidden_strings) \
-                            or ("required_strings" in item and not required_strings) \
-                            or set(required_strings) & set(forbidden_strings) \
-                            or (not must_change and not required_strings and not forbidden_strings):
-                        raise DeliveryError(f"required_changes item is empty or contradictory: {path}")
-                    manifest.append({"path": path, "must_change": must_change,
-                                     "required_strings": required_strings, "forbidden_strings": forbidden_strings})
-            if supplied is not None:
-                response["required_changes"] = manifest
-            self.state["planned_required_changes"] = manifest
+                        raise DeliveryError(f"parallel stage writes are invalid: {pattern}") from exc
+                    first_segment = pattern.split("/", 1)[0]
+                    if any(character in first_segment for character in "*?["):
+                        raise DeliveryError("parallel stage writes must use a literal first path segment")
+                    if secret_file_path(pattern) or not writes_inside_allowed(pattern):
+                        raise DeliveryError(f"parallel stage writes are secret or outside allowed_writes: {pattern}")
+                if len(set(raw_writes)) != len(raw_writes):
+                    raise DeliveryError("parallel stage writes must be unique")
+                return list(raw_writes)
+
+            def validate_stage_item(item):
+                if not isinstance(item, dict):
+                    raise DeliveryError("each parallel stage must be an object")
+                if not isinstance(item.get("checkpoint"), str) or not item["checkpoint"].strip() \
+                        or not isinstance(item.get("instruction"), str) or not item["instruction"].strip():
+                    raise DeliveryError("each parallel stage needs non-empty checkpoint and instruction")
+                if not isinstance(item.get("checks"), list) or not item["checks"] \
+                        or not isinstance(item.get("artifacts"), list) \
+                        or not all(isinstance(value, str) for value in item["checks"] + item["artifacts"]):
+                    raise DeliveryError("each parallel stage needs a non-empty checks list and an artifacts list")
+                if len(set(item["checks"])) != len(item["checks"]) or not set(item["checks"]) <= check_ids \
+                        or not set(item["artifacts"]) <= artifacts:
+                    raise DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
+                return {"checkpoint": item["checkpoint"], "instruction": item["instruction"],
+                        "checks": list(item["checks"]), "artifacts": list(item["artifacts"]),
+                        "required_changes": validate_manifest(item.get("required_changes")),
+                        "writes": item.get("writes")}
+
+            if "stages" in response:
+                raw_stages = response["stages"]
+                if not isinstance(raw_stages, list) or not raw_stages:
+                    raise DeliveryError("execute response needs a non-empty stages list")
+                max_parallel = self.contract.get("max_parallel_executors", 1)
+                if type(max_parallel) is not int or max_parallel not in (1, 2):
+                    max_parallel = 1
+                if len(raw_stages) > max_parallel:
+                    raise DeliveryError(f"parallel stages exceed max_parallel_executors: {len(raw_stages)} > {max_parallel}")
+                stages = [validate_stage_item(item) for item in raw_stages]
+                multi_stage = len(stages) > 1
+                for stage in stages:
+                    stage["writes"] = validate_writes(stage["writes"], require_nonempty=multi_stage)
+                if len({stage["checkpoint"] for stage in stages}) != len(stages):
+                    raise DeliveryError("parallel stage checkpoint names must be unique")
+                if not isinstance(response.get("final"), bool):
+                    raise DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
+                wave_checks = []
+                wave_artifacts = []
+                for stage in stages:
+                    for value in stage["checks"]:
+                        if value not in wave_checks:
+                            wave_checks.append(value)
+                    for value in stage["artifacts"]:
+                        if value not in wave_artifacts:
+                            wave_artifacts.append(value)
+                if response["final"] and (set(wave_checks) != check_ids or set(wave_artifacts) != artifacts):
+                    raise DeliveryError("a final stage must select every definition-of-done check and artifact")
+                if multi_stage:
+                    for first_index, first_stage in enumerate(stages):
+                        for second_stage in stages[first_index + 1:]:
+                            for first_write in first_stage["writes"]:
+                                for second_write in second_stage["writes"]:
+                                    if writes_overlap(first_write, second_write):
+                                        raise DeliveryError(
+                                            f"parallel stage writes overlap: {first_write} and {second_write}")
+                            for item in first_stage["required_changes"]:
+                                if allowed(item["path"], second_stage["writes"]):
+                                    raise DeliveryError(
+                                        f"parallel stage writes overlap: required_changes path {item['path']} "
+                                                f"is inside the other stage writes")
+                            for item in second_stage["required_changes"]:
+                                if allowed(item["path"], first_stage["writes"]):
+                                    raise DeliveryError(
+                                        f"parallel stage writes overlap: required_changes path {item['path']} "
+                                                f"is inside the other stage writes")
+                    for stage in stages:
+                        for item in stage["required_changes"]:
+                            if not allowed(item["path"], stage["writes"]):
+                                raise DeliveryError(
+                                    f"required_changes path is outside its parallel stage writes: {item['path']}")
+                combined_manifest = [item for stage in stages for item in stage["required_changes"]]
+                response["stages"] = stages
+                response["checkpoint"] = stages[0]["checkpoint"]
+                response["instruction"] = stages[0]["instruction"] if len(stages) == 1 else \
+                    "\n\n".join(stage["instruction"] for stage in stages)
+                response["final"] = response["final"]
+                response["checks"] = wave_checks
+                response["artifacts"] = wave_artifacts
+                response["required_changes"] = combined_manifest
+                self.state["planned_required_changes"] = combined_manifest
+            else:
+                if not isinstance(response.get("checkpoint"), str) or not response["checkpoint"].strip() \
+                        or not isinstance(response.get("instruction"), str) or not response["instruction"].strip():
+                    raise DeliveryError("execute response needs non-empty checkpoint and instruction")
+                if not isinstance(response.get("final"), bool) \
+                        or not isinstance(response.get("checks"), list) or not response["checks"] \
+                        or not isinstance(response.get("artifacts"), list):
+                    raise DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
+                if not all(isinstance(item, str) for item in response["checks"] + response["artifacts"]):
+                    raise DeliveryError("stage checks/artifacts must contain strings")
+                if len(set(response["checks"])) != len(response["checks"]) or not set(response["checks"]) <= check_ids \
+                        or not set(response["artifacts"]) <= artifacts:
+                    raise DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
+                if response["final"] and (set(response["checks"]) != check_ids or set(response["artifacts"]) != artifacts):
+                    raise DeliveryError("a final stage must select every definition-of-done check and artifact")
+                supplied = response.get("required_changes")
+                manifest = validate_manifest(supplied)
+                if supplied is not None:
+                    response["required_changes"] = manifest
+                self.state["planned_required_changes"] = manifest
+                writes = validate_writes(response.get("writes"), require_nonempty=False) if "writes" in response else None
+                response["stages"] = [{"checkpoint": response["checkpoint"], "instruction": response["instruction"],
+                                        "checks": list(response["checks"]), "artifacts": list(response["artifacts"]),
+                                        "required_changes": manifest, "writes": writes}]
         if action == "reject" and (not isinstance(response.get("correction"), str) or not response["correction"].strip()):
             raise DeliveryError("reject response needs a precise non-empty correction")
         if action == "fail" and (not isinstance(response.get("reason"), str) or not response["reason"].strip()):
@@ -3672,6 +4498,37 @@ class Delivery:
                     raise DeliveryError("a previous controller exit status is unknown after interruption; "
                                         "owner reconciliation is required and no new external call will be made")
 
+    def _controller_adapter_parse(self, directory, stdout_bytes):
+        controller = self.contract["controller"]
+        cli = role_cli(controller, "controller")
+        if cli == "kimi":
+            session_id, response = parse_kimi_bytes(stdout_bytes)
+            identity, usage = verify_kimi_session(session_id, controller)
+            identity = dict(identity)
+            identity["thread_id"] = session_id
+            identity["adapter"] = "kimi"
+            return session_id, response, identity, usage
+        if cli == "pi":
+            session_id, final_text, usage, meta = parse_pi_bytes(stdout_bytes)
+            if meta["is_error"] or not meta["completed"]:
+                raise DeliveryError("Pi controller stream needs one successful terminal turn")
+            response = parse_json_document(final_text, "controller")
+            identity = verify_pi_session(session_id, controller,
+                                         os.path.join(self.state_dir, "pi-sessions", "controller"), self.repository)
+            return session_id, response, identity, usage
+        message_path = os.path.join(directory, "last-message.txt")
+        message_bytes = b""
+        if os.path.isfile(message_path):
+            with open(message_path, "rb") as stream:
+                message_bytes = stream.read()
+        session_id, codex_response = parse_codex_bytes(stdout_bytes, message_bytes)
+        if codex_response["is_error"] or not codex_response["completed"]:
+            raise DeliveryError("Codex controller stream needs one successful terminal turn")
+        response = parse_json_document(codex_response["result"], "controller")
+        identity = dict(verify_codex_rollout(session_id, controller, self.repository))
+        identity["adapter"] = "codex"
+        return session_id, response, identity, codex_response.get("usage")
+
     def controller_turn(self, phase, evidence=None, evidence_sha256=None):
         self.guard_controller_interruptions()
         number = self.state["controller_turns"] + 1
@@ -3688,6 +4545,12 @@ class Delivery:
                    "checkpoints": [{key: copy.deepcopy(item.get(key)) for key in
                                     ("number", "name", "final", "checks", "artifacts", "attempts")}
                                    for item in self.state["checkpoints"]]}
+        lessons = lessons_for_prompt()
+        if lessons:
+            details["lessons"] = lessons
+            merged_ids = list(dict.fromkeys(
+                list(self.state.get("lessons_injected", [])) + [item["id"] for item in lessons]))
+            self.state["lessons_injected"] = merged_ids
         if evidence is not None:
             details["evidence"] = {"path": self.state["current_evidence"], "sha256": evidence_sha256}
         if fresh_acceptance:
@@ -3705,19 +4568,50 @@ class Delivery:
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
-        command = list(controller["command"])
-        if self.state["controller_session_id"]:
-            command += ["-S", self.state["controller_session_id"]]
+        cli = role_cli(controller, "controller")
+        adapter_label = {"kimi": "Kimi", "codex": "Codex", "pi": "Pi"}[cli]
+        stdin_text = None
+        aux_path = None
+        pi_session_id = None
+        if cli == "kimi":
+            ensure_kimi_thinking_effort(controller["home"], controller["effort"])
+            command = list(controller["command"])
+            if self.state["controller_session_id"]:
+                command += ["-S", self.state["controller_session_id"]]
+            else:
+                profile_path = os.path.join(self.state_dir, "controller-agent.md")
+                secure_write(profile_path, "---\nname: supervised-delivery-read-only\n"
+                             "description: Read-only evidence controller\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                             "disallowedTools:\n  - Shell\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
+                             "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only the supplied evidence and repository.\n")
+                command += ["--agent-file", profile_path]
+            command += ["-p", prompt_argument(prompt, prompt_path, "Kimi controller"),
+                        "--output-format", "stream-json", "--add-dir", self.state_dir,
+                        "--model", controller.get("model_alias", controller["model"])]
+        elif cli == "pi":
+            pi_session_dir = os.path.join(self.state_dir, "pi-sessions", "controller")
+            os.makedirs(pi_session_dir, mode=0o700, exist_ok=True)
+            pi_session_id = str(uuid.uuid4()) if fresh_acceptance else (self.state["controller_session_id"] or str(uuid.uuid4()))
+            self.state["controller_session_id"] = pi_session_id
+            command = list(controller["command"]) + _pi_common_flags(controller) + [
+                "--tools", "read,grep,find,ls", "--no-mcp", "--session-dir", pi_session_dir,
+                "--session-id", pi_session_id, "--", prompt_argument(prompt, prompt_path, "controller")]
         else:
-            profile_path = os.path.join(self.state_dir, "controller-agent.md")
-            secure_write(profile_path, "---\nname: supervised-delivery-read-only\n"
-                         "description: Read-only evidence controller\ntools:\n  - Read\n  - Grep\n  - Glob\n"
-                         "disallowedTools:\n  - Shell\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
-                         "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only the supplied evidence and repository.\n")
-            command += ["--agent-file", profile_path]
-        command += ["-p", prompt_argument(prompt, prompt_path, "Kimi controller"),
-                    "--output-format", "stream-json", "--add-dir", self.state_dir,
-                    "--model", controller.get("model_alias", controller["model"])]
+            aux_path = os.path.join(directory, "last-message.fifo")
+            stdin_text = prompt
+            command = list(controller["command"])
+            if resumed:
+                command += ["resume", self.state["controller_session_id"]]
+            command += ["--model", controller["model"], "-c", f'model_reasoning_effort="{controller["effort"]}"',
+                        "-c", f'model_provider="{controller["provider"]}"',
+                        "-c", 'cli_auth_credentials_store="auto"',
+                        "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
+                        "--strict-config"]
+            if resumed:
+                command += ["-c", 'sandbox_mode="read-only"']
+            else:
+                command += ["--sandbox", "read-only", "-C", self.repository, "--color", "never"]
+            command += ["--json", "--output-last-message", aux_path, "-"]
         intent = self.admit_call("controller", "", directory, command, binding)
         self.state.setdefault("controller_intents", []).append(
             {"number": number, "intent_id": intent["intent_id"],
@@ -3731,47 +4625,63 @@ class Delivery:
             intent["status"] = "started"
             self.save()
 
+        controller_timeout = min(controller.get("timeout_seconds", 3600), self.remaining_seconds())
         result = run_process(command, self.repository, os.path.join(directory, "stdout.jsonl"),
-                             os.path.join(directory, "stderr.log"), self.remaining_seconds(),
-                             lock_fd=self.repository_lock.stream.fileno(), on_start=mark_started,
-                             start_marker=os.path.join(directory, "started"), home=controller["home"])
+                             os.path.join(directory, "stderr.log"), controller_timeout, stdin_text=stdin_text,
+                             lock_fd=self.repository_lock.stream.fileno(), aux_path=aux_path, on_start=mark_started,
+                             start_marker=os.path.join(directory, "started"),
+                             home=None if cli == "pi" else controller["home"])
         result.update({"argv": command, "cwd": self.repository, "stdout": relative_path(directory, self.state_dir) + "/stdout.jsonl",
                        "stderr": relative_path(directory, self.state_dir) + "/stderr.log"})
+        if cli == "codex":
+            message = redact_malformed_text(result.pop("aux_output", b"").decode("utf-8", errors="replace"))
+            last_message_path = os.path.join(directory, "last-message.txt")
+            secure_write(last_message_path, message)
+            result["last_message"] = relative_path(last_message_path, self.state_dir)
+            result["last_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
         result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.jsonl"))
         result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
         atomic_json(os.path.join(directory, "process.json"), result)
         self.guard_unchanged(before, "controller")
         self.end_read_only()
         if result["exit_code"] == 127:
-            raise DeliveryError(f"Kimi controller CLI could not start; see {directory}")
+            raise DeliveryError(f"{adapter_label} controller CLI could not start; see {directory}")
         if result["exit_code"] != 0:
             with open(os.path.join(directory, "stderr.log"), "rb") as stream:
                 diagnostic = stream.read(4096).decode("utf-8", "replace").strip().splitlines()
             detail = redact_text(diagnostic[0]) if diagnostic else f"see {directory}/stderr.log"
-            raise DeliveryError(f"Kimi controller CLI failed with exit {result['exit_code']}: {detail}")
+            raise DeliveryError(f"{adapter_label} controller CLI failed with exit {result['exit_code']}: {detail}")
         try:
             with open(os.path.join(directory, "stdout.jsonl"), "rb") as stream:
                 stdout_bytes = stream.read()
             if hashlib.sha256(stdout_bytes).hexdigest() != result["stdout_sha256"]:
-                raise DeliveryError("Kimi stdout changed after its process record; the decision is discarded")
-            session_id, response = parse_kimi_bytes(stdout_bytes)
-            identity, usage = verify_kimi_session(session_id, controller)
+                raise DeliveryError(f"{adapter_label} stdout changed after its process record; the decision is discarded")
+            if cli == "codex" and sha256_file(os.path.join(directory, "last-message.txt")) != result.get("last_message_sha256"):
+                raise DeliveryError("Codex controller last-message changed after its process record; the decision is discarded")
+            session_id, response, identity, usage = self._controller_adapter_parse(directory, stdout_bytes)
             result["controller_identity"] = identity
             result["usage"] = usage
-            result["delegation_metrics"] = {"model_calls": 1, "tool_calls": 0,
-                                             "duration_seconds": result["duration_seconds"], "reconciliation": "matches"}
+            if cli == "kimi":
+                result["delegation_metrics"] = {"model_calls": 1, "tool_calls": 0,
+                                                 "duration_seconds": result["duration_seconds"], "reconciliation": "matches"}
+            elif cli == "codex":
+                result["delegation_metrics"] = codex_delegation_metrics(
+                    identity.get("path"), os.path.join(directory, "stdout.jsonl"), usage, result["duration_seconds"])
+            else:
+                result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                                 "duration_seconds": result["duration_seconds"], "reconciliation": "unavailable"}
             atomic_json(os.path.join(directory, "process.json"), result)
             self.complete_intent(intent, result)
         except DeliveryError as exc:
             if result["timed_out"]:
-                raise DeliveryError(f"Kimi controller timed out without a resumable response; see {directory}") from exc
+                raise DeliveryError(f"{adapter_label} controller timed out without a resumable response; see {directory}") from exc
             raise
         response = redact_value(response)
         if self.state["controller_session_id"] and session_id != self.state["controller_session_id"]:
-            raise DeliveryError("Kimi resumed a different controller session")
+            raise DeliveryError(f"{adapter_label} resumed a different controller session")
         self.record_controller_session(session_id)
         if result["exit_code"] != 0:
-            raise DeliveryError(f"Kimi controller CLI failed with exit {result['exit_code']}; see {directory}")
+            raise DeliveryError(f"{adapter_label} controller CLI failed with exit {result['exit_code']}; see {directory}")
         self.validate_controller_response(response, phase)
         if self.controller_binding(phase) != binding:
             raise DeliveryError("controller input evidence changed during the turn; its decision was not saved")
@@ -3800,7 +4710,9 @@ class Delivery:
         saved_decision = load_json(os.path.join(directory, "decision.json"))
         session_id = saved_decision.get("session_id") if isinstance(saved_decision, dict) else None
         response = saved_decision.get("response") if isinstance(saved_decision, dict) else None
-        if not valid_id(session_id, "kimi") or not isinstance(response, dict):
+        controller_cli = role_cli(self.contract["controller"], "controller")
+        valid_session = valid_id(session_id, "kimi") if controller_cli == "kimi" else valid_id(session_id, "codex")
+        if not valid_session or not isinstance(response, dict):
             raise DeliveryError("saved controller decision needs a session ID and JSON object response")
         process = load_json(os.path.join(directory, "process.json"))
         stdout_path = os.path.join(directory, "stdout.jsonl")
@@ -3811,12 +4723,11 @@ class Delivery:
                 or hashlib.sha256(stdout_bytes).hexdigest() != process["stdout_sha256"] \
                 or sha256_file(os.path.join(directory, "stderr.log")) != process["stderr_sha256"]:
             raise DeliveryError("saved controller process or logs are invalid for its decision")
-        recorded_session, recorded_response = parse_kimi_bytes(stdout_bytes)
+        recorded_session, recorded_response, identity, usage = self._controller_adapter_parse(directory, stdout_bytes)
         recorded_response = redact_value(recorded_response)
         self.validate_controller_response(recorded_response, phase)
         if recorded_session != session_id or recorded_response != response:
             raise DeliveryError("saved controller decision does not match its hashed process output")
-        identity, usage = verify_kimi_session(session_id, self.contract["controller"])
         if process.get("controller_identity", {}).get("identity_sha256") != identity["identity_sha256"] \
                 or process.get("usage") != usage:
             raise DeliveryError("saved controller identity or usage changed after its decision")
@@ -3853,8 +4764,7 @@ class Delivery:
                     else:
                         raise DeliveryError("controller exit status is unknown after interruption; "
                                             "owner reconciliation is required and the external call will not be repeated")
-                    session_id, response = parse_kimi_bytes(stdout_bytes)
-                    identity, usage = verify_kimi_session(session_id, self.contract["controller"])
+                    session_id, response, identity, usage = self._controller_adapter_parse(directory, stdout_bytes)
                     if "controller_identity" not in process and "usage" not in process:
                         process["controller_identity"] = identity
                         process["usage"] = usage
@@ -3887,6 +4797,103 @@ class Delivery:
             raise DeliveryError("pending controller decision does not match its hashed process output")
         return response
 
+    def _executor_adapter_outcome(self, directory, result, expected_session=None, session_dir=None,
+                                  update_state_session=True):
+        executor = self.contract["executor"]
+        cli = role_cli(executor, "executor")
+        label = {"kimi": "Kimi", "codex": "Codex", "pi": "Pi"}[cli]
+        if result.get("timed_out"):
+            return f"{label} executor timed out; evidence covers the actual partial workspace"
+        with open(os.path.join(directory, "stdout.json"), "rb") as stream:
+            stdout_bytes = stream.read()
+        if hashlib.sha256(stdout_bytes).hexdigest() != result["stdout_sha256"]:
+            raise DeliveryError("executor stdout changed before its result was interpreted")
+        if cli == "codex":
+            try:
+                with open(os.path.join(directory, "last-message.txt"), "rb") as stream:
+                    message_bytes = stream.read()
+            except OSError as exc:
+                raise DeliveryError("Codex last-message file is unreadable") from exc
+            if hashlib.sha256(message_bytes).hexdigest() != result.get("last_message_sha256"):
+                raise DeliveryError("Codex last-message changed after its process record; refusing to recover it")
+            session_id, response = parse_codex_bytes(stdout_bytes, message_bytes)
+            if expected_session and session_id != expected_session:
+                raise DeliveryError("Codex resumed a different executor thread")
+            if update_state_session:
+                self.state["executor_session_id"] = session_id
+            result["executor_response"] = redact_value(response)
+            result["usage"] = response.get("usage")
+            result["rollout_identity"] = verify_codex_rollout(session_id, executor, self.repository)
+            result["delegation_metrics"] = codex_delegation_metrics(
+                result["rollout_identity"].get("path"), os.path.join(directory, "stdout.json"),
+                response.get("usage"), result["duration_seconds"])
+            failure = None
+            if result["exit_code"] != 0:
+                failure = f"Codex CLI exited {result['exit_code']}"
+            if response["is_error"]:
+                failure = (failure + "; " if failure else "") + "Codex stream contains turn.failed/error"
+            if failure is None and not response["completed"]:
+                failure = "Codex stream needs exactly one turn.completed event"
+            if failure is None and result["rollout_identity"]["status"] != "verified":
+                failure = "Codex rollout identity could not be verified"
+            return failure
+        if cli == "kimi":
+            session_id, text = parse_kimi_stream(stdout_bytes, expect_json=False)
+            if expected_session and session_id != expected_session:
+                raise DeliveryError("Kimi resumed a different executor session")
+            if update_state_session:
+                self.state["executor_session_id"] = session_id
+            last_message_path = os.path.join(directory, "last-message.txt")
+            secure_write(last_message_path, redact_text(text))
+            result["last_message"] = relative_path(last_message_path, self.state_dir)
+            result["last_message_sha256"] = sha256_file(last_message_path)
+            result["executor_response"] = {"result": redact_text(text), "completed": True, "is_error": False}
+            identity, usage = verify_kimi_session(session_id, executor)
+            identity = dict(identity)
+            identity["thread_id"] = session_id
+            identity["adapter"] = "kimi"
+            result["rollout_identity"] = identity
+            result["usage"] = usage
+            result["executor_session_id"] = session_id
+            result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                             "duration_seconds": result.get("duration_seconds"),
+                                             "reconciliation": "unavailable"}
+            if result["exit_code"] != 0:
+                return f"Kimi CLI exited {result['exit_code']}"
+            if identity.get("status") != "verified":
+                return "Kimi session identity could not be verified"
+            return None
+        session_id, final_text, usage, meta = parse_pi_bytes(stdout_bytes)
+        if expected_session and session_id != expected_session:
+            raise DeliveryError("Pi resumed a different executor session")
+        if update_state_session:
+            self.state["executor_session_id"] = session_id
+        last_message_path = os.path.join(directory, "last-message.txt")
+        secure_write(last_message_path, redact_text(final_text))
+        result["last_message"] = relative_path(last_message_path, self.state_dir)
+        result["last_message_sha256"] = sha256_file(last_message_path)
+        result["executor_response"] = {"result": redact_text(final_text), "is_error": meta["is_error"],
+                                        "completed": meta["completed"], "usage": usage}
+        identity = verify_pi_session(session_id, executor,
+                                     session_dir or os.path.join(self.state_dir, "pi-sessions", "executor"),
+                                     self.repository)
+        result["rollout_identity"] = identity
+        result["usage"] = usage
+        result["executor_session_id"] = session_id
+        result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                         "duration_seconds": result.get("duration_seconds"),
+                                         "reconciliation": "unavailable"}
+        failure = None
+        if result["exit_code"] != 0:
+            failure = f"Pi CLI exited {result['exit_code']}"
+        if meta["is_error"]:
+            failure = (failure + "; " if failure else "") + "Pi stream ended with an error"
+        if failure is None and not meta["completed"]:
+            failure = "Pi stream needs one agent_settled event"
+        if failure is None and identity.get("status") != "verified":
+            failure = "Pi session identity could not be verified"
+        return failure
+
     def executor_turn(self, checkpoint, instruction, correction):
         attempt_number = len(checkpoint["attempts"]) + 1
         attempt_dir = os.path.join("checkpoints", f"{checkpoint['number']:04d}", f"attempt-{attempt_number:02d}")
@@ -3910,30 +4917,61 @@ class Delivery:
         prompt = render(self.template("executor.md"), {
             "contract": prompt_json_text(self.role_contract("executor")), "checkpoint": checkpoint["name"],
             "instruction": instruction, "correction": correction or "None.",
-            "executor_context": self.executor_context_text()})
+            "executor_context": self.executor_context_text(),
+            "required_changes": prompt_json_text(manifest or []), "stage_name": checkpoint["name"],
+            "role_label": "isolated workspace executor"})
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
         executor = self.contract["executor"]
-        command = list(executor["command"])
-        resumed = self.state["executor_started"]
-        if resumed:
-            if not self.state["executor_session_id"]:
-                raise DeliveryError("cannot resume Codex before its assigned thread ID was persisted")
-            command += ["resume", self.state["executor_session_id"]]
-        command += ["--model", executor["model"], "-c", f'model_reasoning_effort="{executor["effort"]}"',
-                    "-c", f'model_provider="{executor["provider"]}"',
-                    "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
-                    "--strict-config"]
-        if resumed:
-            command += ["-c", 'sandbox_mode="workspace-write"']
-        else:
-            command += ["--sandbox", "workspace-write", "-C", self.repository, "--color", "never"]
-        last_message = os.path.join(directory, "last-message.txt")
-        output_path = os.path.join(directory, "last-message.fifo")
-        command += ["--json", "--output-last-message", output_path, "-"]
+        cli = role_cli(executor, "executor")
         binding = {"checkpoint": checkpoint["number"], "attempt": attempt_number,
                    "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+        stdin_text = None
+        output_path = None
+        if cli == "codex":
+            command = list(executor["command"])
+            resumed = self.state["executor_started"]
+            if resumed:
+                if not self.state["executor_session_id"]:
+                    raise DeliveryError("cannot resume Codex before its assigned thread ID was persisted")
+                command += ["resume", self.state["executor_session_id"]]
+            command += ["--model", executor["model"], "-c", f'model_reasoning_effort="{executor["effort"]}"',
+                        "-c", f'model_provider="{executor["provider"]}"',
+                        "-c", 'cli_auth_credentials_store="auto"',
+                        "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
+                        "--strict-config"]
+            if resumed:
+                command += ["-c", 'sandbox_mode="workspace-write"']
+            else:
+                command += ["--sandbox", "workspace-write", "-C", self.repository, "--color", "never"]
+            output_path = os.path.join(directory, "last-message.fifo")
+            command += ["--json", "--output-last-message", output_path, "-"]
+            stdin_text = prompt
+        elif cli == "kimi":
+            ensure_kimi_thinking_effort(executor["home"], executor["effort"])
+            command = list(executor["command"])
+            if self.state["executor_started"]:
+                if not self.state["executor_session_id"]:
+                    raise DeliveryError("cannot resume Kimi before its assigned session ID was persisted")
+                command += ["-S", self.state["executor_session_id"]]
+            else:
+                profile_path = os.path.join(self.state_dir, "executor-0-agent.md")
+                secure_write(profile_path, "---\nname: supervised-delivery-executor\n"
+                             "description: Isolated workspace executor\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                             "  - Edit\n  - Write\n  - Bash\n---\nWork only in the isolated workspace.\n")
+                command += ["--agent-file", profile_path]
+            command += ["-p", prompt_argument(prompt, prompt_path, "executor"),
+                        "--output-format", "stream-json",
+                        "--model", executor.get("model_alias", executor["model"]), "--yolo"]
+        else:
+            pi_session_dir = os.path.join(self.state_dir, "pi-sessions", "executor")
+            os.makedirs(pi_session_dir, mode=0o700, exist_ok=True)
+            pi_session_id = self.state["executor_session_id"] or str(uuid.uuid4())
+            self.state["executor_session_id"] = pi_session_id
+            command = list(executor["command"]) + _pi_common_flags(executor) + [
+                "--tools", "read,bash,edit,write,grep,find,ls", "--no-mcp", "--session-dir", pi_session_dir,
+                "--session-id", pi_session_id, "--", prompt_argument(prompt, prompt_path, "executor")]
         intent = self.admit_call("executor", "", directory, command, binding)
         self.state["status"] = "running"
         self.save()
@@ -3943,19 +4981,28 @@ class Delivery:
             intent["status"] = "started"
             self.save()
 
+        executor_timeout = min(executor.get("timeout_seconds", 3600), self.remaining_seconds())
         with FileLock(os.path.join(self.state_dir, "executor.lock")):
             result = run_process(command, self.repository, os.path.join(directory, "stdout.json"),
-                                 os.path.join(directory, "stderr.log"), self.remaining_seconds(), stdin_text=prompt,
+                                 os.path.join(directory, "stderr.log"), executor_timeout, stdin_text=stdin_text,
                                  lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
-                                 start_marker=os.path.join(directory, "started"), home=executor["home"])
-        message = redact_malformed_text(result.pop("aux_output").decode("utf-8", errors="replace"))
-        secure_write(last_message, message)
-        result.update({"argv": command, "cwd": self.repository, "stdout": relative_path(directory, self.state_dir) + "/stdout.json",
-                       "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
-                       "last_message": relative_path(last_message, self.state_dir)})
-        result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.json"))
-        result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
-        result["last_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+                                 start_marker=os.path.join(directory, "started"),
+                                 home=None if cli == "pi" else executor["home"])
+        if cli == "codex":
+            message = redact_malformed_text(result.pop("aux_output").decode("utf-8", errors="replace"))
+            last_message = os.path.join(directory, "last-message.txt")
+            secure_write(last_message, message)
+            result.update({"argv": command, "cwd": self.repository, "stdout": relative_path(directory, self.state_dir) + "/stdout.json",
+                           "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
+                           "last_message": relative_path(last_message, self.state_dir)})
+            result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.json"))
+            result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+            result["last_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        else:
+            result.update({"argv": command, "cwd": self.repository, "stdout": relative_path(directory, self.state_dir) + "/stdout.json",
+                           "stderr": relative_path(directory, self.state_dir) + "/stderr.log"})
+            result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.json"))
+            result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
         atomic_json(os.path.join(directory, "process.json"), result)
         self.complete_executor_turn(checkpoint, directory, result)
 
@@ -3978,41 +5025,14 @@ class Delivery:
         active["required_change_failures"] = [item["path"] + ": " + item["reason"] for item in required_results if not item["pass"]]
         result["required_changes"] = required_results
         result["required_changes_ok"] = not active["required_change_failures"]
+        cli = role_cli(self.contract["executor"], "executor")
+        adapter_label = {"kimi": "Kimi", "codex": "Codex", "pi": "Pi"}[cli]
         if result["exit_code"] == 127:
-            raise DeliveryError(f"Codex executor CLI could not start; see {directory}")
-        failure = None
-        if result["timed_out"]:
-            failure = "Codex executor timed out; evidence covers the actual partial workspace"
-        else:
-            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
-                stdout_bytes = stream.read()
-            if hashlib.sha256(stdout_bytes).hexdigest() != result["stdout_sha256"]:
-                raise DeliveryError("executor stdout changed before its result was interpreted")
-            try:
-                with open(os.path.join(directory, "last-message.txt"), "rb") as stream:
-                    message_bytes = stream.read()
-            except OSError as exc:
-                raise DeliveryError("Codex last-message file is unreadable") from exc
-            if hashlib.sha256(message_bytes).hexdigest() != result.get("last_message_sha256"):
-                raise DeliveryError("Codex last-message changed after its process record; refusing to recover it")
-            session_id, response = parse_codex_bytes(stdout_bytes, message_bytes)
-            if self.state["executor_session_id"] and session_id != self.state["executor_session_id"]:
-                raise DeliveryError("Codex resumed a different executor thread")
-            self.state["executor_session_id"] = session_id
-            result["executor_response"] = redact_value(response)
-            result["usage"] = response.get("usage")
-            result["rollout_identity"] = verify_codex_rollout(session_id, self.contract["executor"], self.repository)
-            result["delegation_metrics"] = codex_delegation_metrics(
-                result["rollout_identity"].get("path"), os.path.join(directory, "stdout.json"),
-                response.get("usage"), result["duration_seconds"])
-            if result["exit_code"] != 0:
-                failure = f"Codex CLI exited {result['exit_code']}"
-            if response["is_error"]:
-                failure = (failure + "; " if failure else "") + "Codex stream contains turn.failed/error"
-            if failure is None and not response["completed"]:
-                failure = "Codex stream needs exactly one turn.completed event"
-            if failure is None and result["rollout_identity"]["status"] != "verified":
-                failure = "Codex rollout identity could not be verified"
+            raise DeliveryError(f"{adapter_label} executor CLI could not start; see {directory}")
+        failure = self._executor_adapter_outcome(
+            directory, result, expected_session=self.state.get("executor_session_id"),
+            session_dir=os.path.join(self.state_dir, "pi-sessions", "executor") if cli == "pi" else None,
+            update_state_session=True)
         active["executor_stdout_sha256"] = result["stdout_sha256"]
         active["executor_stderr_sha256"] = result["stderr_sha256"]
         active["executor_process"] = copy.deepcopy(result)
@@ -4026,6 +5046,313 @@ class Delivery:
         self.event("executor_turn", checkpoint=checkpoint["number"], attempt=active["number"],
                    exit_code=result["exit_code"], resumed="resume" in result["argv"], changed_paths=changes,
                    required_changes_ok=result["required_changes_ok"])
+
+    def _parallel_scope_failures(self, checkpoint, pre_wave_path):
+        if not os.path.isfile(pre_wave_path):
+            return ["parallel pre-wave snapshot is missing"]
+        before = load_json(pre_wave_path)
+        after = snapshot_tree(self.repository)
+        stages = checkpoint.get("stages", [])
+
+        def in_scope(path):
+            for stage in stages:
+                writes = stage.get("writes") or []
+                if allowed(path, writes):
+                    return True
+                probe = path + "/__parallel_scope_probe__"
+                if allowed(probe, writes):
+                    return True
+                for pattern in writes:
+                    literal_parts = []
+                    for part in pattern.split("/"):
+                        if any(character in part for character in "*?["):
+                            break
+                        literal_parts.append(part)
+                    prefix = "/".join(literal_parts)
+                    if prefix == path or prefix.startswith(path + "/"):
+                        return True
+            return False
+
+        return [f"parallel stage writes scope violation: {path}" for path in changed_paths(before, after)
+                if path != "." and not in_scope(path)]
+
+    def _finish_parallel_lane(self, lane, intent, result):
+        executor = self.contract["executor"]
+        cli = role_cli(executor, "executor")
+        label = {"kimi": "Kimi", "codex": "Codex", "pi": "Pi"}[cli]
+        directory = os.path.join(self.state_dir, lane["executor_log"])
+        already_outcome = isinstance(result.get("executor_response"), dict) and "rollout_identity" in result
+        if cli == "codex" and not already_outcome:
+            aux_bytes = result.pop("aux_output", None)
+            if aux_bytes is not None:
+                message = redact_malformed_text(aux_bytes.decode("utf-8", errors="replace"))
+                secure_write(os.path.join(directory, "last-message.txt"), message)
+                result["last_message"] = relative_path(os.path.join(directory, "last-message.txt"), self.state_dir)
+                result["last_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+            elif "last_message_sha256" not in result and os.path.isfile(os.path.join(directory, "last-message.txt")):
+                result["last_message"] = relative_path(os.path.join(directory, "last-message.txt"), self.state_dir)
+                result["last_message_sha256"] = sha256_file(os.path.join(directory, "last-message.txt"))
+        result.update({"argv": lane.get("argv") or result.get("argv"), "cwd": self.repository,
+                       "stdout": lane["executor_log"] + "/stdout.json", "stderr": lane["executor_log"] + "/stderr.log"})
+        if cli == "codex" and "last_message" not in result:
+            result["last_message"] = lane["executor_log"] + "/last-message.txt"
+        result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.json"))
+        result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+        if not already_outcome:
+            atomic_json(os.path.join(directory, "process.json"), result)
+        if result.get("exit_code") == 127:
+            raise DeliveryError(f"{label} executor CLI could not start; see {directory}")
+        required_results = evaluate_required_changes(lane.get("required_changes", []), self.baseline, self.repository)
+        lane["required_change_results"] = required_results
+        lane["required_change_failures"] = [item["path"] + ": " + item["reason"] for item in required_results if not item["pass"]]
+        result["required_changes"] = required_results
+        result["required_changes_ok"] = not lane["required_change_failures"]
+        if already_outcome:
+            failure = result.get("executor_failure")
+            if failure is None and result.get("exit_code") not in (0, None):
+                failure = f"{label} CLI exited {result['exit_code']}"
+        else:
+            try:
+                failure = self._executor_adapter_outcome(
+                    directory, result, expected_session=lane.get("session_id"),
+                    session_dir=lane.get("session_dir"), update_state_session=False)
+            except DeliveryError as exc:
+                failure = str(exc)
+            result["executor_failure"] = failure
+        lane["executor_failure"] = failure
+        identity = result.get("rollout_identity") or {}
+        lane["rollout_identity"] = copy.deepcopy(identity)
+        lane["session_id"] = identity.get("thread_id") or identity.get("session_id") or result.get("executor_session_id") or lane.get("session_id")
+        lane["executor_stdout_sha256"] = result["stdout_sha256"]
+        lane["executor_stderr_sha256"] = result["stderr_sha256"]
+        atomic_json(os.path.join(directory, "process.json"), result)
+        lane["executor_process_sha256"] = sha256_file(os.path.join(directory, "process.json"))
+        lane["executor_process"] = copy.deepcopy(result)
+        lane["status"] = "processed"
+        intent_obj = intent if intent is not None else self.intent_for(directory)
+        if intent_obj is not None:
+            self.complete_intent(intent_obj, result, save=False)
+        return lane
+
+    def _aggregate_parallel_attempt(self, checkpoint, lane_records, changes):
+        active = self.state["active_attempt"]
+        attempt_dir = os.path.join(self.state_dir, active["directory"])
+        scope_failures = self._parallel_scope_failures(checkpoint, os.path.join(attempt_dir, "pre-wave-tree.json"))
+        combined_results = []
+        combined_failures = []
+        outcome_failures = []
+        for lane in lane_records:
+            combined_results.extend(lane.get("required_change_results") or [])
+            combined_failures.extend(lane.get("required_change_failures") or [])
+            if lane.get("executor_failure"):
+                outcome_failures.append(lane["executor_failure"])
+        outcome_failures.extend(scope_failures)
+        first_lane = lane_records[0] if lane_records else {}
+        first_process = first_lane.get("executor_process") or {}
+        active["lanes"] = lane_records
+        active["executor_log"] = first_lane.get("executor_log")
+        active["executor_process"] = copy.deepcopy(first_process) if first_process else None
+        active["executor_stdout_sha256"] = first_lane.get("executor_stdout_sha256")
+        active["executor_stderr_sha256"] = first_lane.get("executor_stderr_sha256")
+        active["required_change_results"] = combined_results
+        active["required_change_failures"] = combined_failures
+        active["executor_failure"] = "; ".join(outcome_failures) if outcome_failures else None
+        lane_sessions = {str(lane.get("lane_index")): lane.get("session_id") for lane in lane_records if lane.get("session_id")}
+        if lane_sessions:
+            self.state["executor_lane_sessions"] = lane_sessions
+            self.state["executor_session_id"] = lane_sessions.get("0") or self.state.get("executor_session_id")
+        if any(lane.get("started") or lane.get("executor_process") for lane in lane_records):
+            self.state["executor_started"] = True
+        self.state["phase"] = "checks"
+        self.save()
+        self.event("executor_turn", checkpoint=checkpoint["number"], attempt=active["number"],
+                   exit_code=first_process.get("exit_code"), parallel=True, lanes=len(lane_records),
+                   resumed=any("resume" in (lane.get("argv") or []) for lane in lane_records),
+                   changed_paths=changes, required_changes_ok=not combined_failures)
+
+    def _recover_parallel_executor_turn(self, checkpoint):
+        active = self.state["active_attempt"]
+        lanes = active.get("lanes") or []
+        if not lanes:
+            raise DeliveryError("parallel executor active attempt has no lane records; owner reconciliation is required")
+        self.guard_secret_files("executor")
+        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        self.guard_git()
+        lane_records = []
+        for lane in lanes:
+            directory = os.path.join(self.state_dir, lane["executor_log"])
+            process_path = os.path.join(directory, "process.json")
+            if os.path.isfile(process_path):
+                lane_records.append(self._finish_parallel_lane(lane, self.intent_for(directory), load_json(process_path)))
+                continue
+            intent = self.intent_for(directory)
+            if intent is not None and intent.get("status") in ("intended", "started", "reconciliation_required") \
+                    and not self.retry_allowed(directory):
+                raise DeliveryError(f"executor intent {intent['intent_id']} has an unknown outcome; "
+                                    "owner reconciliation is required before any further call")
+            required_results = evaluate_required_changes(lane.get("required_changes", []), self.baseline, self.repository)
+            lane["required_change_results"] = required_results
+            lane["required_change_failures"] = [item["path"] + ": " + item["reason"] for item in required_results if not item["pass"]]
+            lane["executor_failure"] = "previous parallel executor lane was interrupted; evidence covers the actual partial workspace"
+            lane["rollout_identity"] = lane.get("rollout_identity") or {}
+            lane["executor_stdout_sha256"] = optional_sha256_file(os.path.join(directory, "stdout.json"))
+            lane["executor_stderr_sha256"] = optional_sha256_file(os.path.join(directory, "stderr.log"))
+            lane["executor_process_sha256"] = None
+            lane["executor_process"] = None
+            lane["status"] = "interrupted"
+            lane_records.append(lane)
+        self._aggregate_parallel_attempt(checkpoint, lane_records, changes)
+
+    def parallel_executor_turn(self, checkpoint):
+        existing_active = self.state.get("active_attempt")
+        if existing_active and existing_active.get("parallel"):
+            self._recover_parallel_executor_turn(checkpoint)
+            return
+        stages = checkpoint.get("stages") or []
+        if len(stages) != 2:
+            raise DeliveryError("parallel executor turn requires exactly two stages")
+        executor = self.contract["executor"]
+        cli = role_cli(executor, "executor")
+        if cli == "kimi":
+            ensure_kimi_thinking_effort(executor["home"], executor["effort"])
+        attempt_number = len(checkpoint["attempts"]) + 1
+        attempt_dir = os.path.join("checkpoints", f"{checkpoint['number']:04d}", f"attempt-{attempt_number:02d}")
+        attempt_abs = os.path.join(self.state_dir, attempt_dir)
+        os.makedirs(attempt_abs, mode=0o700, exist_ok=True)
+        correction = self.state.get("pending_correction") or "None."
+        existing_sessions = self.state.get("executor_lane_sessions") or {}
+        lanes = []
+        prompts = []
+        combined_manifest = []
+        for index, stage in enumerate(stages):
+            global_turn = self.state["executor_turns"] + index + 1
+            lane_dir_rel = os.path.join(attempt_dir, f"lane-{index}-executor-turn-{global_turn:04d}")
+            lane_abs = os.path.join(self.state_dir, lane_dir_rel)
+            os.makedirs(lane_abs, mode=0o700, exist_ok=True)
+            lane_manifest = copy.deepcopy(stage.get("required_changes") or [])
+            combined_manifest.extend(copy.deepcopy(lane_manifest))
+            prompt = render(self.template("executor.md"), {
+                "contract": prompt_json_text(self.role_contract("executor")), "checkpoint": stage["checkpoint"],
+                "instruction": stage["instruction"], "correction": correction,
+                "executor_context": self.executor_context_text(),
+                "required_changes": prompt_json_text(lane_manifest), "stage_name": stage["checkpoint"],
+                "role_label": f"parallel executor lane {index}"})
+            prompt = redact_text(prompt)
+            secure_write(os.path.join(lane_abs, "prompt.txt"), prompt)
+            prompts.append(prompt)
+            lane_session = existing_sessions.get(str(index))
+            if index == 0 and lane_session is None and self.state.get("executor_started") and self.state.get("executor_session_id"):
+                lane_session = self.state["executor_session_id"]
+            lane_session_dir = None
+            if cli == "pi":
+                lane_session = lane_session or str(uuid.uuid4())
+                lane_session_dir = os.path.join(self.state_dir, "pi-sessions", f"executor-lane-{index}")
+                os.makedirs(lane_session_dir, mode=0o700, exist_ok=True)
+            lanes.append({
+                "lane_index": index, "stage": copy.deepcopy(stage), "directory": lane_dir_rel,
+                "executor_log": lane_dir_rel, "session_id": lane_session, "session_dir": lane_session_dir,
+                "required_changes": lane_manifest, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                "intent_id": None, "status": "prepared", "started": False,
+            })
+        atomic_json(os.path.join(attempt_abs, "required-changes.json"), combined_manifest)
+        checkpoint["required_changes"] = copy.deepcopy(combined_manifest)
+        atomic_json(os.path.join(attempt_abs, "pre-wave-tree.json"), snapshot_tree(self.repository))
+        self.state["active_attempt"] = {
+            "number": attempt_number, "directory": attempt_dir, "required_changes": combined_manifest,
+            "required_change_results": None, "required_change_failures": [],
+            "executor_log": lanes[0]["executor_log"],
+            "executor_stdout_sha256": None, "executor_stderr_sha256": None, "executor_process": None,
+            "executor_failure": "executor turn did not return", "checks": [], "artifacts": [], "reviews": [],
+            "evidence_revision": 0, "evidence": None, "evidence_sha256": None, "evidence_tree_sha256": None,
+            "apply_backups": {}, "retained_backups": {}, "directory_intents": {}, "check_rounds": 1,
+            "accepted_records": None, "parallel": True, "lanes": lanes,
+        }
+        if cli == "pi":
+            self.state["executor_lane_sessions"] = {str(lane["lane_index"]): lane["session_id"] for lane in lanes}
+            self.state["executor_session_id"] = lanes[0]["session_id"]
+        self.save()
+        lane_stdin = []
+        lane_aux = []
+        intents = []
+        for index, lane in enumerate(lanes):
+            lane_abs = os.path.join(self.state_dir, lane["executor_log"])
+            prompt = prompts[index]
+            prompt_path = os.path.join(lane_abs, "prompt.txt")
+            lane_session = lane.get("session_id")
+            stdin_text = None
+            aux_path = None
+            if cli == "codex":
+                command = list(executor["command"])
+                if lane_session:
+                    command += ["resume", lane_session]
+                command += ["--model", executor["model"], "-c", f'model_reasoning_effort="{executor["effort"]}"',
+                            "-c", f'model_provider="{executor["provider"]}"',
+                            "-c", 'cli_auth_credentials_store="auto"',
+                            "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
+                            "--strict-config"]
+                if lane_session:
+                    command += ["-c", 'sandbox_mode="workspace-write"']
+                else:
+                    command += ["--sandbox", "workspace-write", "-C", self.repository, "--color", "never"]
+                aux_path = os.path.join(lane_abs, "last-message.fifo")
+                command += ["--json", "--output-last-message", aux_path, "-"]
+                stdin_text = prompt
+            elif cli == "kimi":
+                command = list(executor["command"])
+                if lane_session:
+                    command += ["-S", lane_session]
+                else:
+                    profile_path = os.path.join(self.state_dir, f"executor-{index}-agent.md")
+                    secure_write(profile_path, "---\nname: supervised-delivery-executor\n"
+                                 "description: Isolated workspace executor\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                                 "  - Edit\n  - Write\n  - Bash\n---\nWork only in the isolated workspace.\n")
+                    command += ["--agent-file", profile_path]
+                command += ["-p", prompt_argument(prompt, prompt_path, "executor"),
+                            "--output-format", "stream-json",
+                            "--model", executor.get("model_alias", executor["model"]), "--yolo"]
+            else:
+                command = list(executor["command"]) + _pi_common_flags(executor) + [
+                    "--tools", "read,bash,edit,write,grep,find,ls", "--no-mcp", "--session-dir", lane["session_dir"],
+                    "--session-id", lane_session, "--", prompt_argument(prompt, prompt_path, "executor")]
+            lane["argv"] = command
+            lane_stdin.append(stdin_text)
+            lane_aux.append(aux_path)
+            binding = {"checkpoint": checkpoint["number"], "attempt": attempt_number, "lane": index,
+                       "prompt_sha256": lane["prompt_sha256"]}
+            intents.append(self.admit_call("executor", "", lane_abs, command, binding))
+            lane["intent_id"] = intents[-1]["intent_id"]
+        self.state["status"] = "running"
+        self.save()
+        timeouts = [min(executor.get("timeout_seconds", 3600), self.remaining_seconds()) for _lane in lanes]
+
+        def run_lane(index):
+            lane = lanes[index]
+            lane_abs = os.path.join(self.state_dir, lane["executor_log"])
+            intent = intents[index]
+
+            def mark_started_no_save():
+                intent["status"] = "started"
+                lane["started"] = True
+
+            return run_process(lane["argv"], self.repository, os.path.join(lane_abs, "stdout.json"),
+                               os.path.join(lane_abs, "stderr.log"), timeouts[index], stdin_text=lane_stdin[index],
+                               lock_fd=self.repository_lock.stream.fileno(), aux_path=lane_aux[index],
+                               on_start=mark_started_no_save, start_marker=os.path.join(lane_abs, "started"),
+                               home=None if cli == "pi" else executor["home"])
+
+        results = [None] * len(lanes)
+        with FileLock(os.path.join(self.state_dir, "executor.lock")):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(run_lane, index) for index in range(len(lanes))]
+                for index, future in enumerate(futures):
+                    results[index] = future.result()
+        self.guard_secret_files("executor")
+        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        self.guard_git()
+        lane_records = []
+        for index, lane in enumerate(lanes):
+            lane_records.append(self._finish_parallel_lane(lane, intents[index], results[index]))
+        self._aggregate_parallel_attempt(checkpoint, lane_records, changes)
 
     def invalidate_active_evidence(self):
         active = self.state["active_attempt"]
@@ -4222,8 +5549,13 @@ class Delivery:
         self.save()
 
     def base_ok(self, active):
+        parallel_ok = not active.get("parallel") or (
+            len(active.get("lanes") or []) == 2
+            and all((lane.get("rollout_identity") or {}).get("status") == "verified"
+                    for lane in active.get("lanes") or []))
         return isinstance(active.get("executor_process"), dict) and not active["executor_failure"] \
             and (active["executor_process"].get("rollout_identity") or {}).get("status") == "verified" \
+            and parallel_ok \
             and not active.get("required_change_failures") \
             and not active.get("deterministic_review_violations") \
             and all(x["exit_code"] == 0 for x in active["checks"]) \
@@ -4418,6 +5750,17 @@ class Delivery:
             (os.path.join(self.state_dir, evidence["executor_log"], "stderr.log"), evidence["executor_stderr_sha256"]),
             (os.path.join(self.state_dir, evidence["executor_log"], "process.json"), evidence["executor_process_sha256"]),
         ]
+        for lane in evidence.get("lanes") or []:
+            if lane.get("executor_log"):
+                if lane.get("executor_stdout_sha256"):
+                    references.append((os.path.join(self.state_dir, lane["executor_log"], "stdout.json"),
+                                       lane["executor_stdout_sha256"]))
+                if lane.get("executor_stderr_sha256"):
+                    references.append((os.path.join(self.state_dir, lane["executor_log"], "stderr.log"),
+                                       lane["executor_stderr_sha256"]))
+                if lane.get("executor_process_sha256"):
+                    references.append((os.path.join(self.state_dir, lane["executor_log"], "process.json"),
+                                       lane["executor_process_sha256"]))
         for item in evidence["checks"] + evidence["reviews"]:
             for stream_name in ("stdout", "stderr"):
                 expected_key = stream_name + "_sha256"
@@ -4430,10 +5773,33 @@ class Delivery:
         self.verify_review_bundle(evidence)
 
     def verify_acceptance_identities(self, evidence):
-        rollout = evidence.get("rollout_identity") or {}
-        current = verify_codex_rollout(rollout.get("thread_id"), self.contract["executor"], self.repository)
-        if current.get("status") != "verified" or current.get("identity_sha256") != rollout.get("identity_sha256"):
-            raise DeliveryError("accepted executor rollout identity is missing or changed")
+        executor = self.contract["executor"]
+
+        def session_dir_for(identity, fallback):
+            path = identity.get("path") if isinstance(identity, dict) else None
+            if isinstance(path, str) and path:
+                return os.path.dirname(path)
+            return fallback
+
+        def verify_one(identity_record, fallback_session_dir):
+            record = identity_record or {}
+            sid = record.get("thread_id") or record.get("session_id")
+            current = verify_role_identity(executor, sid, self.repository,
+                                           session_dir=session_dir_for(record, fallback_session_dir))
+            if current.get("status") != "verified" or current.get("identity_sha256") != record.get("identity_sha256"):
+                raise DeliveryError("accepted executor rollout identity is missing or changed")
+
+        verify_one(evidence.get("rollout_identity"), os.path.join(self.state_dir, "pi-sessions", "executor"))
+        for lane in evidence.get("lanes") or []:
+            lane_identity = lane.get("rollout_identity") or {}
+            if lane_identity.get("status") != "verified":
+                continue
+            lane_dir = lane.get("session_dir")
+            fallback = os.path.join(self.state_dir, lane_dir) if isinstance(lane_dir, str) and lane_dir \
+                and not os.path.isabs(lane_dir) else lane_dir
+            if not fallback:
+                fallback = os.path.join(self.state_dir, "pi-sessions", f"executor-lane-{lane.get('index')}")
+            verify_one(lane_identity, fallback)
         reviewers = {reviewer["id"]: reviewer for reviewer in self.contract["reviewers"]}
         for review in evidence.get("reviews", []):
             if review["id"] in reviewers:
@@ -4496,6 +5862,22 @@ class Delivery:
             "diff_stat": git_output(self.repository, ["diff", "--stat", "HEAD"]),
             "diff_numstat": git_output(self.repository, ["diff", "--numstat", "HEAD"]),
         }
+        if active.get("parallel"):
+            lane_evidence = []
+            for lane in active.get("lanes", []):
+                lane_session_dir = lane.get("session_dir")
+                lane_evidence.append({
+                    "index": lane.get("lane_index"), "executor_log": lane.get("executor_log"),
+                    "executor_stdout_sha256": lane.get("executor_stdout_sha256"),
+                    "executor_stderr_sha256": lane.get("executor_stderr_sha256"),
+                    "executor_process_sha256": lane.get("executor_process_sha256"),
+                    "rollout_identity": copy.deepcopy(lane.get("rollout_identity")),
+                    "session_dir": relative_path(lane_session_dir, self.state_dir) if lane_session_dir else None,
+                    "executor_failure": lane.get("executor_failure"),
+                    "required_change_failures": list(lane.get("required_change_failures") or []),
+                })
+            evidence["lanes"] = lane_evidence
+            evidence["lane_evidence"] = copy.deepcopy(lane_evidence)
         evidence["failures"] = ([active["executor_failure"]] if active["executor_failure"] else []) \
             + list(active.get("required_change_failures", [])) \
             + [f"check {x['id']} exited {x['exit_code']}" for x in active["checks"] if x["exit_code"] != 0] \
@@ -4610,10 +5992,23 @@ class Delivery:
 
     def verify_saved_reviewer_identity(self, result, reviewer):
         thread_id = result.get("thread_id")
-        if not valid_id(thread_id, "codex"):
+        cli = role_cli(reviewer, f"reviewer {reviewer['id']}")
+        valid_thread = valid_id(thread_id, "kimi") if cli == "kimi" else valid_id(thread_id, "codex")
+        if not valid_thread:
             raise DeliveryError(f"saved reviewer {reviewer['id']} has no valid thread identity")
-        identity = verify_codex_rollout(thread_id, reviewer, self.repository)
-        recorded = result.get("reviewer_identity", {})
+        recorded = result.get("reviewer_identity", {}) or {}
+        if cli == "kimi":
+            identity, _usage = verify_kimi_session(thread_id, reviewer)
+            identity = dict(identity)
+            identity["thread_id"] = thread_id
+            identity["adapter"] = "kimi"
+        elif cli == "pi":
+            recorded_path = recorded.get("path")
+            session_dir = os.path.dirname(recorded_path) if isinstance(recorded_path, str) and recorded_path else os.path.join(
+                self.state_dir, "pi-sessions", f"reviewer-{reviewer['id']}")
+            identity = verify_pi_session(thread_id, reviewer, session_dir, self.repository)
+        else:
+            identity = verify_codex_rollout(thread_id, reviewer, self.repository)
         if identity.get("status") != "verified" or recorded.get("identity_sha256") != identity.get("identity_sha256") \
                 or recorded.get("thread_id") != thread_id:
             raise DeliveryError(f"saved reviewer {reviewer['id']} identity is missing, ambiguous or changed")
@@ -4621,9 +6016,109 @@ class Delivery:
         if isinstance(verdict, dict) and (verdict.get("thread_id") != thread_id
                                          or verdict.get("identity_sha256") != identity["identity_sha256"]):
             raise DeliveryError(f"saved reviewer {reviewer['id']} verdict is not bound to its verified identity")
-        if thread_id not in self.state["reviewer_thread_ids"]:
-            self.state["reviewer_thread_ids"].append(thread_id)
+        thread_ids = self.state.setdefault("reviewer_thread_ids", [])
+        if thread_id not in thread_ids:
+            thread_ids.append(thread_id)
         return identity
+
+    def _reviewer_kimi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest):
+        session_id = None
+        try:
+            with open(os.path.join(directory, "stdout.log"), "rb") as stream:
+                stdout_bytes = stream.read()
+            if result.get("output_truncated"):
+                raise DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
+            session_id, candidate_obj = parse_kimi_bytes(stdout_bytes)
+            identity, usage = verify_kimi_session(session_id, reviewer)
+            executor_sessions = {self.state.get("executor_session_id"), self.state.get("controller_session_id")} \
+                | set((self.state.get("executor_lane_sessions") or {}).values())
+            executor_sessions.discard(None)
+            if session_id in self.state["reviewer_thread_ids"] or session_id in executor_sessions:
+                raise DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
+            if identity.get("status") != "verified":
+                raise DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
+            candidate = redact_value(candidate_obj)
+            self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
+            try:
+                accepted_identity, _accepted_usage = verify_kimi_session(session_id, reviewer)
+            except DeliveryError as exc:
+                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance") from exc
+            if accepted_identity.get("identity_sha256") != identity["identity_sha256"]:
+                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance")
+            candidate["thread_id"] = session_id
+            candidate["identity_sha256"] = identity["identity_sha256"]
+            identity = dict(identity)
+            identity["thread_id"] = session_id
+            identity["adapter"] = "kimi"
+            self.state["reviewer_thread_ids"].append(session_id)
+            result["thread_id"] = session_id
+            result["reviewer_identity"] = identity
+            result["usage"] = usage
+            result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                             "duration_seconds": result.get("duration_seconds"),
+                                             "reconciliation": "unavailable"}
+            return candidate, None
+        except (DeliveryError, UnicodeDecodeError) as exc:
+            if isinstance(session_id, str):
+                result["thread_id"] = session_id
+                try:
+                    recovered_identity, _recovered_usage = verify_kimi_session(session_id, reviewer)
+                    recovered_identity = dict(recovered_identity)
+                    recovered_identity["thread_id"] = session_id
+                    recovered_identity["adapter"] = "kimi"
+                    result["reviewer_identity"] = recovered_identity
+                except DeliveryError:
+                    pass
+            return None, str(exc)
+
+    def _reviewer_pi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, session_dir, expected_session_id):
+        session_id = None
+        try:
+            with open(os.path.join(directory, "stdout.log"), "rb") as stream:
+                stdout_bytes = stream.read()
+            if result.get("output_truncated"):
+                raise DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
+            session_id, final_text, usage, meta = parse_pi_bytes(stdout_bytes)
+            if expected_session_id and session_id != expected_session_id:
+                raise DeliveryError(f"reviewer {reviewer_id} resumed a different session")
+            executor_sessions = {self.state.get("executor_session_id"), self.state.get("controller_session_id")} \
+                | set((self.state.get("executor_lane_sessions") or {}).values())
+            executor_sessions.discard(None)
+            if session_id in self.state["reviewer_thread_ids"] or session_id in executor_sessions:
+                raise DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
+            identity = verify_pi_session(session_id, reviewer, session_dir, self.repository)
+            if identity.get("status") != "verified":
+                raise DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
+            if result["exit_code"] == 0 and (meta["is_error"] or not meta["completed"]):
+                raise DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Pi turn")
+            if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", final_text):
+                raise DeliveryError("reviewer verdict contains private key material and was discarded")
+            candidate = redact_value(parse_json_document(final_text, f"reviewer {reviewer_id}"))
+            self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
+            try:
+                accepted_identity = verify_pi_session(session_id, reviewer, session_dir, self.repository)
+            except DeliveryError as exc:
+                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance") from exc
+            if accepted_identity.get("identity_sha256") != identity["identity_sha256"]:
+                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance")
+            candidate["thread_id"] = session_id
+            candidate["identity_sha256"] = identity["identity_sha256"]
+            self.state["reviewer_thread_ids"].append(session_id)
+            result["thread_id"] = session_id
+            result["reviewer_identity"] = identity
+            result["usage"] = usage
+            result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                             "duration_seconds": result.get("duration_seconds"),
+                                             "reconciliation": "unavailable"}
+            return candidate, None
+        except (DeliveryError, UnicodeDecodeError) as exc:
+            if isinstance(session_id, str):
+                result["thread_id"] = session_id
+                try:
+                    result["reviewer_identity"] = verify_pi_session(session_id, reviewer, session_dir, self.repository)
+                except DeliveryError:
+                    pass
+            return None, str(exc)
 
     def review_turn(self, reviewer, checkpoint, attempt, evidence_path):
         reviewer_id = reviewer["id"]
@@ -4714,16 +6209,46 @@ class Delivery:
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
-        output_path = os.path.join(directory, "verdict.fifo")
-        command = list(reviewer["command"]) + [
-            "--model", reviewer["model"], "-c", f'model_reasoning_effort="{reviewer["effort"]}"',
-            "-c", f'model_provider="{reviewer["provider"]}"', "-c", 'sandbox_workspace_write.network_access=false',
-            "--ignore-user-config", "--ignore-rules", "--strict-config", "--color", "never",
-            "--sandbox", "read-only", "-C", self.repository,
-        ]
-        if mode == "one_shot":
-            command += ["--disable", "shell_tool", "--output-schema", schema_path]
-        command += ["--json", "--output-last-message", output_path, "-"]
+        reviewer_cli = role_cli(reviewer, f"reviewer {reviewer_id}")
+        output_path = None
+        stdin_text = None
+        reviewer_pi_session_dir = None
+        reviewer_pi_session_id = None
+        if reviewer_cli == "codex":
+            output_path = os.path.join(directory, "verdict.fifo")
+            command = list(reviewer["command"]) + [
+                "--model", reviewer["model"], "-c", f'model_reasoning_effort="{reviewer["effort"]}"',
+                "-c", f'model_provider="{reviewer["provider"]}"',
+                "-c", 'cli_auth_credentials_store="auto"', "-c", 'sandbox_workspace_write.network_access=false',
+                "--ignore-user-config", "--ignore-rules", "--strict-config", "--color", "never",
+                "--sandbox", "read-only", "-C", self.repository,
+            ]
+            if mode == "one_shot":
+                command += ["--disable", "shell_tool", "--output-schema", schema_path]
+            command += ["--json", "--output-last-message", output_path, "-"]
+            stdin_text = prompt
+        elif reviewer_cli == "kimi":
+            ensure_kimi_thinking_effort(reviewer["home"], reviewer["effort"])
+            profile_path = os.path.join(self.state_dir, f"reviewer-{reviewer_id}-agent.md")
+            secure_write(profile_path, "---\nname: supervised-delivery-reviewer\n"
+                         "description: Read-only evidence reviewer\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                         "disallowedTools:\n  - Shell\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
+                         "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only the supplied evidence and repository.\n")
+            command = list(reviewer["command"]) + [
+                "--agent-file", profile_path, "-p", prompt_argument(prompt, prompt_path, f"reviewer {reviewer_id}"),
+                "--output-format", "stream-json", "--add-dir", self.state_dir,
+                "--model", reviewer.get("model_alias", reviewer["model"])]
+        else:
+            reviewer_pi_session_dir = os.path.join(self.state_dir, "pi-sessions", f"reviewer-{reviewer_id}")
+            os.makedirs(reviewer_pi_session_dir, mode=0o700, exist_ok=True)
+            reviewer_pi_session_id = str(uuid.uuid4())
+            command = list(reviewer["command"]) + _pi_common_flags(reviewer)
+            if mode == "one_shot":
+                command += ["--no-tools", "--no-mcp"]
+            else:
+                command += ["--tools", "read,grep,find,ls", "--no-mcp"]
+            command += ["--session-dir", reviewer_pi_session_dir, "--session-id", reviewer_pi_session_id,
+                        "--", prompt_argument(prompt, prompt_path, f"reviewer {reviewer_id}")]
         binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
         intent = self.admit_call("reviewer", reviewer_id, directory, command, binding)
         self.state.setdefault("reviewer_intents", []).append(
@@ -4739,66 +6264,75 @@ class Delivery:
 
         result = run_process(command, self.repository, os.path.join(directory, "stdout.log"),
                              os.path.join(directory, "stderr.log"),
-                             min(reviewer.get("timeout_seconds", 600), self.remaining_seconds()), prompt,
+                             min(reviewer.get("timeout_seconds", 600), self.remaining_seconds()), stdin_text=stdin_text,
                              lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
-                             start_marker=os.path.join(directory, "started"), home=reviewer["home"])
+                             start_marker=os.path.join(directory, "started"),
+                             home=None if reviewer_cli == "pi" else reviewer["home"])
         if not os.path.isfile(input_path) or sha256_file(input_path) != evidence_digest:
             raise DeliveryError(f"reviewer {reviewer_id} evidence input changed during the call; its verdict is discarded")
         self.guard_unchanged(before, f"reviewer {reviewer_id}")
         self.end_read_only()
         verdict = None
         verdict_error = None
-        aux_output = result.pop("aux_output", b"")
-        try:
-            with open(os.path.join(directory, "stdout.log"), "rb") as stream:
-                stdout_bytes = stream.read()
-            if result.get("output_truncated"):
-                thread_id, response = parse_codex_bytes(stdout_bytes, b"")
-                result["usage"] = response.get("usage")
-                raise DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
+        if reviewer_cli == "codex":
+            aux_output = result.pop("aux_output", b"")
             try:
-                thread_id, response = parse_codex_bytes(stdout_bytes, aux_output)
-            except DeliveryError:
-                thread_id, response = parse_codex_bytes(stdout_bytes, b"")
-                result["usage"] = response.get("usage")
-                raise
-            result["usage"] = response.get("usage")
-            if thread_id in self.state["reviewer_thread_ids"] or thread_id == self.state.get("executor_session_id"):
-                raise DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
-            identity = verify_codex_rollout(thread_id, reviewer, self.repository)
-            if identity.get("status") != "verified":
-                raise DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
-            if result["exit_code"] == 0 and (response["is_error"] or not response["completed"]):
-                raise DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Codex turn")
-            aux_text = aux_output.decode("utf-8")
-            if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", aux_text):
-                raise DeliveryError("reviewer verdict contains private key material and was discarded")
-            candidate = redact_value(parse_json_document(aux_text, f"reviewer {reviewer_id}"))
-            self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
-            try:
-                accepted_identity = verify_codex_rollout(thread_id, reviewer, self.repository)
-            except DeliveryError as exc:
-                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance") from exc
-            if accepted_identity.get("identity_sha256") != identity["identity_sha256"]:
-                raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance")
-            candidate["thread_id"] = thread_id
-            candidate["identity_sha256"] = identity["identity_sha256"]
-            self.state["reviewer_thread_ids"].append(thread_id)
-            verdict = candidate
-            result["thread_id"] = thread_id
-            result["reviewer_identity"] = identity
-            result["delegation_metrics"] = codex_delegation_metrics(
-                identity["path"], os.path.join(directory, "stdout.log"), response.get("usage"), result["duration_seconds"])
-            result["usage"] = response.get("usage")
-        except (DeliveryError, UnicodeDecodeError) as exc:
-            verdict = None
-            verdict_error = str(exc)
-            if "thread_id" in locals() and isinstance(thread_id, str):
-                result["thread_id"] = thread_id
+                with open(os.path.join(directory, "stdout.log"), "rb") as stream:
+                    stdout_bytes = stream.read()
+                if result.get("output_truncated"):
+                    thread_id, response = parse_codex_bytes(stdout_bytes, b"")
+                    result["usage"] = response.get("usage")
+                    raise DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
                 try:
-                    result["reviewer_identity"] = verify_codex_rollout(thread_id, reviewer, self.repository)
+                    thread_id, response = parse_codex_bytes(stdout_bytes, aux_output)
                 except DeliveryError:
-                    pass
+                    thread_id, response = parse_codex_bytes(stdout_bytes, b"")
+                    result["usage"] = response.get("usage")
+                    raise
+                result["usage"] = response.get("usage")
+                if thread_id in self.state["reviewer_thread_ids"] or thread_id == self.state.get("executor_session_id"):
+                    raise DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
+                identity = verify_codex_rollout(thread_id, reviewer, self.repository)
+                if identity.get("status") != "verified":
+                    raise DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
+                if result["exit_code"] == 0 and (response["is_error"] or not response["completed"]):
+                    raise DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Codex turn")
+                aux_text = aux_output.decode("utf-8")
+                if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", aux_text):
+                    raise DeliveryError("reviewer verdict contains private key material and was discarded")
+                candidate = redact_value(parse_json_document(aux_text, f"reviewer {reviewer_id}"))
+                self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
+                try:
+                    accepted_identity = verify_codex_rollout(thread_id, reviewer, self.repository)
+                except DeliveryError as exc:
+                    raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance") from exc
+                if accepted_identity.get("identity_sha256") != identity["identity_sha256"]:
+                    raise DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance")
+                candidate["thread_id"] = thread_id
+                candidate["identity_sha256"] = identity["identity_sha256"]
+                self.state["reviewer_thread_ids"].append(thread_id)
+                verdict = candidate
+                result["thread_id"] = thread_id
+                result["reviewer_identity"] = identity
+                result["delegation_metrics"] = codex_delegation_metrics(
+                    identity["path"], os.path.join(directory, "stdout.log"), response.get("usage"), result["duration_seconds"])
+                result["usage"] = response.get("usage")
+            except (DeliveryError, UnicodeDecodeError) as exc:
+                verdict = None
+                verdict_error = str(exc)
+                if "thread_id" in locals() and isinstance(thread_id, str):
+                    result["thread_id"] = thread_id
+                    try:
+                        result["reviewer_identity"] = verify_codex_rollout(thread_id, reviewer, self.repository)
+                    except DeliveryError:
+                        pass
+        elif reviewer_cli == "kimi":
+            verdict, verdict_error = self._reviewer_kimi_verdict(
+                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest)
+        else:
+            verdict, verdict_error = self._reviewer_pi_verdict(
+                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest,
+                reviewer_pi_session_dir, reviewer_pi_session_id)
         result.update({"id": reviewer_id, "argv": command, "cwd": self.repository,
                        "stdout": relative_path(directory, self.state_dir) + "/stdout.log",
                        "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
@@ -4872,6 +6406,13 @@ class Delivery:
         if self.state["pending_completion"]:
             self.state["status"] = "completed"
             self.state["phase"] = "completed"
+            self.state["completed_at"] = utcnow()
+            summary_doc = session_summary(self.state, self.contract.get("task"))
+            atomic_json(os.path.join(self.state_dir, "session-summary.json"), summary_doc)
+            try:
+                record_run_history(summary_doc, self.source_repository)
+            except (DeliveryError, OSError) as exc:
+                self.event("run_history_record_failed", error=str(exc))
         else:
             self.state["phase"] = "plan"
             self.state["status"] = "ready"
@@ -4908,9 +6449,11 @@ class Delivery:
             return 5
         self.verify_interrupted_read_only()
         if self.state["phase"] == "executor" and self.state["active_attempt"] is not None \
+                and not self.state["active_attempt"].get("parallel") \
                 and self.retry_allowed(self.state["active_attempt"]["executor_log"]):
             self.state["active_attempt"] = None
-        if self.state["phase"] == "executor" and self.state["active_attempt"] is not None:
+        if self.state["phase"] == "executor" and self.state["active_attempt"] is not None \
+                and not self.state["active_attempt"].get("parallel"):
             enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
             self.guard_git()
             marker = os.path.join(self.state_dir, self.state["active_attempt"]["executor_log"], "started")
@@ -4980,6 +6523,11 @@ class Delivery:
                 checkpoint = {"number": number, "name": decision["checkpoint"], "instruction": decision["instruction"],
                               "final": decision["final"], "checks": decision["checks"], "artifacts": decision["artifacts"],
                               "attempts": []}
+                decision_stages = decision.get("stages") or []
+                if len(decision_stages) > 1:
+                    checkpoint["stages"] = copy.deepcopy(decision_stages)
+                    checkpoint["parallel"] = True
+                    checkpoint["required_changes"] = copy.deepcopy(decision.get("required_changes", []))
                 next_state = copy.deepcopy(self.state)
                 next_state["checkpoints"].append(checkpoint)
                 next_state.update({"current_checkpoint": number, "pending_instruction": decision["instruction"],
@@ -5019,7 +6567,10 @@ class Delivery:
                     return 0
                 continue
             if phase == "executor":
-                self.executor_turn(checkpoint, self.state["pending_instruction"], self.state["pending_correction"])
+                if checkpoint.get("parallel"):
+                    self.parallel_executor_turn(checkpoint)
+                else:
+                    self.executor_turn(checkpoint, self.state["pending_instruction"], self.state["pending_correction"])
                 continue
             if phase == "checks":
                 self.checks_turn(checkpoint)
@@ -5240,37 +6791,52 @@ def validate_cli(spec, kind):
         if len(spec["command"]) < 2 or not os.path.isfile(spec["command"][1]):
             raise ContractError(f"offline fake {kind} launcher is unavailable")
         return {"path": path, "version": "offline-fake", "capabilities": ["fixture"]}
-    completed = local_process([path, "--version"], timeout=5)
+    cli = role_cli(spec, kind)
+    completed = local_process([path, "--version"], timeout=60)
     version = completed.stdout.decode("utf-8", "replace").strip()
-    help_command = [path, "--help"] if kind == "controller" else [path, "exec", "--help"]
-    help_text = local_process(help_command, timeout=5).stdout.decode("utf-8", "replace")
-    required = ["--prompt", "--session", "--agent-file", "stream-json"] if kind == "controller" else [
-        "--sandbox", "read-only", "workspace-write", "--ignore-user-config", "--ignore-rules", "--json",
-        "--output-last-message",
-    ]
-    missing = [capability for capability in required if capability not in help_text]
-    if missing:
-        raise ContractError(f"{kind} CLI lacks required capabilities: {', '.join(missing)}")
-    if kind != "controller":
-        resume_help = local_process([path, "exec", "resume", "--help"], timeout=5).stdout.decode("utf-8", "replace")
+    if cli == "kimi":
+        help_command = [path, "--help"]
+        help_text = local_process(help_command, timeout=60).stdout.decode("utf-8", "replace")
+        required = ["--prompt", "--session", "--agent-file", "stream-json"]
+        missing = [capability for capability in required if capability not in help_text]
+        if missing:
+            raise ContractError(f"{kind} CLI lacks required capabilities: {', '.join(missing)}")
+    elif cli == "pi":
+        help_command = [path, "--help"]
+        help_text = local_process(help_command, timeout=60).stdout.decode("utf-8", "replace")
+        required = ["--mode", "--print", "--model", "--thinking", "--session-dir", "--session-id", "--tools"]
+        missing = [capability for capability in required if capability not in help_text]
+        if missing:
+            raise ContractError(f"{kind} CLI lacks required capabilities: {', '.join(missing)}")
+    else:
+        help_command = [path, "exec", "--help"]
+        help_text = local_process(help_command, timeout=60).stdout.decode("utf-8", "replace")
+        required = [
+            "--sandbox", "read-only", "workspace-write", "--ignore-user-config", "--ignore-rules", "--json",
+            "--output-last-message",
+        ]
+        missing = [capability for capability in required if capability not in help_text]
+        if missing:
+            raise ContractError(f"{kind} CLI lacks required capabilities: {', '.join(missing)}")
+        resume_help = local_process([path, "exec", "resume", "--help"], timeout=60).stdout.decode("utf-8", "replace")
         resume_required = ["--model", "--strict-config", "--ignore-user-config", "--ignore-rules",
                            "--json", "--output-last-message"]
         missing = [capability for capability in resume_required if capability not in resume_help]
         if missing:
             raise ContractError(f"{kind} CLI resume lacks required capabilities: {', '.join(missing)}")
         required += ["resume:" + capability for capability in resume_required]
-    if kind == "reviewer" and spec.get("review_mode") == "one_shot":
+    if cli == "codex" and kind == "reviewer" and spec.get("review_mode") == "one_shot":
         missing = [capability for capability in ("--disable", "--output-schema") if capability not in help_text]
         if missing:
             raise ContractError(f"one-shot reviewer CLI lacks required capabilities: {', '.join(missing)}")
-        features = local_process([path, "features", "list"], timeout=5).stdout.decode("utf-8", "replace")
+        features = local_process([path, "features", "list"], timeout=60).stdout.decode("utf-8", "replace")
         if not re.search(r"(?m)^shell_tool\s+\S+\s+true\s*$", features):
             raise ContractError("one-shot reviewer requires stable enabled shell_tool that can be disabled")
         required += ["--disable", "--output-schema", "feature:shell_tool"]
     home = spec["home"]
     if not os.path.isdir(home) or os.path.islink(home) or os.stat(home).st_mode & 0o077 or not os.listdir(home):
         raise ContractError(f"{kind} home must be a nonempty owner-only isolated directory")
-    if kind == "controller" and spec.get("service_type") is not None:
+    if cli == "kimi" and spec.get("service_type") is not None:
         verify_kimi_service(spec)
     return {"path": path, "version": version, "capabilities": required}
 
@@ -5339,6 +6905,12 @@ def budget_analysis(contract):
         warnings.append("one or more role estimates are below their historical p95 raw token usage")
     if cap is not None and projected_total > cap and not estimate_cap_exceeded and not historical_cap_exceeded:
         warnings.append("partial historical projection exceeds max_total_tokens; complete a profile or raise the cap")
+    if estimate_cap_exceeded:
+        warnings.append("max_total_tokens is below the minimum estimated required chain; "
+                        "validation does not reject, admission uses actual usage when deciding")
+    if historical_cap_exceeded:
+        warnings.append("max_total_tokens is below the complete historical p95 forecast; "
+                        "validation does not reject, admission uses actual usage when deciding")
     return {"enforcement": "admission_only", "single_call_may_exceed_cap": True,
             "usage_semantics": "raw provider tokens; cached input counts in input and total",
             "minimum_required_chain": "2 controller + 1 executor + each configured reviewer",
@@ -5359,7 +6931,11 @@ def owner_confirmation_summary(contract):
                      min(reviewer["max_calls"], contract["budgets"]["reviewer_calls"]))
                     for reviewer in contract["reviewers"]]
     for kind, name, spec, maximum in role_limits:
-        role = {"kind": kind, "name": name, "command": copy.deepcopy(spec["command"]),
+        try:
+            cli_value = role_cli(spec, kind)
+        except DeliveryError:
+            cli_value = spec.get("cli")
+        role = {"kind": kind, "name": name, "command": copy.deepcopy(spec["command"]), "cli": cli_value,
                 "model": spec["model"], "provider": spec["provider"], "effort": spec.get("effort"),
                 "home": spec["home"], "estimated_tokens": spec["estimated_tokens"],
                 "external_call": spec.get("external_call", True), "max_calls": maximum,
@@ -5385,6 +6961,7 @@ def owner_confirmation_summary(contract):
             "forbidden_actions": copy.deepcopy(contract["forbidden_actions"]),
             "artifacts": copy.deepcopy(contract["definition_of_done"]["artifacts"]),
             "checks": checks, "roles": roles, "budgets": copy.deepcopy(contract["budgets"]),
+            "max_parallel_executors": contract.get("max_parallel_executors", 2),
             "executor_check_policy": contract["executor_check_policy"],
             "executor_context": copy.deepcopy(contract["executor_context"]),
             "review_context": copy.deepcopy(contract["review_context"]),
@@ -5405,8 +6982,8 @@ def validate_dry_run(contract_path, state_dir):
         source = json.loads(contract_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ContractError("contract must be valid UTF-8 JSON") from exc
-    requested_wall = source.get("budgets", {}).get("wall_seconds", 86400) if isinstance(source, dict) else 86400
-    WALL_DEADLINE = time.monotonic() + (requested_wall if type(requested_wall) is int and requested_wall > 0 else 86400)
+    requested_wall = source.get("budgets", {}).get("wall_seconds", 14400) if isinstance(source, dict) else 14400
+    WALL_DEADLINE = time.monotonic() + (requested_wall if type(requested_wall) is int and requested_wall > 0 else 14400)
     if isinstance(source, dict) and source.get("schema_version") == 1:
         result = schema2_migration_candidate(source)
         result["contract_sha256"] = hashlib.sha256(contract_bytes).hexdigest()
@@ -5469,13 +7046,6 @@ def validate_dry_run(contract_path, state_dir):
             validator.guard_cross_run_intent("check", check["id"], check["command"])
     summary = owner_confirmation_summary(contract)
     summary["build"] = build_identity()
-    analysis = summary["budget_analysis"]
-    if analysis["estimate_cap_exceeded"]:
-        raise ContractError("max_total_tokens is below the minimum estimated required chain: "
-                            f"{analysis['minimum_estimated_total_tokens']}")
-    if analysis["historical_cap_exceeded"]:
-        raise ContractError("max_total_tokens is below the complete historical p95 forecast: "
-                            f"{analysis['historical_forecast_total_tokens']}")
     summary.update({"state_dir": canonical_state, "git_status": copy.deepcopy(status)})
     return {"valid": True, "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
             "contract_sha256": hashlib.sha256(contract_bytes).hexdigest(), "repository": contract["repository"],
@@ -5974,16 +7544,63 @@ def validate_reconciled_process(instance, intent, process):
     with open(os.path.join(directory, stdout_name), "rb") as stream:
         stdout = stream.read()
     if kind == "controller":
-        session_id, response = parse_kimi_bytes(stdout)
+        session_id, response, identity, usage = instance._controller_adapter_parse(directory, stdout)
         response = redact_value(response)
         instance.validate_controller_response(response, intent["binding"]["phase"])
-        identity, usage = verify_kimi_session(session_id, instance.contract["controller"])
         if "controller_identity" in process \
                 and process["controller_identity"].get("identity_sha256") != identity["identity_sha256"] \
                 or "usage" in process and process["usage"] != usage:
             raise DeliveryError("reconciled controller identity or usage differs from runtime evidence")
         return {"controller_identity": identity, "usage": usage}
     elif kind == "executor":
+        executor_cli = role_cli(instance.contract["executor"], "executor")
+        if executor_cli == "kimi":
+            session_id, _text = parse_kimi_stream(stdout, expect_json=False)
+            if process.get("last_message_sha256") is not None:
+                with open(os.path.join(directory, "last-message.txt"), "rb") as stream:
+                    message = stream.read()
+                if hashlib.sha256(message).hexdigest() != process.get("last_message_sha256"):
+                    raise DeliveryError("reconciled executor last-message hash differs")
+            if instance.state.get("executor_session_id") not in (None, session_id):
+                raise DeliveryError("reconciled executor thread differs from the assigned session")
+            rollout, usage = verify_kimi_session(session_id, instance.contract["executor"])
+            rollout = dict(rollout)
+            rollout["thread_id"] = session_id
+            rollout["adapter"] = "kimi"
+            if rollout.get("status") != "verified" \
+                    or "rollout_identity" in process \
+                    and process["rollout_identity"].get("identity_sha256") != rollout["identity_sha256"] \
+                    or "usage" in process and process["usage"] != usage:
+                raise DeliveryError("reconciled executor response or rollout identity is invalid")
+            return {"rollout_identity": rollout, "usage": usage}
+        if executor_cli == "pi":
+            session_id, _final_text, usage, meta = parse_pi_bytes(stdout)
+            if process.get("last_message_sha256") is not None:
+                with open(os.path.join(directory, "last-message.txt"), "rb") as stream:
+                    message = stream.read()
+                if hashlib.sha256(message).hexdigest() != process.get("last_message_sha256"):
+                    raise DeliveryError("reconciled executor last-message hash differs")
+            lane_index = intent.get("binding", {}).get("lane")
+            expected_session = (instance.state.get("executor_lane_sessions") or {}).get(str(lane_index)) \
+                if lane_index is not None else instance.state.get("executor_session_id")
+            if expected_session not in (None, session_id):
+                raise DeliveryError("reconciled executor thread differs from the assigned session")
+            recorded_rollout = process.get("rollout_identity") or {}
+            recorded_path = recorded_rollout.get("path") if isinstance(recorded_rollout, dict) else None
+            if isinstance(recorded_path, str) and recorded_path:
+                session_dir = os.path.dirname(recorded_path)
+            elif lane_index is not None:
+                session_dir = os.path.join(instance.state_dir, "pi-sessions", f"executor-lane-{lane_index}")
+            else:
+                session_dir = os.path.join(instance.state_dir, "pi-sessions", "executor")
+            rollout = verify_pi_session(session_id, instance.contract["executor"], session_dir, instance.repository)
+            if rollout.get("status") != "verified" \
+                    or "rollout_identity" in process \
+                    and process["rollout_identity"].get("identity_sha256") != rollout["identity_sha256"] \
+                    or "usage" in process and process["usage"] != usage \
+                    or not meta["completed"] or meta["is_error"]:
+                raise DeliveryError("reconciled executor response or rollout identity is invalid")
+            return {"rollout_identity": rollout, "usage": usage}
         message_path = os.path.join(directory, "last-message.txt")
         with open(message_path, "rb") as stream:
             message = stream.read()
@@ -6005,8 +7622,28 @@ def validate_reconciled_process(instance, intent, process):
         verdict = process.get("verdict")
         if not isinstance(verdict, dict):
             raise DeliveryError("accepted reviewer reconciliation needs a structured verdict")
-        thread_id, response = parse_codex_bytes(stdout, json_text(verdict).encode("utf-8"))
+        reviewer_cli = role_cli(reviewer, f"reviewer {reviewer['id']}")
+        reconciled_usage = None
+        reconciled_terminal_ok = True
+        expected_reviewer_session = None
+        response = None
+        if reviewer_cli == "codex":
+            thread_id, response = parse_codex_bytes(stdout, json_text(verdict).encode("utf-8"))
+            reconciled_usage = response.get("usage")
+            reconciled_terminal_ok = response["completed"] and not response["is_error"]
+        elif reviewer_cli == "kimi":
+            thread_id, _parsed_verdict = parse_kimi_bytes(stdout)
+            _identity, reconciled_usage = verify_kimi_session(thread_id, reviewer)
+        else:
+            thread_id, _final_text, reconciled_usage, meta = parse_pi_bytes(stdout)
+            reconciled_terminal_ok = meta["completed"] and not meta["is_error"]
+            intent_argv = intent.get("argv") or []
+            if "--session-id" in intent_argv and intent_argv.index("--session-id") + 1 < len(intent_argv):
+                expected_reviewer_session = intent_argv[intent_argv.index("--session-id") + 1]
+        lane_sessions = set((instance.state.get("executor_lane_sessions") or {}).values())
         if process.get("thread_id") != thread_id or thread_id == instance.state.get("executor_session_id") \
+                or thread_id == instance.state.get("controller_session_id") or thread_id in lane_sessions \
+                or expected_reviewer_session is not None and thread_id != expected_reviewer_session \
                 or thread_id in instance.state.get("reviewer_thread_ids", []):
             raise DeliveryError("reconciled reviewer thread is mismatched or reused")
         input_path = os.path.join(directory, "evidence-input.json")
@@ -6015,8 +7652,11 @@ def validate_reconciled_process(instance, intent, process):
         instance.validate_reviewer_verdict(verdict, load_json(input_path),
                                            {"number": intent["binding"]["checkpoint"]}, intent["binding"]["attempt"],
                                            intent["binding"]["evidence_sha256"])
-        if response.get("usage") != process.get("usage") or not response["completed"] or response["is_error"]:
-            raise DeliveryError("reconciled reviewer Codex response is invalid")
+        if reviewer_cli == "codex":
+            if response.get("usage") != process.get("usage") or not response["completed"] or response["is_error"]:
+                raise DeliveryError("reconciled reviewer Codex response is invalid")
+        elif reconciled_usage != process.get("usage") or not reconciled_terminal_ok:
+            raise DeliveryError("reconciled reviewer response is invalid")
         instance.verify_saved_reviewer_identity(process, reviewer)
     elif kind == "check":
         if process.get("id") != intent["name"] or not isinstance(process.get("tree_sha256"), str) \
@@ -6209,9 +7849,20 @@ def print_status(state_dir, as_json=False):
                         for attempt in checkpoint["attempts"]) for checkpoint in state["checkpoints"])
     if not valid:
         raise DeliveryError("saved state has an invalid structure")
+    task = None
+    contract_path = os.path.join(os.path.dirname(state_path), "contract.json")
+    if os.path.isfile(contract_path):
+        try:
+            saved_contract = load_json(contract_path)
+            if isinstance(saved_contract, dict) and isinstance(saved_contract.get("task"), str):
+                task = saved_contract["task"]
+        except (DeliveryError, OSError):
+            task = None
+    summary_doc = session_summary(state, task)
     if as_json:
         state = copy.deepcopy(state)
         state["usage_summary"] = usage_summary(state)
+        state["session_summary"] = summary_doc
         print(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True))
     else:
         accepted = sum(1 for c in state["checkpoints"] for a in c["attempts"] if a["decision"] == "accepted")
@@ -6223,7 +7874,10 @@ def print_status(state_dir, as_json=False):
         print(f"CONTROLLER_SESSION={state['controller_session_id'] or '-'}")
         print(f"EXECUTOR_SESSION={state['executor_session_id'] or '-'}")
         print(f"UNRESOLVED_INTENTS={sum(item.get('status') in ('intended', 'started', 'reconciliation_required') for item in state.get('intents', []))}")
-        print(f"ACTUAL_TOTAL_TOKENS={usage_summary(state)['actual_totals']['total_tokens']}")
+        print(f"ACTUAL_TOTAL_TOKENS={summary_doc['tokens']['total']}")
+        summary_path = os.path.join(os.path.dirname(state_path), "session-summary.json")
+        if os.path.isfile(summary_path):
+            print(f"SESSION_SUMMARY={summary_path}")
         print(f"REPORT={os.path.join(os.path.dirname(state_path), 'report.md')}")
 
 
@@ -6265,9 +7919,35 @@ def main(argv=None):
     doctor_parser = subparsers.add_parser("doctor", help="inspect launcher build and saved/current identity without starting roles")
     doctor_parser.add_argument("--state-dir", required=True)
     doctor_parser.add_argument("--json", action="store_true")
+    lessons_parser = subparsers.add_parser("lessons", help="list or add curated cross-run lessons")
+    lessons_parser.add_argument("--text", action="append", default=[], help="lesson text to add (repeatable, max 8)")
+    lessons_parser.add_argument("--add", help="JSON file with a list of strings or {text,tags} objects (or {lessons:[...]})")
+    lessons_parser.add_argument("--source-run-id", help="source run ID for added lessons")
+    lessons_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     delivery = None
     try:
+        if args.command == "lessons":
+            items = []
+            if args.add:
+                document = load_json(os.path.realpath(os.path.abspath(os.path.expanduser(args.add))))
+                if isinstance(document, dict) and isinstance(document.get("lessons"), list):
+                    document = document["lessons"]
+                if not isinstance(document, list):
+                    raise ContractError("lessons --add file must contain a JSON list of lessons")
+                items.extend(document)
+            items.extend(args.text)
+            if items:
+                added = add_lessons(items, source_run_id=args.source_run_id)
+                result = {"added": added, "lessons": load_lessons()["lessons"]}
+            else:
+                result = load_lessons()
+            if args.json or items:
+                print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+            else:
+                for item in result["lessons"]:
+                    print(f"{item['id']}\t{item['text']}")
+            return 0
         if args.command == "status":
             print_status(args.state_dir, args.json)
             return 0

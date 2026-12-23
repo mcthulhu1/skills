@@ -4278,7 +4278,7 @@ class LogicTest(unittest.TestCase):
         example = json.loads((PLUGIN / "contract.example.json").read_text())
         reviewer = example["reviewers"][0]
         line = next(line for line in (ROOT / "plugins" / "supervised-delivery" / "README.md").read_text().splitlines()
-                    if line.startswith("reviewer:codex:"))
+                    if line.startswith(f"reviewer:{reviewer['id']}:"))
         self.assertNotIn("{output}", line)
         self.assertEqual(line, delivery.role_action("reviewer", reviewer["id"], reviewer))
 
