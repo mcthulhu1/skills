@@ -220,11 +220,11 @@ class WorkspaceCopyIgnoredE2ETest(GitRepoCase):
         self.assertEqual(len(fixture.calls("executor")), 0)
         self.assertEqual(len(fixture.calls("controller")), 0)
 
-    def test_v909_engine_is_pd_free_and_version_090(self):
+    def test_v909_engine_is_domain_free_and_version_matches(self):
         source = pathlib.Path(delivery.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("legacy-project", source)
+        self.assertNotIn("/Users/", source)
         self.assertNotIn("node_modules", source)
-        self.assertEqual(delivery.VERSION, "0.9.1")
+        self.assertEqual(delivery.VERSION, "0.10.0")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Local deterministic CLI doubles for supervised-delivery tests. No model calls."""
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -23,8 +24,15 @@ try:
     _existing = COUNT_FILE.read_text().strip() if COUNT_FILE.exists() else ""
     COUNT = int(_existing) + 1 if _existing else 1
     COUNT_FILE.write_text(str(COUNT))
+    CWD_STR = str(pathlib.Path.cwd())
+    CWD_HASH = hashlib.sha256(CWD_STR.encode()).hexdigest()[:16]
+    LOCAL_COUNT_FILE = LOG_DIR / f"local-{ROLE}-{CWD_HASH}.count"
+    _local_existing = LOCAL_COUNT_FILE.read_text().strip() if LOCAL_COUNT_FILE.exists() else ""
+    LOCAL_COUNT = int(_local_existing) + 1 if _local_existing else 1
+    LOCAL_COUNT_FILE.write_text(str(LOCAL_COUNT))
     with (LOG_DIR / (ROLE + ".jsonl")).open("a") as stream:
-        stream.write(json.dumps({"count": COUNT, "pid": os.getpid(), "argv": ARGS}) + "\n")
+        stream.write(json.dumps({"count": COUNT, "local_count": LOCAL_COUNT, "cwd": CWD_STR,
+                                 "pid": os.getpid(), "argv": ARGS}) + "\n")
 finally:
     fcntl.flock(_lock_stream.fileno(), fcntl.LOCK_UN)
     _lock_stream.close()
@@ -272,6 +280,11 @@ def make_reviewer_verdict(text):
                                "minimal_fix": "fix"}]
     if os.environ.get("FAKE_REVIEWER_NUMERIC") == "1":
         verdict["summary"] = "value=123456"
+    if os.environ.get("FAKE_REVIEWER_FILE_OVERRIDE") and verdict["findings"]:
+        if isinstance(verdict["findings"][0], dict):
+            verdict["findings"][0]["file"] = os.environ["FAKE_REVIEWER_FILE_OVERRIDE"]
+    if os.environ.get("FAKE_REVIEWER_PRODUCT_WRITE"):
+        pathlib.Path(os.environ["FAKE_REVIEWER_PRODUCT_WRITE"]).write_text("reviewer unauthorized write\n")
     if action == "extra_key":
         verdict["extra"] = True
     if action == "invalid_ref":
@@ -318,6 +331,25 @@ def write_lane_target(text):
 
 
 def write_executor_target_default(text):
+    script_raw = os.environ.get("FAKE_WS_SCRIPT_JSON")
+    if script_raw:
+        script = json.loads(script_raw)
+        spec = script.get(str(pathlib.Path.cwd())) or script.get(pathlib.Path.cwd().name)
+        if spec is not None:
+            turns = spec["turns"] if isinstance(spec, dict) else spec
+            files = turns[min(LOCAL_COUNT - 1, len(turns) - 1)]
+            for rel, content in (files.get("write") or {}).items():
+                target = pathlib.Path(rel)
+                if str(target.parent) not in (".", ""):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+            for rel in files.get("delete") or []:
+                target = pathlib.Path(rel)
+                if target.exists():
+                    target.unlink()
+            for cmd in files.get("run") or []:
+                subprocess.run(cmd, check=True)
+            return
     if os.environ.get("FAKE_EMPTY_DIR") == "1":
         pathlib.Path("generated").mkdir(mode=int(os.environ.get("FAKE_EMPTY_DIR_MODE", "700"), 8), exist_ok=True)
         return
@@ -350,7 +382,12 @@ def lane_sleep(sid):
     if not raw:
         return
     (LOG_DIR / f"lane-start-{sid}.json").write_text(json.dumps({"t": time.time(), "session_id": sid}) + "\n")
+    extra_base = f"lane-ws-{CWD_HASH}-{LOCAL_COUNT}"
+    (LOG_DIR / f"{extra_base}-start.json").write_text(
+        json.dumps({"t": time.time(), "session_id": sid, "cwd": CWD_STR, "local_count": LOCAL_COUNT}) + "\n")
     time.sleep(float(raw))
+    (LOG_DIR / f"{extra_base}-end.json").write_text(
+        json.dumps({"t": time.time(), "session_id": sid, "cwd": CWD_STR, "local_count": LOCAL_COUNT}) + "\n")
     (LOG_DIR / f"lane-end-{sid}.json").write_text(json.dumps({"t": time.time(), "session_id": sid}) + "\n")
 
 
@@ -399,6 +436,64 @@ def run_fake_pi(final_text, sid_arg=None):
     if os.environ.get("FAKE_PI_MODE") != "no-settle":
         print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
     return 1 if os.environ.get("FAKE_PI_MODE") == "error-stop" else 0
+
+
+def final_executor_message(default_text="stage finished"):
+    extra = os.environ.get("FAKE_EXECUTOR_FINAL_TEXT")
+    if extra:
+        return extra
+    extra_lines = os.environ.get("FAKE_EXECUTOR_FINAL_EXTRA_LINES")
+    if extra_lines:
+        return default_text + "\n" + extra_lines
+    return default_text
+
+
+def write_codex_rollout_fake(session, model="gpt-6.3-astra", effort="medium", provider="openai"):
+    if os.environ.get("FAKE_ROLLOUT_MODE") == "missing":
+        return
+    rollout = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "11"
+    rollout.mkdir(parents=True, exist_ok=True)
+    metadata = {"id": session, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",
+                "model": model, "model_provider": provider, "model_reasoning_effort": effort}
+    context = {"model": model, "model_provider": provider, "model_reasoning_effort": effort}
+    identity = rollout_identity(metadata, context)
+    rollout.joinpath("rollout-2026-12-11T00-00-00-" + session + ".jsonl").write_text(identity)
+
+
+def run_fake_discovery(text):
+    raw_seq = os.environ.get("FAKE_DISCOVERY_SEQUENCE_JSON")
+    payload = None
+    if raw_seq:
+        seq = json.loads(raw_seq)
+        chosen = seq[min(COUNT - 1, len(seq) - 1)]
+        payload = chosen if isinstance(chosen, str) else json.dumps(chosen)
+    elif os.environ.get("FAKE_DISCOVERY_JSON"):
+        payload = os.environ["FAKE_DISCOVERY_JSON"]
+    else:
+        payload = json.dumps({"summary": "fake discovery default", "repos": [], "spec_gaps": []})
+    if os.environ.get("FAKE_DISCOVERY_WRITE_PATH"):
+        target = pathlib.Path(os.environ["FAKE_DISCOVERY_WRITE_PATH"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("discovery wrote file\n")
+    if ADAPTER == "kimi":
+        sid = os.environ.get("FAKE_DISCOVERY_SESSION", "01KFAKEDISCOVERYSESSION000001")
+        wire_model = os.environ.get("FAKE_KIMI_DISCOVERY_MODEL", arg_after("--model", "k3.2-flash"))
+        provider = os.environ.get("FAKE_KIMI_DISCOVERY_PROVIDER", "moonshot")
+        effort = os.environ.get("FAKE_KIMI_DISCOVERY_EFFORT", "high")
+        alias = arg_after("--model", wire_model)
+        write_kimi_session(sid, wire_model, provider, effort, alias)
+        print(json.dumps({"role": "assistant", "content": payload}))
+        print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
+        return 0
+    if ADAPTER == "pi":
+        return run_fake_pi(payload, sid_arg=arg_after("--session-id"))
+    thread = str(uuid.UUID(int=0xD1500000 + COUNT))
+    print(json.dumps({"type": "thread.started", "thread_id": thread}), flush=True)
+    print(json.dumps({"type": "turn.completed", "usage": codex_usage()}), flush=True)
+    output = ARGS[ARGS.index("--output-last-message") + 1]
+    pathlib.Path(output).write_text(payload)
+    write_codex_rollout_fake(thread)
+    return 0
 
 
 def write_kimi_session(sid, wire_model, provider, effort, alias, include_usage=True):
@@ -487,6 +582,12 @@ elif ROLE == "controller":
     logs.joinpath("kimi-code.log").write_text(
         "2026-12-15T00:00:00.000Z INFO  llm config  turnStep=0.1 "
         f"provider=moonshot model={records[0]['model']} modelAlias={model} thinkingEffort=high\n")
+elif ROLE == "discovery" and ADAPTER == "pi":
+    sys.exit(run_fake_discovery(pi_prompt_text()))
+elif ROLE == "discovery" and ADAPTER == "kimi":
+    sys.exit(run_fake_discovery(prompt()))
+elif ROLE == "discovery":
+    sys.exit(run_fake_discovery(sys.stdin.read()))
 elif ROLE == "executor" and ADAPTER == "pi":
     text = pi_prompt_text()
     sid_arg = arg_after("--session-id") or str(uuid.uuid4())
@@ -497,12 +598,20 @@ elif ROLE == "executor" and ADAPTER == "pi":
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("rejected Git metadata write\n")
     failed = os.environ.get("FAKE_EXECUTOR_MODE") == "cli-error" and COUNT == 1
-    code = run_fake_pi("stage finished", sid_arg=sid_arg)
+    code = run_fake_pi(final_executor_message(), sid_arg=sid_arg)
     sys.exit(1 if failed else code)
 elif ROLE == "executor" and ADAPTER == "kimi":
     text = prompt()
-    sid = os.environ.get("FAKE_KIMI_EXECUTOR_SESSION", "01KFAKEEXECUTORSESSION0001")
-    if os.environ.get("FAKE_EXECUTOR_MODE") == "changed-session" and COUNT > 1:
+    per_cwd = os.environ.get("FAKE_WS_SESSION_PER_CWD") == "1"
+    default_sid = ("01K" + hashlib.sha256(str(pathlib.Path.cwd()).encode()).hexdigest()[:23].upper()) \
+        if per_cwd else "01KFAKEEXECUTORSESSION0001"
+    sid = os.environ.get("FAKE_KIMI_EXECUTOR_SESSION", default_sid)
+    if per_cwd:
+        if LOCAL_COUNT > 1:
+            assert "-S" in ARGS and ARGS[ARGS.index("-S") + 1] == sid, ARGS
+        else:
+            assert "-S" not in ARGS, ARGS
+    if os.environ.get("FAKE_EXECUTOR_MODE") == "changed-session" and COUNT > 1 and not per_cwd:
         sid = "01KFAKEEXECUTORSESSION0002"
     lane_sleep(sid)
     write_executor_target_default(text)
@@ -516,18 +625,25 @@ elif ROLE == "executor" and ADAPTER == "kimi":
     alias = arg_after("--model", wire_model)
     write_kimi_session(sid, wire_model, provider, effort, alias,
                        include_usage=os.environ.get("FAKE_EXECUTOR_MODE") != "missing-usage")
-    print(json.dumps({"role": "assistant", "content": "stage finished"}))
+    print(json.dumps({"role": "assistant", "content": final_executor_message()}))
     print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
     sys.exit(1 if os.environ.get("FAKE_EXECUTOR_MODE") == "cli-error" and COUNT == 1 else 0)
 elif ROLE == "executor":
-    resumed = COUNT > 1
+    per_cwd = os.environ.get("FAKE_WS_SESSION_PER_CWD") == "1"
+    session_override = str(uuid.UUID(bytes=hashlib.sha256(str(pathlib.Path.cwd()).encode()).digest()[:16], version=4)) \
+        if per_cwd else EXECUTOR_ID
+    resumed = (LOCAL_COUNT > 1) if per_cwd else (COUNT > 1)
+    if per_cwd:
+        lane_sleep(session_override)
     if resumed:
-        assert ARGS[:2] == ["resume", EXECUTOR_ID], ARGS
-    else:
+        assert ARGS[:2] == ["resume", session_override], ARGS
+    elif not per_cwd:
         assert ARGS[0] == "--model", ARGS
     prompt_text = sys.stdin.read()
     assert prompt_text
-    if os.environ.get("FAKE_EMPTY_DIR") == "1":
+    if os.environ.get("FAKE_WS_SCRIPT_JSON"):
+        write_executor_target_default(prompt_text)
+    elif os.environ.get("FAKE_EMPTY_DIR") == "1":
         pathlib.Path("generated").mkdir(mode=int(os.environ.get("FAKE_EMPTY_DIR_MODE", "700"), 8), exist_ok=True)
     elif os.environ.get("FAKE_NESTED") == "1":
         pathlib.Path("generated").mkdir(mode=0o755, exist_ok=True)
@@ -554,7 +670,7 @@ elif ROLE == "executor":
             subprocess.run(["git", "tag", "fixture-tag"], check=True)
         if os.environ.get("FAKE_EXECUTOR_MODE") == "delete-head":
             pathlib.Path(".git", "HEAD").unlink()
-    session = EXECUTOR_ID
+    session = session_override
     if os.environ.get("FAKE_EXECUTOR_MODE") == "malformed-session":
         session = "../bad"
     if os.environ.get("FAKE_EXECUTOR_MODE") == "changed-session" and COUNT > 1:
@@ -592,7 +708,8 @@ elif ROLE == "executor":
             if mode == "duplicate-completion":
                 print(completed)
     output = ARGS[ARGS.index("--output-last-message") + 1]
-    message = "unsupported avoidance: no edit is possible" if os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1" else "stage finished"
+    message = final_executor_message("unsupported avoidance: no edit is possible"
+                                     if os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1" else "stage finished")
     if mode == "secret-message":
         message = "Bearer fixture-last-message-secret"
     pathlib.Path(output).write_text(message)
