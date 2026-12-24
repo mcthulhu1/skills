@@ -44,7 +44,7 @@ Common secret files are not opened, copied with content or hashed. Only their pa
 
 ## Requirements
 
-- macOS or Linux, Python 3.9–3.13, Git and POSIX `flock`/process groups. CI covers Python 3.9, 3.10, 3.11, 3.12 and 3.13 on Ubuntu and macOS; every declared combination needs actual CI evidence.
+- macOS or Linux, Python 3.9–3.13, Git and POSIX `flock`/process groups. CI covers Python 3.9, 3.10, 3.11, 3.12 and 3.13 on Ubuntu 24.04 and Python 3.9 and 3.13 on macOS (smaller macOS matrix keeps concurrent arm64 hosted runner demand down); every declared combination needs actual CI evidence.
 - Kimi Code with `-p`, `-S`, `--agent-file` and `stream-json`. Local command-shape baseline: Kimi 2.10.0; see the [command reference](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html). The isolated config must define a positive `max_context_size` in the actual `[models."<model>"]` section selected by `--model`; preflight checks it before a role starts.
 - Codex CLI with `exec`, `exec resume`, `--model`, `model_reasoning_effort`, both sandbox modes, `-C`, JSONL and `--output-last-message`. One-shot reviewers additionally require `--disable`, `--output-schema` and stable `shell_tool` capability. Local command-shape baseline: Codex 0.177.3; initial and resume capabilities are probed separately, and one-shot capabilities are probed before spawn.
 - Pi CLI (`pi` or `pi-muse`) probed via `--help` for `--mode json`, `--print`, `--model`, `--thinking`, `--session-dir`, `--session-id` and `--tools`. Plain `pi` accepts `--agent-dir`; the `pi-muse` wrapper fixes its own agent directory, so the launcher never passes that flag to it and never overrides `HOME` for Pi processes.

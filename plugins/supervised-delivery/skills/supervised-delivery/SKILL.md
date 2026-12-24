@@ -111,7 +111,7 @@ Completed schema 1 state stays readable via `status`; unfinished runs stop with 
 - Never push, deploy, migrate production, upload, install packages, or mutate original-worktree Git. Exact authorization covers one declared action. Any further external effect needs an owner decision first.
 - Tool boundaries (launcher flags/profiles + snapshots): Kimi controller/reviewer `Read,Grep,Glob`, Kimi executor `Read,Grep,Glob,Edit,Write,Bash` in the isolated copy; Codex reviewer `read-only`/executor `workspace-write`, network off; Pi allowlists (`read,grep,find,ls`; executor adds `bash,edit,write`; one-shot none) with `--no-mcp`.
 - Pi has no built-in OS filesystem sandbox: tool allowlist + launcher snapshots are its boundary. Every CLI still executes local code via allowed tools. Credentials/secret-bearing sources need an owner-approved external OS sandbox (run the whole launcher inside it for hostile workloads). Redaction is defense in depth. The launcher installs nothing.
-- Runtime: stdlib-only Python 3.9–3.13, macOS/Linux, POSIX `flock`/process groups. CI: Python 3.9–3.13 on Ubuntu/macOS; each declared combination needs actual CI evidence.
+- Runtime: stdlib-only Python 3.9–3.13, macOS/Linux, POSIX `flock`/process groups. CI: Python 3.9–3.13 on Ubuntu 24.04 and 3.9/3.13 on macOS; each declared combination needs actual CI evidence.
 
 ## 9. Post-approval session summary and self-improvement
 
