@@ -2,6 +2,20 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.7.0] - 2026-12-23
+
+### Changed
+
+- Freeze role policies per run in `state["policies"]` (`verdict_format: 2`, `review_policy: "final_only"`, `executor_check_policy: "executor_must_test"`, `controller_review_policy: "aggregate"` for new runs; legacy values backfilled on resumed runs), add `templates/v2/`, verbatim external `spec_paths` and `contract_matrix` propagation, deterministic red-check and `aggregate` evaluate routing, v2 structured verdicts with bounded protocol retries and `needs_evidence` escalation, multi-reviewer repair union, `max_attempts_per_checkpoint` budget cap, and frozen tag-scored plan-only lessons with honest summary metrics.
+
+### Fixed
+
+- Accept newly created parent directories of allowed changed files in serial `enforce_allowed` without requiring bare directory patterns in `allowed_writes` (previously `tests/test_shipping.py` failed with `writes outside allowed_writes ...: tests` when `tests/` did not exist in baseline). Unrelated empty new directories and disallowed files/symlinks still fail; directory records are omitted from reviewer `changed_files`/`evidence_gaps` and published atomically by `apply_accepted`.
+- Strip `[[hooks]]` / `[hooks]` tables from isolated Kimi role-home `config.toml` when preparing homes and setting thinking effort (preserving `[thinking]` and model/provider tables), so inner workers cannot inherit global Stop/PostToolUse policy hooks.
+- Add explicit Pi branch in `verify_saved_reviewer_identity` / `valid_id(..., "pi")` (strict UUID check), neutralize CLI `argparse` description and module docstring, and update README exit-code descriptions.
+- Record reviewer `usage` and `thread_id` immediately after stream/session verification so format-invalid paid reviewer results reconcile usage instead of blocking protocol retries with `availability=unknown`.
+- Harden pre-existing flaky `test_bounded_output_and_process_group_reaping` child print timeout from 0.2 s to 1.5 s (exit-124 and process-group reaping assertions unchanged).
+
 ## [0.6.1] - 2026-12-23
 
 ### Changed

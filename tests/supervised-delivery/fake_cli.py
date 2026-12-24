@@ -84,6 +84,8 @@ def state_directory(text):
 
 def controller_decision(text):
     if "CURRENT PHASE: plan" in text:
+        if os.environ.get("FAKE_PLAN_DECISION_JSON"):
+            return json.loads(os.environ["FAKE_PLAN_DECISION_JSON"])
         if os.environ.get("FAKE_PARALLEL_STAGES_JSON"):
             return {"action": "execute", "final": True,
                     "stages": json.loads(os.environ["FAKE_PARALLEL_STAGES_JSON"])}
@@ -113,7 +115,7 @@ def controller_decision(text):
         current = state["checkpoints"][-1]
         done = True if os.environ.get("FAKE_CONTROLLER_DONE_NONFINAL") == "1" else current["final"]
         return {"action": "accept", "done": done}
-    if os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1":
+    if os.environ.get("FAKE_UNSUPPORTED_AVOIDANCE") == "1" or os.environ.get("FAKE_CONTROLLER_FAIL_EVALUATE") == "1":
         return {"action": "fail", "reason": "Unsupported avoidance with zero mandatory diff; do not resume this executor."}
     return {"action": "reject",
             "correction": "Read checkpoints evidence and its logs. Make the mandatory edit, remove the reported failure, and rerun the check."}
@@ -125,17 +127,62 @@ def _label_line(text, label):
     return ""
 
 
+_SEQ_CACHE = {}
+
+
+def sequence_action(text):
+    key = (str(COUNT), os.getpid(), text[:80])
+    if key in _SEQ_CACHE:
+        return _SEQ_CACHE[key]
+    raw = os.environ.get("FAKE_REVIEWER_SEQUENCE_JSON")
+    if not raw:
+        return None
+    seq = json.loads(raw)
+    match = re.search(r"/reviews/([^/\s]+)-turn-\d+", text)
+    rid = match.group(1) if match else "reviewer"
+    items = seq.get(rid, []) if isinstance(seq, dict) else seq
+    counter_path = LOG_DIR / f"seq-{rid}.count"
+    used = int(counter_path.read_text()) if counter_path.exists() else 0
+    counter_path.write_text(str(used + 1))
+    action = items[used] if used < len(items) else (items[-1] if items else None)
+    _SEQ_CACHE[key] = action
+    return action
+
+
+def allowed_refs_from_prompt(text):
+    marker = "ALLOWED OBSERVATION REFERENCES (copy observation.reference verbatim from this JSON array):"
+    if marker not in text:
+        return []
+    tail = text.split(marker, 1)[1]
+    for line in tail.splitlines():
+        if line.strip().startswith("["):
+            return json.loads(line.strip())
+    return []
+
+
 def make_reviewer_verdict(text):
-    try:
-        checkpoint = int(_label_line(text, "Checkpoint number: "))
-    except ValueError:
-        checkpoint = 0
-    try:
-        attempt = int(_label_line(text, "Attempt: "))
-    except ValueError:
-        attempt = 0
+    match = re.search(r"Checkpoint: .*?\(number (\d+)\), attempt (\d+)", text)
+    if match:
+        checkpoint, attempt = int(match.group(1)), int(match.group(2))
+    else:
+        try:
+            checkpoint = int(_label_line(text, "Checkpoint number: "))
+        except ValueError:
+            checkpoint = 0
+        try:
+            attempt = int(_label_line(text, "Attempt: "))
+        except ValueError:
+            attempt = 0
     evidence_hash = _label_line(text, "Evidence SHA-256: ")
-    evidence_path_text = _label_line(text, "Evidence JSON: ")
+    if not evidence_hash:
+        hash_match = re.search(r"SHA-256 ([0-9a-f]{64})", text)
+        evidence_hash = hash_match.group(1) if hash_match else ""
+    evidence_path_text = _label_line(text, "Evidence JSON: ").split(" (SHA-256", 1)[0].strip()
+    if not evidence_path_text:
+        path_match = re.search(r"Evidence reference \(path ([^,]+),", text) \
+            or re.search(r"Evidence JSON: (\S+)", text)
+        if path_match:
+            evidence_path_text = path_match.group(1)
     if os.environ.get("FAKE_REVIEWER_TAMPER_INPUT") == "1" and evidence_path_text:
         evidence_path = pathlib.Path(evidence_path_text)
         changed = json.loads(evidence_path.read_text())
@@ -154,6 +201,7 @@ def make_reviewer_verdict(text):
         else:
             pathlib.Path(evidence_path_text).write_text("{}\n")
     rejected = os.environ.get("FAKE_REVIEWER_FAIL_ONCE") == "1" and COUNT == 1
+    rejected = rejected or (os.environ.get("FAKE_REVIEWER_REJECT_ONCE_CLEAN") == "1" and COUNT == 1)
     rejected = rejected or os.environ.get("FAKE_REVIEWER_MODE") == "reject-zero"
     summary = "actual evidence rejected" if rejected else "actual diff and evidence satisfy the requirement"
     if os.environ.get("FAKE_REVIEWER_BEARER") == "1":
@@ -170,16 +218,79 @@ def make_reviewer_verdict(text):
                     reference = "check:" + str(checks[0]["id"])
             except Exception:
                 reference = "check:content"
+    action = sequence_action(text)
+    if action == "pass":
+        rejected = False
+    elif action == "reject":
+        rejected = True
+    v2 = "ALLOWED OBSERVATION REFERENCES" in text
+    allowed_refs = allowed_refs_from_prompt(text)
+    if allowed_refs and reference not in allowed_refs:
+        reference = next((item for item in allowed_refs if item.startswith("check:")), allowed_refs[0])
+    if v2 and action == "needs_evidence":
+        return {"checkpoint": checkpoint, "attempt": attempt, "evidence_sha256": evidence_hash,
+                "verdict": "needs_evidence", "summary": "need full context file to verify spec row",
+                "findings": [], "notes": [],
+                "missing_evidence": [{"path": "context-needed.txt", "reason": "not included in review packet"}],
+                "observations": []}
+    finding_text = "result.txt: evidence does not satisfy the requirement"
+    findings = ([{"id": "f1", "severity": "P1", "spec_ref": "M1", "file": "result.txt:1",
+                  "scenario": "check result.txt", "expected": "done\\n", "actual": "wrong content",
+                  "minimal_fix": "write done to result.txt"}] if rejected else []) if v2 \
+        else ([finding_text] if rejected else [])
     verdict = {"checkpoint": checkpoint, "attempt": attempt, "evidence_sha256": evidence_hash,
                "verdict": "reject" if rejected else "pass", "summary": summary,
-               "findings": ["result.txt: evidence does not satisfy the requirement"] if rejected else [],
+               "findings": findings,
                "observations": [{"reference": reference,
                                  "detail": "selected check exited zero on the reviewed tree"}]}
+    if v2:
+        verdict["notes"] = []
+        verdict["missing_evidence"] = []
+    if action == "p2_only_pass" and v2:
+        verdict["verdict"] = "pass"
+        verdict["findings"] = [{"id": "minor1", "severity": "P2", "spec_ref": "M1", "file": "result.txt:1",
+                               "scenario": "minor style", "expected": "tidy", "actual": "minor",
+                               "minimal_fix": "optional tidy"}]
+    if action == "reject3":
+        verdict["verdict"] = "reject"
+        verdict["summary"] = "three confirmed blocking defects"
+        if v2:
+            verdict["findings"] = [
+                {"id": fid, "severity": "P1", "spec_ref": "M1", "file": "result.txt:1",
+                 "scenario": "scenario", "expected": f"expected-{token}", "actual": f"actual-{token}",
+                 "minimal_fix": f"fix-{token}"}
+                for fid, token in (("f1", "one"), ("f2", "two"), ("f3", "three"))
+            ]
+        else:
+            verdict["findings"] = ["fix-one result.txt", "fix-two result.txt", "fix-three result.txt"]
+    if action == "pass_with_p1" and v2:
+        verdict["verdict"] = "pass"
+        verdict["findings"] = [{"id": "bad1", "severity": "P1", "spec_ref": "M1", "file": "result.txt:1",
+                               "scenario": "input", "expected": "done", "actual": "wrong",
+                               "minimal_fix": "fix"}]
     if os.environ.get("FAKE_REVIEWER_NUMERIC") == "1":
-        verdict["diagnostic"] = 123456
-    if os.environ.get("FAKE_REVIEWER_MODE") == "invalid-ref":
+        verdict["summary"] = "value=123456"
+    if action == "extra_key":
+        verdict["extra"] = True
+    if action == "invalid_ref":
+        verdict["observations"][0]["reference"] = "file:no-such-file-xyz"
+    elif os.environ.get("FAKE_REVIEWER_MODE") == "invalid-ref":
         verdict["observations"][0]["reference"] = ["not", "a", "string"]
     return verdict
+
+
+def render_reviewer_text(text, verdict):
+    mode = os.environ.get("FAKE_REVIEWER_MODE")
+    if mode == "invalid-object":
+        return "{}"
+    if mode == "empty":
+        return ""
+    action = sequence_action(text)
+    if action == "bad_json":
+        return "THIS IS NOT JSON"
+    if action == "insufficient_plain":
+        return "insufficient_evidence: full content of context-needed.txt is required"
+    return json.dumps(verdict)
 
 
 def _target_content(text):
@@ -499,13 +610,7 @@ elif ROLE == "executor":
 elif ROLE == "reviewer" and ADAPTER == "pi":
     text = pi_prompt_text()
     verdict = make_reviewer_verdict(text)
-    mode = os.environ.get("FAKE_REVIEWER_MODE")
-    if mode == "invalid-object":
-        final_text = "{}"
-    elif mode == "empty":
-        final_text = ""
-    else:
-        final_text = json.dumps(verdict)
+    final_text = render_reviewer_text(text, verdict)
     code = run_fake_pi(final_text)
     if os.environ.get("FAKE_REVIEWER_FAIL_ONCE") == "1" and COUNT == 1:
         code = 1
@@ -519,13 +624,7 @@ elif ROLE == "reviewer" and ADAPTER == "kimi":
     effort = os.environ.get("FAKE_KIMI_REVIEWER_EFFORT", "max")
     alias = arg_after("--model", wire_model)
     write_kimi_session(sid, wire_model, provider, effort, alias)
-    mode = os.environ.get("FAKE_REVIEWER_MODE")
-    if mode == "invalid-object":
-        content = "{}"
-    elif mode == "empty":
-        content = ""
-    else:
-        content = json.dumps(verdict)
+    content = render_reviewer_text(text, verdict)
     print(json.dumps({"role": "assistant", "content": content}))
     print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
     sys.exit(1 if os.environ.get("FAKE_REVIEWER_FAIL_ONCE") == "1" and COUNT == 1 else 0)
@@ -559,7 +658,7 @@ elif ROLE == "reviewer":
     if os.environ.get("FAKE_REVIEWER_MODE") == "invalid-object":
         pathlib.Path(output).write_text("{}")
     elif os.environ.get("FAKE_REVIEWER_MODE") != "empty":
-        encoded = json.dumps(verdict).encode()
+        encoded = render_reviewer_text(text, verdict).encode("utf-8")
         if os.environ.get("FAKE_REVIEWER_INVALID_UTF8_ONCE") == "1" and COUNT == 1:
             encoded = encoded.replace(b"actual diff", b"actual \xff diff")
         if os.environ.get("FAKE_REVIEWER_LARGE") == "1":

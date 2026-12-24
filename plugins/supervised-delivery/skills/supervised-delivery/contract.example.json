@@ -31,7 +31,10 @@
     "Do not change any other path.",
     "No Git mutations, push, deploy, migration, upload or dependency installation."
   ],
-  "executor_check_policy": "launcher_only",
+  "executor_check_policy": "executor_must_test",
+  "verdict_format": 2,
+  "review_policy": "final_only",
+  "controller_review_policy": "aggregate",
   "max_parallel_executors": 2,
   "executor_context": {
     "paths": []
@@ -86,7 +89,7 @@
       "home": "/absolute/path/to/kimi-reviewer-home",
       "estimated_tokens": 25000,
       "access_mode": "subscription",
-      "requirements": "Max 5 blocking findings, ranked. Each: reachable defect on this diff with file:line or log evidence, consequence, how to fix. Reject incorrect behavior, missing tests, scope violations. No style nits or speculative hardening. Repair review: previous findings vs delta only.",
+      "requirements": "Report ALL confirmed blocking P0/P1 defects in one pass (no count cap): reachable violation of verbatim spec, Contract Matrix row, or scope on a reachable path, with file:line, scenario, expected vs actual and minimal_fix. Flag missing tests ONLY for an explicit Contract Matrix row or spec acceptance criterion (cite row ID); never hypothetical edge cases, style nits or speculative hardening (use non-blocking notes strings; P2 items in findings auto-demote to notes). Observations must copy observation.reference verbatim from ALLOWED OBSERVATION REFERENCES. On delta repair review keep exact open_findings item id for still-unfixed prior findings and report only fix-introduced P0/P1 regressions with kind fix_regression and caused_by diff hunk.",
       "required": true,
       "external_call": true,
       "timeout_seconds": 900,
@@ -98,7 +101,8 @@
     "executor_turns": 80,
     "reviewer_calls": 40,
     "check_invocations": 400,
-    "wall_seconds": 14400
+    "wall_seconds": 14400,
+    "max_attempts_per_checkpoint": 3
   },
   "authorized_external_actions": [
     "controller:{\"command\":[\"kimi\"],\"model\":\"k3.2-flash\",\"provider\":\"openai\",\"effort\":\"high\",\"service_type\":\"kimi\",\"service_vendor\":\"moonshot\",\"service_endpoint\":\"https://api.kimi.ai/coding/v1\",\"model_alias\":\"kimi-code/k3.2-flash\"}",

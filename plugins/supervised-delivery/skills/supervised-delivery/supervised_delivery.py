@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sequential, evidence-based Kimi controller and Codex CLI executor delivery runs."""
+"""Evidence-based supervised delivery across Kimi, Codex and Pi controller, executor and reviewer adapters."""
 
 import argparse
 import concurrent.futures
@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -39,8 +39,8 @@ MAX_REVIEW_FILE_BYTES = 256 * 1024
 MAX_REVIEW_BUNDLE_BYTES = 2 * 1024 * 1024
 USAGE_PROFILE_SAMPLES = 20
 LESSONS_LIMIT = 100
-LESSONS_PROMPT_MAX = 12
-LESSONS_PROMPT_MAX_CHARS = 4000
+LESSONS_PROMPT_MAX = 3
+LESSONS_PROMPT_MAX_CHARS = 1200
 LESSON_TEXT_MAX_CHARS = 600
 RUN_HISTORY_LIMIT = 100
 GIT_TIMEOUT_SECONDS = 30
@@ -228,7 +228,7 @@ def same_or_inside(path, root):
 def valid_id(value, kind):
     if not isinstance(value, str):
         return False
-    if kind == "codex":
+    if kind in ("codex", "pi"):
         try:
             return str(uuid.UUID(value)) == value.lower()
         except (ValueError, AttributeError):
@@ -554,6 +554,48 @@ def validate_provider_access(spec, label):
     positive_decimal(attestation.get("cap"), f"{label} provider_spend_limit.cap")
 
 
+SPEC_SOURCE_MAX_FILE_BYTES = 512 * 1024
+SPEC_SOURCE_MAX_TOTAL_BYTES = 256 * 1024
+CONTRACT_MATRIX_MAX_ROWS = 60
+CONTRACT_MATRIX_MAX_BYTES = 200 * 1024
+CONTRACT_MATRIX_ROW_KEYS = ("id", "spec_ref", "field_case", "input_units_null", "formula_guard",
+                            "expected", "test_spec")
+
+
+def load_spec_sources(spec_paths, base_dir=None):
+    if not isinstance(spec_paths, list) \
+            or any(not isinstance(path, str) or not path.strip() for path in spec_paths):
+        raise ContractError("spec_paths must be an array of non-empty strings")
+    sources = []
+    total = 0
+    for declared in spec_paths:
+        expanded = os.path.expanduser(declared)
+        candidate = expanded if os.path.isabs(expanded) else os.path.join(base_dir or os.getcwd(), expanded)
+        if os.path.islink(candidate):
+            raise ContractError(f"spec_paths entry must not be a symlink: {declared}")
+        absolute = os.path.realpath(os.path.abspath(candidate))
+        if secret_file_path(absolute):
+            raise ContractError(f"spec_paths entry must not be a common secret file: {declared}")
+        if not os.path.isfile(absolute):
+            raise ContractError(f"spec_paths entry is not a regular file: {declared}")
+        size = os.path.getsize(absolute)
+        if size > SPEC_SOURCE_MAX_FILE_BYTES:
+            raise ContractError(f"spec_paths file exceeds {SPEC_SOURCE_MAX_FILE_BYTES} bytes: {declared}")
+        total += size
+        if total > SPEC_SOURCE_MAX_TOTAL_BYTES:
+            raise ContractError(f"spec_paths total size exceeds {SPEC_SOURCE_MAX_TOTAL_BYTES} bytes")
+        with open(absolute, "rb") as stream:
+            raw = stream.read(SPEC_SOURCE_MAX_FILE_BYTES + 1)
+        if len(raw) > SPEC_SOURCE_MAX_FILE_BYTES:
+            raise ContractError(f"spec_paths file exceeds {SPEC_SOURCE_MAX_FILE_BYTES} bytes: {declared}")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ContractError(f"spec_paths file is not valid UTF-8: {declared}") from exc
+        sources.append({"path": declared, "sha256": hashlib.sha256(raw).hexdigest(), "content": text})
+    return sources
+
+
 def validate_contract(source, base_dir=None):
     if not isinstance(source, dict) or source.get("schema_version") != SCHEMA_VERSION:
         raise ContractError(f"schema_version must be {SCHEMA_VERSION}")
@@ -638,10 +680,24 @@ def validate_contract(source, base_dir=None):
         if not allowed(path, contract["allowed_writes"]):
             raise ContractError(f"artifact is not in allowed_writes: {path}")
 
-    executor_policy = contract.get("executor_check_policy", "launcher_only")
-    if executor_policy not in ("run_before_launcher", "launcher_only"):
-        raise ContractError("executor_check_policy must be run_before_launcher or launcher_only")
-    contract["executor_check_policy"] = executor_policy
+    if "executor_check_policy" in contract \
+            and contract["executor_check_policy"] not in ("executor_must_test", "run_before_launcher", "launcher_only"):
+        raise ContractError("executor_check_policy must be executor_must_test, run_before_launcher or launcher_only")
+    for policy_key, policy_values in (("review_policy", ("final_only", "every_stage", "milestones")),
+                                     ("controller_review_policy", ("aggregate", "llm_evaluate"))):
+        if policy_key in contract and contract[policy_key] not in policy_values:
+            raise ContractError(f"{policy_key} must be one of {', '.join(policy_values)}")
+    if "verdict_format" in contract \
+            and (type(contract["verdict_format"]) is not int or contract["verdict_format"] not in (1, 2)):
+        raise ContractError("verdict_format must be integer 1 or 2")
+    if "spec_paths" in contract and (not isinstance(contract["spec_paths"], list)
+                                     or any(not isinstance(path, str) or not path.strip()
+                                            for path in contract["spec_paths"])):
+        raise ContractError("spec_paths must be an array of non-empty strings")
+    if "tags" in contract and (not isinstance(contract["tags"], list) or len(contract["tags"]) > 8
+                               or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 40
+                                      for tag in contract["tags"])):
+        raise ContractError("tags must be up to 8 non-empty strings of at most 40 characters")
     max_parallel = contract.get("max_parallel_executors", 2)
     if type(max_parallel) is not int or max_parallel not in (1, 2):
         raise ContractError("max_parallel_executors must be 1 or 2")
@@ -813,6 +869,10 @@ def validate_contract(source, base_dir=None):
         budgets.setdefault(key, default)
         if type(budgets.get(key)) is not int or not 0 < budgets[key] <= maximum:
             raise ContractError(f"budgets.{key} must be an integer in 1..{maximum}")
+    if "max_attempts_per_checkpoint" in budgets \
+            and (type(budgets["max_attempts_per_checkpoint"]) is not int
+                 or not 1 <= budgets["max_attempts_per_checkpoint"] <= 100):
+        raise ContractError("budgets.max_attempts_per_checkpoint must be an integer in 1..100")
     for key in ("max_total_tokens", "max_input_tokens", "max_output_tokens"):
         if key in budgets and (type(budgets[key]) is not int or budgets[key] <= 0):
             raise ContractError(f"budgets.{key} must be a positive integer")
@@ -1040,12 +1100,22 @@ def session_summary(state, task=None):
     except (KeyError, TypeError, ValueError):
         pass
     decided = accepted + rejected
+    decided_checkpoints = first_pass_accepted = 0
+    for checkpoint in checkpoints:
+        product_decisions = [item.get("decision") for item in checkpoint.get("attempts", [])
+                             if item.get("decision") in ("accepted", "rejected")]
+        if product_decisions:
+            decided_checkpoints += 1
+            if product_decisions[0] == "accepted":
+                first_pass_accepted += 1
     summary = {
         "schema_version": 1,
         "run_id": state.get("run_id"),
         "status": state.get("status"),
         "phase": state.get("phase"),
         "wall_seconds": wall_seconds,
+        "wall_time_note": "wall_seconds is elapsed wall time including owner waits",
+        "stack_tag": state.get("stack_tag", "generic"),
         "tokens": {
             "total": totals["total_tokens"], "input": totals["input_tokens"],
             "cached_input": totals["cached_input_tokens"], "uncached_input": totals["uncached_input_tokens"],
@@ -1059,7 +1129,10 @@ def session_summary(state, task=None):
             "checkpoints_total": len(checkpoints),
             "accepted_attempts": accepted,
             "rejected_attempts": rejected,
-            "rework_ratio": (round(rejected / decided, 4) if decided else None),
+            "attempt_rejection_rate": (round(rejected / decided, 4) if decided else None),
+            "first_pass_accept_rate": (round(first_pass_accepted / decided_checkpoints, 4)
+                                       if decided_checkpoints else None),
+            "reviewer_calls_total": state.get("reviewer_calls", 0),
             "corrections": corrections,
         },
         "lessons_injected": list(state.get("lessons_injected", [])),
@@ -1131,35 +1204,73 @@ def add_lessons(items, source_run_id=None):
             if existing is not None:
                 merged_tags = list(dict.fromkeys(list(existing.get("tags", [])) + tags))[:5]
                 existing["tags"] = merged_tags
-                if source_run_id:
-                    existing["source_run_id"] = source_run_id
+                provenance = []
+                for value in list(existing.get("source_run_ids") or []) + [existing.get("source_run_id"), source_run_id]:
+                    if isinstance(value, str) and value and value not in provenance:
+                        provenance.append(value)
+                existing["source_run_ids"] = provenance
+                existing["source_run_id"] = provenance[0] if provenance else None
+                existing["confirmations"] = existing.get("confirmations", 1) + 1
                 changed.append(existing)
             else:
                 entry = {"id": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
                          "text": text, "tags": tags, "source_run_id": source_run_id,
-                         "created_at": utcnow()}
+                         "source_run_ids": [source_run_id] if source_run_id else [],
+                         "confirmations": 1, "created_at": utcnow()}
                 lessons.append(entry)
                 changed.append(entry)
-        lessons = lessons[-LESSONS_LIMIT:]
+        if len(lessons) > LESSONS_LIMIT:
+            ranked = sorted(enumerate(lessons), key=lambda pair: (-pair[1].get("confirmations", 1), pair[0]))
+            kept = sorted(ranked[:LESSONS_LIMIT], key=lambda pair: pair[0])
+            lessons = [item for _, item in kept]
         atomic_json(path, {"version": 1, "lessons": lessons})
         return changed
 
 
-def lessons_for_prompt(limit=LESSONS_PROMPT_MAX, max_chars=LESSONS_PROMPT_MAX_CHARS):
+def lessons_for_prompt(limit=LESSONS_PROMPT_MAX, max_chars=LESSONS_PROMPT_MAX_CHARS, tags=None, repo=None):
     if not persistent_memory_enabled():
         return []
     try:
         lessons = load_lessons()["lessons"]
     except (DeliveryError, OSError):
         return []
+    task_tags = {tag.casefold().strip() for tag in (tags or []) if isinstance(tag, str) and tag.strip()}
+    repo_folded = repo.casefold() if isinstance(repo, str) and repo else None
+    scored = []
+    for index, item in enumerate(lessons):
+        lesson_tags = [tag for tag in (item.get("tags") or []) if isinstance(tag, str)]
+        lesson_folded = {tag.casefold().strip() for tag in lesson_tags}
+        overlap = len(lesson_folded & task_tags)
+        repo_bonus = 1 if repo_folded and repo_folded in {tag.casefold() for tag in lesson_tags} else 0
+        if task_tags:
+            if overlap == 0 and repo_bonus == 0:
+                continue
+        elif "general" not in lesson_folded:
+            continue
+        score = 2 * overlap + repo_bonus
+        confirmations = item.get("confirmations", 1)
+        confirmations = confirmations if type(confirmations) is int else 1
+        scored.append((-score, -confirmations, -index, index, item))
+    scored.sort(key=lambda row: row[:4])
     selected = []
     total_chars = 0
-    for item in reversed(lessons[-limit:]):
-        if total_chars + len(item["text"]) > max_chars:
+    for _ns, _nc, _ni, _index, item in scored:
+        if len(selected) >= limit:
             break
-        selected.insert(0, {"id": item["id"], "text": item["text"]})
+        if total_chars + len(item["text"]) > max_chars:
+            continue
+        selected.append({"id": item["id"], "text": item["text"]})
         total_chars += len(item["text"])
     return selected
+
+
+def detect_stack_tag(repository):
+    for name, tag in (("pom.xml", "java"), ("build.gradle", "java"), ("build.gradle.kts", "java"),
+                      ("package.json", "node"), ("pyproject.toml", "python"),
+                      ("setup.py", "python"), ("requirements.txt", "python")):
+        if os.path.isfile(os.path.join(repository, name)):
+            return tag
+    return "generic"
 
 
 def record_run_history(summary, source_repository):
@@ -1187,7 +1298,10 @@ def record_run_history(summary, source_repository):
             "by_role_tokens": {key: bucket["total_tokens"] for key, bucket in tokens["by_role"].items()},
             "by_executor_tokens": {key: bucket["total_tokens"] for key, bucket in tokens["by_executor"].items()},
             "accepted_attempts": quality["accepted_attempts"], "rejected_attempts": quality["rejected_attempts"],
-            "rework_ratio": quality["rework_ratio"], "lessons_injected": list(summary.get("lessons_injected", [])),
+            "attempt_rejection_rate": quality["attempt_rejection_rate"],
+            "first_pass_accept_rate": quality.get("first_pass_accept_rate"),
+            "checkpoints_total": quality["checkpoints_total"], "stack_tag": summary.get("stack_tag"),
+            "lessons_injected": list(summary.get("lessons_injected", [])),
         })
         atomic_json(path, {"version": 1, "runs": runs[-RUN_HISTORY_LIMIT:]})
         return True
@@ -1629,7 +1743,20 @@ def allowed(path, patterns):
 def enforce_allowed(repository, baseline, patterns):
     current = snapshot_tree(repository)
     changes = changed_paths(baseline, current)
-    violations = [path for path in changes if contains_git_segment(path) or not allowed(path, patterns)]
+
+    def scope_violation(path):
+        if contains_git_segment(path):
+            return True
+        entry = current.get(path) or {}
+        if entry.get("type") == "dir" and baseline.get(path) is None:
+            if allowed(path, patterns):
+                return False
+            prefix = path + "/"
+            return not any(child.startswith(prefix) and (current.get(child) or {}).get("type") != "dir"
+                           for child in changes)
+        return not allowed(path, patterns)
+
+    violations = [path for path in changes if scope_violation(path)]
     if violations:
         raise DeliveryError("writes outside allowed_writes or into Git metadata: " + ", ".join(violations))
     secret_changes = [path for path in changes if secret_file_path(path)]
@@ -2962,34 +3089,28 @@ def toml_positive_int(section, key):
     return int(match.group(1))
 
 
-def ensure_kimi_thinking_effort(home, effort):
-    if offline_fake_enabled() or not isinstance(effort, str) or not effort:
-        return
-    config = os.path.join(os.path.expanduser(str(home)), "config.toml")
-    if os.path.islink(config) or not os.path.isfile(config):
-        return
-    with open(config, encoding="utf-8") as stream:
-        text = stream.read()
-    section_match = re.search(r"(?ms)^\s*\[thinking\]\s*\n(.*?)(?=^\s*\[|\Z)", text)
-    if section_match:
-        section = section_match.group(1)
-        effort_match = re.search(r"(?m)^[ \t]*effort[ \t]*=[^\n]*$", section)
-        current = None
-        if effort_match:
-            value_match = re.search(r"\"([^\"]*)\"", effort_match.group(0))
-            current = value_match.group(1) if value_match else None
-        if current == effort:
-            return
-        if effort_match:
-            start = section_match.start(1) + effort_match.start()
-            end = section_match.start(1) + effort_match.end()
-            new_text = text[:start] + f'effort = "{effort}"' + text[end:]
-        else:
-            insert_at = section_match.start(1)
-            new_text = text[:insert_at] + f'effort = "{effort}"\n' + text[insert_at:]
-    else:
-        separator = "" if not text or text.endswith("\n") else "\n"
-        new_text = text + separator + f"[thinking]\neffort = \"{effort}\"\n"
+KIMI_HOOKS_HEADER = re.compile(r"\[{1,2}\s*hooks\s*\]{1,2}\s*(?:#.*)?$")
+
+
+def strip_kimi_hooks(text):
+    kept = []
+    in_hooks = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if KIMI_HOOKS_HEADER.match(stripped):
+            in_hooks = True
+            continue
+        if in_hooks and stripped.startswith("["):
+            in_hooks = False
+        if not in_hooks:
+            kept.append(line)
+    result = "".join(kept)
+    if any(KIMI_HOOKS_HEADER.match(line.strip()) for line in result.splitlines()):
+        raise DeliveryError("internal Kimi hooks sanitizer left a hooks table header")
+    return result
+
+
+def write_kimi_config_atomic(config, new_text):
     directory = os.path.dirname(config)
     descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=directory)
     try:
@@ -3002,6 +3123,46 @@ def ensure_kimi_thinking_effort(home, effort):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def ensure_kimi_thinking_effort(home, effort):
+    if not isinstance(effort, str) or not effort:
+        return
+    config = os.path.join(os.path.expanduser(str(home)), "config.toml")
+    if os.path.islink(config) or not os.path.isfile(config):
+        return
+    with open(config, encoding="utf-8") as stream:
+        text = stream.read()
+    new_text = strip_kimi_hooks(text)
+    if offline_fake_enabled():
+        if new_text != text:
+            write_kimi_config_atomic(config, new_text)
+        return
+    section_match = re.search(r"(?ms)^\s*\[thinking\]\s*\n(.*?)(?=^\s*\[|\Z)", new_text)
+    if section_match:
+        section = section_match.group(1)
+        effort_match = re.search(r"(?m)^[ \t]*effort[ \t]*=[^\n]*$", section)
+        current = None
+        if effort_match:
+            value_match = re.search(r"\"([^\"]*)\"", effort_match.group(0))
+            current = value_match.group(1) if value_match else None
+        if current == effort and new_text == text:
+            return
+        if current == effort:
+            updated = new_text
+        elif effort_match:
+            start = section_match.start(1) + effort_match.start()
+            end = section_match.start(1) + effort_match.end()
+            updated = new_text[:start] + f'effort = "{effort}"' + new_text[end:]
+        else:
+            insert_at = section_match.start(1)
+            updated = new_text[:insert_at] + f'effort = "{effort}"\n' + new_text[insert_at:]
+        new_text = updated
+    else:
+        separator = "" if not new_text or new_text.endswith("\n") else "\n"
+        new_text = new_text + separator + f"[thinking]\neffort = \"{effort}\"\n"
+    if new_text != text:
+        write_kimi_config_atomic(config, new_text)
 
 
 def verify_kimi_service(spec):
@@ -3119,7 +3280,43 @@ def render(template, values):
                   lambda match: values.get(match.group(1), match.group(0)), template)
 
 
-def reviewer_verdict_schema():
+V2_VERDICT_TOP_KEYS = ("checkpoint", "attempt", "evidence_sha256", "verdict", "summary",
+                       "findings", "notes", "missing_evidence", "observations")
+V2_FINDING_REQUIRED = ("id", "severity", "spec_ref", "file", "scenario", "expected", "actual", "minimal_fix")
+V2_FINDING_ALLOWED = V2_FINDING_REQUIRED + ("kind", "caused_by")
+
+
+def reviewer_verdict_schema(verdict_format=1):
+    if int(verdict_format) == 2:
+        non_empty = {"type": "string", "minLength": 1}
+        finding_props = {key: dict(non_empty) for key in V2_FINDING_REQUIRED}
+        finding_props["severity"] = {"type": "string", "enum": ["P0", "P1", "P2"]}
+        finding_props["kind"] = {"type": "string", "enum": ["prior_open", "fix_regression"]}
+        finding_props["caused_by"] = dict(non_empty)
+        return {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object", "additionalProperties": False,
+            "required": list(V2_VERDICT_TOP_KEYS),
+            "properties": {
+                "checkpoint": {"type": "integer", "minimum": 1},
+                "attempt": {"type": "integer", "minimum": 1},
+                "evidence_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "verdict": {"type": "string", "enum": ["pass", "reject", "needs_evidence"]},
+                "summary": dict(non_empty),
+                "findings": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": list(V2_FINDING_REQUIRED), "properties": finding_props}},
+                "notes": {"type": "array", "items": {"type": "string"}},
+                "missing_evidence": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["path", "reason"],
+                    "properties": {"path": dict(non_empty), "reason": dict(non_empty)}}},
+                "observations": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["reference", "detail"],
+                    "properties": {"reference": dict(non_empty), "detail": dict(non_empty)}}},
+            },
+        }
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object", "additionalProperties": False,
@@ -3138,6 +3335,78 @@ def reviewer_verdict_schema():
                                "detail": {"type": "string", "minLength": 1}}}},
         },
     }
+
+
+def normalize_v2_verdict(candidate, checkpoint, attempt, evidence_digest, allowed_refs):
+    if not isinstance(candidate, dict) or set(candidate) != set(V2_VERDICT_TOP_KEYS):
+        raise DeliveryError("v2 reviewer verdict must have exactly the 9 required top-level keys")
+    if type(candidate["checkpoint"]) is not int or type(candidate["attempt"]) is not int \
+            or candidate["checkpoint"] < 1 or candidate["attempt"] < 1 \
+            or candidate["checkpoint"] != checkpoint or candidate["attempt"] != attempt \
+            or not isinstance(candidate["evidence_sha256"], str) \
+            or not re.fullmatch(r"[0-9a-f]{64}", candidate["evidence_sha256"]) \
+            or candidate["evidence_sha256"] != evidence_digest:
+        raise DeliveryError("reviewer verdict is tied to a different checkpoint, attempt or evidence hash")
+    if candidate["verdict"] not in ("pass", "reject", "needs_evidence") \
+            or not isinstance(candidate["summary"], str) or not candidate["summary"].strip() \
+            or not isinstance(candidate["findings"], list) \
+            or not isinstance(candidate["notes"], list) \
+            or any(not isinstance(note, str) for note in candidate["notes"]) \
+            or not isinstance(candidate["missing_evidence"], list) \
+            or not isinstance(candidate["observations"], list):
+        raise DeliveryError("v2 reviewer verdict fields have invalid types or enum values")
+    for finding in candidate["findings"]:
+        if not isinstance(finding, dict) or not set(V2_FINDING_REQUIRED) <= set(finding) \
+                or not set(finding) <= set(V2_FINDING_ALLOWED):
+            raise DeliveryError("v2 finding keys do not match the structured finding contract")
+        for key in V2_FINDING_REQUIRED:
+            if key == "severity":
+                continue
+            if not isinstance(finding[key], str) or not finding[key].strip():
+                raise DeliveryError(f"v2 finding field {key} must be a non-empty string")
+        if finding["severity"] not in ("P0", "P1", "P2"):
+            raise DeliveryError("v2 finding severity must be P0, P1 or P2")
+        if "kind" in finding and finding["kind"] not in ("prior_open", "fix_regression"):
+            raise DeliveryError("v2 finding kind must be prior_open or fix_regression")
+        if "caused_by" in finding and (not isinstance(finding["caused_by"], str) or not finding["caused_by"].strip()):
+            raise DeliveryError("v2 finding caused_by must be a non-empty string when present")
+    for item in candidate["missing_evidence"]:
+        if not isinstance(item, dict) or set(item) != {"path", "reason"} \
+                or not isinstance(item["path"], str) or not item["path"].strip() \
+                or not isinstance(item["reason"], str) or not item["reason"].strip():
+            raise DeliveryError("missing_evidence entries require exact non-empty path and reason strings")
+    for observation in candidate["observations"]:
+        if not isinstance(observation, dict) or set(observation) != {"reference", "detail"} \
+                or not isinstance(observation["reference"], str) or not observation["reference"].strip() \
+                or not isinstance(observation["detail"], str) or not observation["detail"].strip():
+            raise DeliveryError("observations entries require exact non-empty reference and detail strings")
+
+    normalized = copy.deepcopy(candidate)
+    kept_findings = []
+    for finding in normalized["findings"]:
+        if finding["severity"] == "P2":
+            normalized["notes"].append(
+                f"{finding['id']} ({finding['spec_ref']}): {finding['minimal_fix']} [{finding['file']}]")
+        else:
+            kept_findings.append(finding)
+    normalized["findings"] = kept_findings
+    for finding in kept_findings:
+        if finding.get("kind") == "fix_regression" \
+                and (not isinstance(finding.get("caused_by"), str) or not finding["caused_by"].strip()):
+            raise DeliveryError("fix_regression findings require non-empty caused_by naming the changed diff hunk")
+
+    allowed = set(allowed_refs)
+    for observation in normalized["observations"]:
+        if observation["reference"] not in allowed:
+            raise DeliveryError(f"observation reference is not in ALLOWED OBSERVATION REFERENCES: {observation['reference']}")
+    verdict = normalized["verdict"]
+    if verdict == "pass" and (normalized["findings"] or normalized["missing_evidence"] or not normalized["observations"]):
+        raise DeliveryError("v2 pass requires zero findings after P2 demotion, empty missing_evidence and >=1 observation")
+    if verdict == "reject" and (not normalized["findings"] or normalized["missing_evidence"]):
+        raise DeliveryError("v2 reject requires >=1 P0/P1 finding and empty missing_evidence")
+    if verdict == "needs_evidence" and (not normalized["missing_evidence"] or normalized["findings"]):
+        raise DeliveryError("v2 needs_evidence requires non-empty missing_evidence and zero findings")
+    return normalized
 
 
 def prompt_argument(prompt, path, role):
@@ -3288,19 +3557,38 @@ class Delivery:
                 os.makedirs(spec["home"], mode=0o700, exist_ok=True)
         validate_distinct_homes([spec["home"] for spec, label in zip(specs, labels)
                                  if role_cli(spec, label) != "pi"])
-        for spec in specs:
+        for spec, label in zip(specs, labels):
             home = spec["home"]
             if not os.path.isdir(home) or os.path.islink(home):
                 raise ContractError(f"isolated CLI home is missing or is a symlink: {home}")
             mode = os.stat(home, follow_symlinks=False).st_mode & 0o777
             if mode & 0o077:
                 raise ContractError(f"isolated CLI home must be owner-only: {home}")
+            if role_cli(spec, label) == "kimi":
+                config = os.path.join(home, "config.toml")
+                if os.path.isfile(config) and not os.path.islink(config):
+                    with open(config, encoding="utf-8") as stream:
+                        text = stream.read()
+                    cleaned = strip_kimi_hooks(text)
+                    if cleaned != text:
+                        write_kimi_config_atomic(config, cleaned)
             if not offline_fake_enabled() and not os.listdir(home):
                 raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
         if not offline_fake_enabled():
             for spec, label in zip(specs, labels):
                 if role_cli(spec, label) == "kimi" and spec.get("service_type") is not None:
                     verify_kimi_service(spec)
+
+    def policy(self, name):
+        state = getattr(self, "state", None)
+        policies = state.get("policies") if isinstance(state, dict) else None
+        if isinstance(policies, dict) and name in policies:
+            return policies[name]
+        contract = getattr(self, "contract", None) or {}
+        legacy = {"verdict_format": 1, "review_policy": "every_stage",
+                  "executor_check_policy": contract.get("executor_check_policy", "launcher_only"),
+                  "controller_review_policy": "llm_evaluate"}
+        return legacy[name]
 
     def role_contract(self, kind):
         keys = ("schema_version", "task", "definition_of_done", "allowed_writes",
@@ -3311,13 +3599,13 @@ class Delivery:
         if kind == "controller":
             contract["budgets"] = copy.deepcopy(self.contract["budgets"])
             contract["max_parallel_executors"] = self.contract.get("max_parallel_executors", 2)
-            contract["executor_check_policy"] = self.contract["executor_check_policy"]
+            contract["executor_check_policy"] = self.policy("executor_check_policy")
             contract["reviewers"] = [{"id": item["id"], "requirements": item["requirements"],
                                       "required": item.get("required", True)}
                                      for item in self.contract["reviewers"]]
             contract["authorized_external_actions"] = copy.deepcopy(self.contract["authorized_external_actions"])
         elif kind == "executor":
-            contract["executor_check_policy"] = self.contract["executor_check_policy"]
+            contract["executor_check_policy"] = self.policy("executor_check_policy")
             contract["executor_context"] = copy.deepcopy(self.contract["executor_context"])
             contract["authorized_external_actions"] = [role_action("executor", "", self.contract["executor"])]
         elif kind == "reviewer":
@@ -3325,15 +3613,29 @@ class Delivery:
             contract["authorized_external_actions"] = []
         else:
             raise DeliveryError(f"unsupported role contract projection: {kind}")
+        if int(self.policy("verdict_format")) == 2:
+            state = getattr(self, "state", None) or {}
+            contract["review_policy"] = self.policy("review_policy")
+            contract["contract_matrix"] = copy.deepcopy(state.get("contract_matrix") or [])
+            contract["spec_sources"] = copy.deepcopy(state.get("spec_sources") or [])
         return contract
 
-    def executor_context_text(self):
+    def lessons_snapshot(self):
+        tags = list(self.contract.get("tags") or [])
+        stack = detect_stack_tag(self.source_repository)
+        if stack != "generic" and stack not in tags:
+            tags.append(stack)
+        repo_name = os.path.basename(os.path.normpath(self.source_repository))
+        return lessons_for_prompt(tags=tags, repo=repo_name)
+
+    def executor_context_text(self, checkpoint=None):
         context = self.contract["executor_context"]
-        if not context["paths"]:
-            return "No preloaded executor context is declared."
-        sections = ["The owner declared the following bounded local sources. Use them before exploratory reads.",
-                    "For plan-only work, do not inspect implementation files outside this list and the allowed writes "
-                    "unless the task explicitly requires it. This is prompt guidance, not an OS read boundary."]
+        state = getattr(self, "state", None) or {}
+        sections = []
+        if context["paths"]:
+            sections.extend(["The owner declared the following bounded local sources. Use them before exploratory reads.",
+                             "For plan-only work, do not inspect implementation files outside this list and the allowed writes "
+                             "unless the task explicitly requires it. This is prompt guidance, not an OS read boundary."])
         total = 0
         for path in context["paths"]:
             absolute = os.path.realpath(os.path.join(self.repository, path))
@@ -3351,6 +3653,26 @@ class Delivery:
                 raise DeliveryError(f"executor context is not UTF-8 text: {path}") from exc
             total += size
             sections.append(f"--- BEGIN {path} ({size} bytes) ---\n{text}\n--- END {path} ---")
+        active_checkpoint = checkpoint
+        if active_checkpoint is None and state.get("checkpoints"):
+            active_checkpoint = state["checkpoints"][-1]
+        selected_ids = []
+        for item in ((active_checkpoint or {}).get("matrix_rows") or []):
+            if item not in selected_ids:
+                selected_ids.append(item)
+        matrix = state.get("contract_matrix") or []
+        rows_by_id = {row["id"]: row for row in matrix if isinstance(row, dict) and "id" in row}
+        selected_rows = [copy.deepcopy(rows_by_id[row_id]) for row_id in selected_ids if row_id in rows_by_id]
+        spec_sources = state.get("spec_sources") or []
+        if spec_sources:
+            sections.append("Verbatim owner specification sources (hash-verified at run start):")
+            for source in spec_sources:
+                sections.append(f"--- BEGIN SPEC {source['path']} sha256={source['sha256']} ---\n"
+                                f"{source['content']}\n--- END SPEC {source['path']} ---")
+        if selected_rows:
+            sections.append("Contract matrix rows assigned to this checkpoint (JSON):\n" + prompt_json_text(selected_rows))
+        if not sections:
+            return "No preloaded executor context is declared."
         return "\n\n".join(sections)
 
     def write_diagnostic(self, kind, details):
@@ -3416,8 +3738,10 @@ class Delivery:
                     lines.append(f"| `{exec_key}` | {bucket['total_tokens']} | {bucket['input_tokens']} | "
                                  f"{bucket['output_tokens']} | {bucket['intents']} | {bucket['unknown_actual']} |")
             quality = summary_doc["quality"]
-            lines.extend(["", f"- Rework: accepted attempts={quality['accepted_attempts']}, "
-                          f"rejected attempts={quality['rejected_attempts']}, rework_ratio={quality['rework_ratio']}",
+            lines.extend(["", f"- Attempts: accepted={quality['accepted_attempts']}, "
+                          f"rejected={quality['rejected_attempts']}, "
+                          f"attempt_rejection_rate={quality['attempt_rejection_rate']}, "
+                          f"first_pass_accept_rate={quality.get('first_pass_accept_rate')}",
                           "", "### Corrections and rework notes", ""])
             if quality["corrections"]:
                 for entry in quality["corrections"]:
@@ -3539,6 +3863,24 @@ class Delivery:
                 self.event("build_transition", **transition)
             self.state.setdefault("controller_session_ids", [self.state["controller_session_id"]]
                                   if self.state["controller_session_id"] else [])
+            legacy_policies = {"verdict_format": 1, "review_policy": "every_stage",
+                               "executor_check_policy": self.contract.get("executor_check_policy", "launcher_only"),
+                               "controller_review_policy": "llm_evaluate"}
+            if not isinstance(self.state.get("policies"), dict):
+                self.state["policies"] = {}
+            backfilled = False
+            for policy_name, legacy_value in legacy_policies.items():
+                if policy_name not in self.state["policies"]:
+                    self.state["policies"][policy_name] = legacy_value
+                    backfilled = True
+            for state_key, default_value in (("spec_sources", []), ("lessons_snapshot", []),
+                                             ("contract_matrix", []),
+                                             ("stack_tag", detect_stack_tag(self.source_repository))):
+                if state_key not in self.state:
+                    self.state[state_key] = copy.deepcopy(default_value)
+                    backfilled = True
+            if backfilled:
+                self.save()
             for intent in self.state.get("intents", []):
                 record_usage_profile(self.state["run_id"], intent)
             deadline = datetime.datetime.fromisoformat(saved["wall_deadline_at"]).timestamp()
@@ -3560,6 +3902,12 @@ class Delivery:
         if self.confirmed_sha256 != self.contract_sha256:
             raise ContractError("a new run requires --confirm-contract-sha256 from a successful validate result")
         self.prepare_homes()
+        spec_sources = load_spec_sources(self.contract.get("spec_paths") or [],
+                                         os.path.dirname(self.contract_path))
+        policies = {"verdict_format": self.contract.get("verdict_format", 2),
+                    "review_policy": self.contract.get("review_policy", "final_only"),
+                    "executor_check_policy": self.contract.get("executor_check_policy", "executor_must_test"),
+                    "controller_review_policy": self.contract.get("controller_review_policy", "aggregate")}
         created = datetime.datetime.now(datetime.timezone.utc)
         self.state = {
             "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
@@ -3580,7 +3928,9 @@ class Delivery:
             "checkpoints": [], "current_checkpoint": 0, "pending_instruction": None, "pending_correction": None,
             "active_attempt": None, "pending_completion": False, "pending_controller_decision": None,
             "pending_owner_action": None, "read_only_turn": None, "backup_history": [],
-            "secret_ledger_sha256": {},
+            "secret_ledger_sha256": {}, "policies": policies, "spec_sources": spec_sources,
+            "contract_matrix": [], "lessons_snapshot": self.lessons_snapshot(),
+            "stack_tag": (self.contract.get("tags") or [detect_stack_tag(self.source_repository)])[0],
         }
         self.save()
         atomic_write(os.path.join(self.state_dir, "contract.json"), self.contract_bytes.decode("utf-8"))
@@ -3734,7 +4084,7 @@ class Delivery:
             raise DeliveryError(f"equivalent external action is unresolved in {conflict['state_dir']} "
                                 f"at intent {conflict['intent_id']}; reconcile it before a new run")
 
-    def admit_call(self, kind, name, directory, argv, binding, external=True):
+    def admit_call(self, kind, name, directory, argv, binding, external=True, protocol_retry=False):
         self.sync_intents()
         unresolved = [item for item in self.state["intents"] if item.get("paid")
                       and item["status"] in ("intended", "started", "reconciliation_required")]
@@ -3743,12 +4093,15 @@ class Delivery:
         if kind in ("controller", "executor"):
             self.check_budget(kind)
         elif kind == "reviewer":
-            self.check_budget("reviewer")
             reviewer = next(item for item in self.contract["reviewers"] if item["id"] == name)
-            if self.state["reviewer_usage"].get(name, 0) >= reviewer["max_calls"]:
-                raise BudgetExhausted(f"reviewer budget exhausted: {name}", "reviewer_calls",
-                                      str(self.state["reviewer_usage"][name]),
-                                      str(self.state["reviewer_usage"][name] + 1))
+            if protocol_retry:
+                self.remaining_seconds()
+            else:
+                self.check_budget("reviewer")
+                if self.state["reviewer_usage"].get(name, 0) >= reviewer["max_calls"]:
+                    raise BudgetExhausted(f"reviewer budget exhausted: {name}", "reviewer_calls",
+                                          str(self.state["reviewer_usage"][name]),
+                                          str(self.state["reviewer_usage"][name] + 1))
         elif kind == "check":
             if self.state["check_invocations"] >= self.contract["budgets"]["check_invocations"]:
                 raise BudgetExhausted("budget exhausted: check_invocations", "check_invocations",
@@ -3815,6 +4168,8 @@ class Delivery:
                                "estimated_cost_usd": spec.get("estimated_cost_usd") if spec and paid else None},
                   "actual": {"availability": "pending", "input_tokens": None, "output_tokens": None,
                              "total_tokens": None, "cost_usd": None}}
+        if protocol_retry:
+            intent["protocol_retry"] = True
         self.state["next_intent_id"] += 1
         self.state["intents"].append(intent)
         if kind in ("controller", "executor"):
@@ -4334,7 +4689,10 @@ class Delivery:
         self.event("accepted_changes_applied", checkpoint=self.state["current_checkpoint"])
 
     def template(self, name):
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", name)
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+        v2_path = os.path.join(base, "v2", name)
+        path = v2_path if int(self.policy("verdict_format")) == 2 and os.path.isfile(v2_path) \
+            else os.path.join(base, name)
         with open(path, encoding="utf-8") as stream:
             return stream.read()
 
@@ -4424,6 +4782,43 @@ class Delivery:
                     raise DeliveryError("parallel stage writes must be unique")
                 return list(raw_writes)
 
+            matrix_ids = None
+            if "contract_matrix" in response:
+                matrix = response["contract_matrix"]
+                if not isinstance(matrix, list) or not matrix or len(matrix) > CONTRACT_MATRIX_MAX_ROWS:
+                    raise DeliveryError(f"contract_matrix must be a 1..{CONTRACT_MATRIX_MAX_ROWS} row array")
+                normalized_matrix = []
+                seen_matrix_ids = set()
+                for row in matrix:
+                    if not isinstance(row, dict) or not set(CONTRACT_MATRIX_ROW_KEYS) <= set(row) \
+                            or any(not isinstance(row[key], str) or not row[key].strip()
+                                   for key in CONTRACT_MATRIX_ROW_KEYS):
+                        raise DeliveryError("each contract_matrix row requires 7 non-empty string fields")
+                    if row["id"] in seen_matrix_ids:
+                        raise DeliveryError(f"duplicate contract_matrix row id: {row['id']}")
+                    seen_matrix_ids.add(row["id"])
+                    normalized_matrix.append({key: row[key] for key in CONTRACT_MATRIX_ROW_KEYS})
+                if len(prompt_json_text(normalized_matrix).encode("utf-8")) > CONTRACT_MATRIX_MAX_BYTES:
+                    raise DeliveryError("contract_matrix exceeds its byte size cap")
+                response["contract_matrix"] = normalized_matrix
+                matrix_ids = seen_matrix_ids
+            else:
+                state_matrix = (getattr(self, "state", None) or {}).get("contract_matrix") or []
+                matrix_ids = {row["id"] for row in state_matrix if isinstance(row, dict) and "id" in row}
+
+            def validate_matrix_rows(raw, label):
+                if raw is None:
+                    return []
+                if not isinstance(raw, list) or any(not isinstance(item, str) or not item for item in raw):
+                    raise DeliveryError(f"{label} must be an array of non-empty row ID strings")
+                if not set(raw) <= matrix_ids:
+                    raise DeliveryError(f"{label} references unknown contract_matrix IDs")
+                return list(dict.fromkeys(raw))
+
+            top_matrix_rows = validate_matrix_rows(response.get("matrix_rows"), "matrix_rows")
+            if "matrix_rows" in response:
+                response["matrix_rows"] = top_matrix_rows
+
             def validate_stage_item(item):
                 if not isinstance(item, dict):
                     raise DeliveryError("each parallel stage must be an object")
@@ -4440,7 +4835,8 @@ class Delivery:
                 return {"checkpoint": item["checkpoint"], "instruction": item["instruction"],
                         "checks": list(item["checks"]), "artifacts": list(item["artifacts"]),
                         "required_changes": validate_manifest(item.get("required_changes")),
-                        "writes": item.get("writes")}
+                        "writes": item.get("writes"),
+                        "matrix_rows": validate_matrix_rows(item.get("matrix_rows"), "stage matrix_rows")}
 
             if "stages" in response:
                 raw_stages = response["stages"]
@@ -4526,7 +4922,8 @@ class Delivery:
                 writes = validate_writes(response.get("writes"), require_nonempty=False) if "writes" in response else None
                 response["stages"] = [{"checkpoint": response["checkpoint"], "instruction": response["instruction"],
                                         "checks": list(response["checks"]), "artifacts": list(response["artifacts"]),
-                                        "required_changes": manifest, "writes": writes}]
+                                        "required_changes": manifest, "writes": writes,
+                                        "matrix_rows": list(top_matrix_rows)}]
         if action == "reject" and (not isinstance(response.get("correction"), str) or not response["correction"].strip()):
             raise DeliveryError("reject response needs a precise non-empty correction")
         if action == "fail" and (not isinstance(response.get("reason"), str) or not response["reason"].strip()):
@@ -4603,7 +5000,10 @@ class Delivery:
                    "checkpoints": [{key: copy.deepcopy(item.get(key)) for key in
                                     ("number", "name", "final", "checks", "artifacts", "attempts")}
                                    for item in self.state["checkpoints"]]}
-        lessons = lessons_for_prompt()
+        if int(self.policy("verdict_format")) == 2:
+            details["review_policy"] = self.policy("review_policy")
+            details["contract_matrix"] = copy.deepcopy(self.state.get("contract_matrix") or [])
+        lessons = list(self.state.get("lessons_snapshot") or []) if phase == "plan" else []
         if lessons:
             details["lessons"] = lessons
             merged_ids = list(dict.fromkeys(
@@ -4975,7 +5375,7 @@ class Delivery:
         prompt = render(self.template("executor.md"), {
             "contract": prompt_json_text(self.role_contract("executor")), "checkpoint": checkpoint["name"],
             "instruction": instruction, "correction": correction or "None.",
-            "executor_context": self.executor_context_text(),
+            "executor_context": self.executor_context_text(checkpoint=checkpoint),
             "required_changes": prompt_json_text(manifest or []), "stage_name": checkpoint["name"],
             "role_label": "isolated workspace executor"})
         prompt = redact_text(prompt)
@@ -5292,7 +5692,7 @@ class Delivery:
             prompt = render(self.template("executor.md"), {
                 "contract": prompt_json_text(self.role_contract("executor")), "checkpoint": stage["checkpoint"],
                 "instruction": stage["instruction"], "correction": correction,
-                "executor_context": self.executor_context_text(),
+                "executor_context": self.executor_context_text(checkpoint=checkpoint),
                 "required_changes": prompt_json_text(lane_manifest), "stage_name": stage["checkpoint"],
                 "role_label": f"parallel executor lane {index}"})
             prompt = redact_text(prompt)
@@ -5603,8 +6003,14 @@ class Delivery:
         active["evidence_tree_sha256"] = final_hash
         if self.write_evidence(checkpoint) is None:
             return
-        self.state["phase"] = "review" if self.base_ok(active) else "evaluate"
-        self.save()
+        if self.base_ok(active):
+            self.state["phase"] = "review"
+            self.save()
+            return
+        evidence = self.state.get("current_evidence_document") \
+            or load_json(os.path.join(self.state_dir, self.state["current_evidence"]))
+        correction = self.build_deterministic_correction(active, evidence)
+        self.record_product_rejection(checkpoint, active["evidence_sha256"], correction, "deterministic_checks")
 
     def base_ok(self, active):
         parallel_ok = not active.get("parallel") or (
@@ -5652,25 +6058,83 @@ class Delivery:
         if optional_sha256_file(previous_path) != previous_attempt["evidence_sha256"]:
             raise DeliveryError("previous attempt evidence changed before repair review")
         previous = load_json(previous_path)
-        verdicts = previous.get("reviews", [])
-        if not verdicts or not isinstance(verdicts[-1].get("verdict"), dict):
-            return None
-        verdict = verdicts[-1]["verdict"]
+        reviews = previous.get("reviews", []) if isinstance(previous.get("reviews"), list) else []
+        verdicts = [item for item in reviews if isinstance(item.get("verdict"), dict)
+                    and not item.get("verdict_error")
+                    and item["verdict"].get("verdict") in ("pass", "reject")]
+        verdict = verdicts[-1]["verdict"] if verdicts else None
         previous_bundle = previous.get("review_bundle")
-        previous_verdict = {"summary": verdict.get("summary"), "findings": copy.deepcopy(verdict.get("findings"))}
+        previous_verdict = {"summary": verdict.get("summary"), "findings": copy.deepcopy(verdict.get("findings"))} \
+            if verdict else None
+
+        open_findings = []
+        prev_attempt_number = previous_attempt.get("number", len(checkpoint["attempts"]))
+        for entry in reviews:
+            entry_verdict = entry.get("verdict") if isinstance(entry, dict) else None
+            if not isinstance(entry_verdict, dict) or entry.get("verdict_error") \
+                    or entry_verdict.get("verdict") != "reject":
+                continue
+            raw_findings = entry_verdict.get("findings")
+            if not isinstance(raw_findings, list):
+                continue
+            id_counts = {}
+            for finding in raw_findings:
+                if isinstance(finding, dict) and isinstance(finding.get("id"), str) and finding["id"]:
+                    id_counts[finding["id"]] = id_counts.get(finding["id"], 0) + 1
+            used_locals = set()
+            for index, finding in enumerate(raw_findings):
+                if isinstance(finding, dict):
+                    base = copy.deepcopy(finding)
+                    explicit_id = finding.get("id") if isinstance(finding.get("id"), str) else ""
+                    origin_id = explicit_id or None
+                    local = explicit_id if explicit_id and id_counts.get(explicit_id, 0) == 1 else str(index + 1)
+                else:
+                    text = str(finding)
+                    base = {"severity": "P1", "spec_ref": "prior review", "file": "",
+                            "scenario": "prior reviewer finding", "expected": "satisfy reviewer requirement",
+                            "actual": text, "minimal_fix": text, "text": text}
+                    origin_id = None
+                    local = str(index + 1)
+                base_local = local
+                suffix = 2
+                while local in used_locals:
+                    local = f"{base_local}-{suffix}"
+                    suffix += 1
+                used_locals.add(local)
+                tracking_id = f"{entry.get('id', 'reviewer')}:a{prev_attempt_number}:{local}"
+                base["origin_id"] = origin_id
+                base["from_reviewer"] = entry.get("id")
+                base["tracking_id"] = tracking_id
+                base["id"] = tracking_id
+                base["kind"] = "prior_open"
+                open_findings.append(base)
+
         result = {"source_evidence": previous_attempt["evidence"],
                   "source_evidence_sha256": previous_attempt["evidence_sha256"],
                   "previous_verdict": previous_verdict,
-                  "full_review_required": previous_bundle is None or previous_bundle.get("version") != 2,
-                  "artifacts": {}, "delta": {}}
-        if result["full_review_required"]:
-            return result
-        bundle = self.state.get("review_bundle_payloads", {}).get(previous_bundle["path"]) or load_json(previous_bundle["path"])
+                  "previous_correction": previous_attempt.get("correction"),
+                  "previous_failures": copy.deepcopy(previous.get("failures", [])),
+                  "full_review_required": not verdicts or not isinstance(previous_bundle, dict)
+                  or previous_bundle.get("version") != 2,
+                  "open_findings": open_findings, "artifacts": {}, "delta": {}}
+
+        def load_bundle_payload(meta):
+            if not isinstance(meta, dict) or not meta.get("path"):
+                return None
+            cached = (self.state.get("review_bundle_payloads") or {}).get(meta["path"])
+            if cached is not None:
+                return cached
+            path = meta["path"] if os.path.isabs(meta["path"]) else os.path.join(self.state_dir, meta["path"])
+            return load_json(path) if os.path.isfile(path) else None
+
         current_bundle = evidence.get("review_bundle")
-        if current_bundle is None:
+        bundle = load_bundle_payload(previous_bundle)
+        current = load_bundle_payload(current_bundle)
+        if result["full_review_required"] or not isinstance(current_bundle, dict) \
+                or current_bundle.get("version") != 2 or bundle is None or current is None \
+                or bundle.get("review_requirements") != current.get("review_requirements"):
             result["full_review_required"] = True
             return result
-        current = self.state.get("review_bundle_payloads", {}).get(current_bundle["path"]) or load_json(current_bundle["path"])
         old_artifacts = {item["path"]: item for item in bundle.get("required_artifacts", [])}
         for item in current.get("required_artifacts", []):
             path = item["path"]
@@ -5874,7 +6338,8 @@ class Delivery:
             self.save()
             return None
         status, _ = git_status(self.repository)
-        changes = changed_paths(self.baseline, current)
+        changes = [path for path in changed_paths(self.baseline, current)
+                   if (current.get(path) or {}).get("type") != "dir"]
         revision = active["evidence_revision"] + 1
         path = os.path.join(self.state_dir, active["directory"], f"evidence-{revision:02d}.json")
         executor_process_path = os.path.join(self.state_dir, active["executor_log"], "process.json")
@@ -6014,6 +6479,8 @@ class Delivery:
                                     "owner reconciliation is required and the external call will not be repeated: "
                                     + intent["directory"])
         checkpoints_directory = os.path.join(self.state_dir, "checkpoints")
+        if not os.path.isdir(checkpoints_directory):
+            return
         for saved_directory, _, files in os.walk(checkpoints_directory, followlinks=False, onerror=raise_walk_error):
             if os.path.basename(os.path.dirname(saved_directory)) == "reviews" \
                     and os.path.basename(saved_directory).startswith(reviewer_id + "-turn-") \
@@ -6023,7 +6490,36 @@ class Delivery:
                                     "owner reconciliation is required and the external call will not be repeated: "
                                     + relative_path(saved_directory, self.state_dir))
 
-    def validate_reviewer_verdict(self, candidate, current_evidence, checkpoint, attempt, evidence_digest):
+    def observation_reference_set(self, evidence, mode):
+        refs = {f"check:{item['id']}" for item in evidence.get("checks", [])} \
+            | {f"artifact:{item['path']}" for item in evidence.get("artifacts", [])}
+        if mode == "interactive":
+            for path, entry in snapshot_tree(self.repository).items():
+                if isinstance(entry, dict) and entry.get("type") == "file":
+                    refs.add(f"file:{path}")
+        else:
+            refs.update(f"file:{item['path']}" for item in evidence.get("changed_paths", [])
+                        if isinstance(item, dict) and item.get("path"))
+            bundle = None
+            bundle_meta = evidence.get("review_bundle") or {}
+            bundle_path = bundle_meta.get("path")
+            if bundle_path:
+                bundle = (getattr(self, "state", None) or {}).get("review_bundle_payloads", {}).get(bundle_path)
+                if bundle is None:
+                    candidate_path = bundle_path if os.path.isabs(bundle_path) else os.path.join(self.state_dir, bundle_path)
+                    if os.path.isfile(candidate_path):
+                        bundle = load_json(candidate_path)
+            for group in ("changed_files", "required_artifacts", "context_sources"):
+                for item in (bundle or {}).get(group, []):
+                    if item.get("content_status") == "included" and item.get("path"):
+                        refs.add(f"file:{item['path']}")
+        return sorted(refs)
+
+    def validate_reviewer_verdict(self, candidate, current_evidence, checkpoint, attempt, evidence_digest,
+                                  mode="interactive"):
+        if int(self.policy("verdict_format")) == 2:
+            return normalize_v2_verdict(candidate, checkpoint["number"], attempt, evidence_digest,
+                                        self.observation_reference_set(current_evidence, mode))
         if type(candidate.get("checkpoint")) is not int or type(candidate.get("attempt")) is not int \
                 or candidate.get("checkpoint") != checkpoint["number"] or candidate.get("attempt") != attempt \
                 or candidate.get("evidence_sha256") != evidence_digest:
@@ -6047,11 +6543,34 @@ class Delivery:
                     or observation["reference"] not in valid_references \
                     or not isinstance(observation.get("detail"), str) or not observation["detail"].strip():
                 raise DeliveryError("reviewer observation must reference a current check, artifact or changed file")
+        return candidate
+
+    def parse_reviewer_candidate_text(self, text, label, checkpoint, attempt, evidence_digest):
+        stripped = text.strip() if isinstance(text, str) else ""
+        plain = stripped
+        if stripped.startswith('"') and stripped.endswith('"'):
+            try:
+                decoded = json.loads(stripped)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, str):
+                plain = decoded.strip()
+        if int(self.policy("verdict_format")) == 2 and plain.startswith("insufficient_evidence:"):
+            return {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest,
+                    "verdict": "needs_evidence", "summary": plain, "findings": [],
+                    "missing_evidence": [{"path": "unspecified-in-message (see summary)", "reason": plain}],
+                    "notes": [], "observations": []}
+        return redact_value(parse_json_document(text, label))
 
     def verify_saved_reviewer_identity(self, result, reviewer):
         thread_id = result.get("thread_id")
         cli = role_cli(reviewer, f"reviewer {reviewer['id']}")
-        valid_thread = valid_id(thread_id, "kimi") if cli == "kimi" else valid_id(thread_id, "codex")
+        if cli == "kimi":
+            valid_thread = valid_id(thread_id, "kimi")
+        elif cli == "pi":
+            valid_thread = valid_id(thread_id, "pi")
+        else:
+            valid_thread = valid_id(thread_id, "codex")
         if not valid_thread:
             raise DeliveryError(f"saved reviewer {reviewer['id']} has no valid thread identity")
         recorded = result.get("reviewer_identity", {}) or {}
@@ -6079,15 +6598,20 @@ class Delivery:
             thread_ids.append(thread_id)
         return identity
 
-    def _reviewer_kimi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest):
+    def _reviewer_kimi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest,
+                               mode="interactive"):
         session_id = None
+        stage = "verdict"
         try:
             with open(os.path.join(directory, "stdout.log"), "rb") as stream:
                 stdout_bytes = stream.read()
             if result.get("output_truncated"):
                 raise DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
-            session_id, candidate_obj = parse_kimi_bytes(stdout_bytes)
+            session_id, candidate_text = parse_kimi_stream(stdout_bytes, expect_json=False)
+            stage = "identity"
             identity, usage = verify_kimi_session(session_id, reviewer)
+            result["usage"] = usage
+            result["thread_id"] = session_id
             executor_sessions = {self.state.get("executor_session_id"), self.state.get("controller_session_id")} \
                 | set((self.state.get("executor_lane_sessions") or {}).values())
             executor_sessions.discard(None)
@@ -6095,8 +6619,11 @@ class Delivery:
                 raise DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
             if identity.get("status") != "verified":
                 raise DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
-            candidate = redact_value(candidate_obj)
-            self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
+            stage = "verdict"
+            candidate = self.parse_reviewer_candidate_text(candidate_text, f"reviewer {reviewer_id}",
+                                                          checkpoint, attempt, evidence_digest)
+            candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest, mode)
+            stage = "identity"
             try:
                 accepted_identity, _accepted_usage = verify_kimi_session(session_id, reviewer)
             except DeliveryError as exc:
@@ -6117,6 +6644,7 @@ class Delivery:
                                              "reconciliation": "unavailable"}
             return candidate, None
         except (DeliveryError, UnicodeDecodeError) as exc:
+            result["identity_error"] = stage == "identity"
             if isinstance(session_id, str):
                 result["thread_id"] = session_id
                 try:
@@ -6129,14 +6657,19 @@ class Delivery:
                     pass
             return None, str(exc)
 
-    def _reviewer_pi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, session_dir, expected_session_id):
+    def _reviewer_pi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, session_dir, expected_session_id,
+                             mode="interactive"):
         session_id = None
+        stage = "verdict"
         try:
             with open(os.path.join(directory, "stdout.log"), "rb") as stream:
                 stdout_bytes = stream.read()
             if result.get("output_truncated"):
                 raise DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
             session_id, final_text, usage, meta = parse_pi_bytes(stdout_bytes)
+            stage = "identity"
+            result["usage"] = usage
+            result["thread_id"] = session_id
             if expected_session_id and session_id != expected_session_id:
                 raise DeliveryError(f"reviewer {reviewer_id} resumed a different session")
             executor_sessions = {self.state.get("executor_session_id"), self.state.get("controller_session_id")} \
@@ -6151,8 +6684,11 @@ class Delivery:
                 raise DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Pi turn")
             if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", final_text):
                 raise DeliveryError("reviewer verdict contains private key material and was discarded")
-            candidate = redact_value(parse_json_document(final_text, f"reviewer {reviewer_id}"))
-            self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
+            stage = "verdict"
+            candidate = self.parse_reviewer_candidate_text(final_text, f"reviewer {reviewer_id}",
+                                                          checkpoint, attempt, evidence_digest)
+            candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest, mode)
+            stage = "identity"
             try:
                 accepted_identity = verify_pi_session(session_id, reviewer, session_dir, self.repository)
             except DeliveryError as exc:
@@ -6170,6 +6706,7 @@ class Delivery:
                                              "reconciliation": "unavailable"}
             return candidate, None
         except (DeliveryError, UnicodeDecodeError) as exc:
+            result["identity_error"] = stage == "identity"
             if isinstance(session_id, str):
                 result["thread_id"] = session_id
                 try:
@@ -6178,8 +6715,10 @@ class Delivery:
                     pass
             return None, str(exc)
 
-    def review_turn(self, reviewer, checkpoint, attempt, evidence_path):
+    def review_turn(self, reviewer, checkpoint, attempt, evidence_path,
+                    force_new=False, retry_feedback=None, mode_override=None):
         reviewer_id = reviewer["id"]
+        mode = mode_override or reviewer.get("review_mode", "interactive")
         with open(evidence_path, "rb") as stream:
             evidence_bytes = stream.read()
         if hashlib.sha256(evidence_bytes).hexdigest() != self.state["active_attempt"]["evidence_sha256"]:
@@ -6192,7 +6731,7 @@ class Delivery:
             if previous["verdict"] is not None and previous["verdict"].get("evidence_sha256") != base_hash:
                 raise DeliveryError("evidence content or log hashes changed between independent reviewers")
         usage = self.state["reviewer_usage"][reviewer_id]
-        if usage:
+        if usage and not force_new:
             directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{usage:02d}")
             process_path = os.path.join(directory, "process.json")
             if os.path.isfile(process_path):
@@ -6212,8 +6751,15 @@ class Delivery:
                         return result
                     if isinstance(verdict, dict):
                         try:
-                            self.validate_reviewer_verdict(verdict, json.loads(base_text), checkpoint, attempt,
-                                                           expected_hash)
+                            validation_copy = {key: value for key, value in verdict.items()
+                                               if key not in ("thread_id", "identity_sha256")}
+                            normalized = self.validate_reviewer_verdict(
+                                validation_copy, json.loads(base_text), checkpoint, attempt, expected_hash, mode)
+                            if "thread_id" in verdict:
+                                normalized["thread_id"] = verdict["thread_id"]
+                            if "identity_sha256" in verdict:
+                                normalized["identity_sha256"] = verdict["identity_sha256"]
+                            result["verdict"] = normalized
                         except DeliveryError as exc:
                             result["verdict"] = None
                             result["verdict_error"] = str(exc)
@@ -6231,7 +6777,6 @@ class Delivery:
         secure_write(input_path, input_text)
         evidence_digest = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
         current_evidence = load_json(input_path)
-        mode = reviewer.get("review_mode", "interactive")
         schema_path = None
         if mode == "one_shot":
             if not evidence.get("review_bundle"):
@@ -6244,6 +6789,8 @@ class Delivery:
                 "evidence": current_evidence,
                 "review_bundle": self.state.get("review_bundle_payloads", {}).get(bundle_path) or load_json(bundle_path),
             }
+            if int(self.policy("verdict_format")) == 2:
+                packet["repair_review"] = current_evidence.get("repair_review")
             prompt = render(self.template("reviewer-one-shot.md"), {
                 "packet": prompt_json_text(packet),
                 "requirements": reviewer["requirements"],
@@ -6253,7 +6800,7 @@ class Delivery:
                 "attempt": str(attempt), "evidence_hash": evidence_digest,
                 "review_bundle": bundle_path})
             schema_path = os.path.join(directory, "verdict-schema.json")
-            secure_write(schema_path, prompt_json_text(reviewer_verdict_schema()))
+            secure_write(schema_path, prompt_json_text(reviewer_verdict_schema(self.policy("verdict_format"))))
         else:
             prompt = render(self.template("reviewer.md"), {
                 "contract": prompt_json_text(self.role_contract("reviewer")), "requirements": reviewer["requirements"],
@@ -6264,6 +6811,21 @@ class Delivery:
                 "repair_review": prompt_json_text(evidence.get("repair_review")),
                 "review_bundle": os.path.join(self.state_dir, evidence["review_bundle"]["path"])
                 if evidence.get("review_bundle") else "not present (legacy evidence)"})
+        spec_sources = self.state.get("spec_sources") or []
+        if int(self.policy("verdict_format")) == 2 and spec_sources:
+            spec_block = "\n\n".join(
+                f"--- VERBATIM SPEC {source['path']} sha256={source['sha256']} ---\n"
+                f"{source['content']}\n--- END SPEC {source['path']} ---"
+                for source in spec_sources)
+            prompt += ("\n\nVERBATIM SPEC SOURCES (exact frozen specification text; authoritative over paraphrase):\n"
+                       + spec_block)
+        if int(self.policy("verdict_format")) == 2:
+            allowed_refs = self.observation_reference_set(current_evidence, mode)
+            prompt += ("\n\nALLOWED OBSERVATION REFERENCES (copy observation.reference verbatim from this JSON array):\n"
+                       + json.dumps(allowed_refs, ensure_ascii=False))
+            if retry_feedback:
+                prompt += ("\n\nPROTOCOL RETRY FEEDBACK (fix ONLY your verdict format/references or requestable "
+                           "evidence, output ONE valid JSON object):\n" + str(retry_feedback))
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
@@ -6308,7 +6870,8 @@ class Delivery:
             command += ["--session-dir", reviewer_pi_session_dir, "--session-id", reviewer_pi_session_id,
                         "--", prompt_argument(prompt, prompt_path, f"reviewer {reviewer_id}")]
         binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
-        intent = self.admit_call("reviewer", reviewer_id, directory, command, binding)
+        intent = self.admit_call("reviewer", reviewer_id, directory, command, binding,
+                                 protocol_retry=bool(force_new))
         self.state.setdefault("reviewer_intents", []).append(
             {"id": reviewer_id, "intent_id": intent["intent_id"],
              "directory": relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
@@ -6334,6 +6897,7 @@ class Delivery:
         verdict_error = None
         if reviewer_cli == "codex":
             aux_output = result.pop("aux_output", b"")
+            stage = "verdict"
             try:
                 with open(os.path.join(directory, "stdout.log"), "rb") as stream:
                     stdout_bytes = stream.read()
@@ -6348,18 +6912,24 @@ class Delivery:
                     result["usage"] = response.get("usage")
                     raise
                 result["usage"] = response.get("usage")
+                stage = "identity"
                 if thread_id in self.state["reviewer_thread_ids"] or thread_id == self.state.get("executor_session_id"):
                     raise DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
                 identity = verify_codex_rollout(thread_id, reviewer, self.repository)
                 if identity.get("status") != "verified":
                     raise DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
+                stage = "verdict"
                 if result["exit_code"] == 0 and (response["is_error"] or not response["completed"]):
                     raise DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Codex turn")
                 aux_text = aux_output.decode("utf-8")
                 if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", aux_text):
                     raise DeliveryError("reviewer verdict contains private key material and was discarded")
-                candidate = redact_value(parse_json_document(aux_text, f"reviewer {reviewer_id}"))
-                self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest)
+                stage = "verdict"
+                candidate = self.parse_reviewer_candidate_text(aux_text, f"reviewer {reviewer_id}",
+                                                              checkpoint, attempt, evidence_digest)
+                candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt,
+                                                          evidence_digest, mode)
+                stage = "identity"
                 try:
                     accepted_identity = verify_codex_rollout(thread_id, reviewer, self.repository)
                 except DeliveryError as exc:
@@ -6378,6 +6948,7 @@ class Delivery:
             except (DeliveryError, UnicodeDecodeError) as exc:
                 verdict = None
                 verdict_error = str(exc)
+                result["identity_error"] = stage == "identity"
                 if "thread_id" in locals() and isinstance(thread_id, str):
                     result["thread_id"] = thread_id
                     try:
@@ -6386,11 +6957,11 @@ class Delivery:
                         pass
         elif reviewer_cli == "kimi":
             verdict, verdict_error = self._reviewer_kimi_verdict(
-                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest)
+                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, mode)
         else:
             verdict, verdict_error = self._reviewer_pi_verdict(
                 reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest,
-                reviewer_pi_session_dir, reviewer_pi_session_id)
+                reviewer_pi_session_dir, reviewer_pi_session_id, mode)
         result.update({"id": reviewer_id, "argv": command, "cwd": self.repository,
                        "stdout": relative_path(directory, self.state_dir) + "/stdout.log",
                        "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
@@ -6423,18 +6994,192 @@ class Delivery:
                 if self.write_evidence(checkpoint) is None:
                     return
                 evidence_path = os.path.join(self.state_dir, active["evidence"])
-        for reviewer in self.contract["reviewers"]:
-            if reviewer["id"] in completed:
-                continue
-            evidence_path = os.path.join(self.state_dir, active["evidence"])
-            review = self.review_turn(reviewer, checkpoint, active["number"], evidence_path)
-            active["reviews"].append(review)
+        if int(self.policy("verdict_format")) != 2:
+            for reviewer in self.contract["reviewers"]:
+                if reviewer["id"] in completed:
+                    continue
+                evidence_path = os.path.join(self.state_dir, active["evidence"])
+                review = self.review_turn(reviewer, checkpoint, active["number"], evidence_path)
+                active["reviews"].append(review)
+                if self.write_evidence(checkpoint) is None:
+                    return
+                self.save()
             if self.write_evidence(checkpoint) is None:
                 return
+            self.state["phase"] = "evaluate"
             self.save()
+            return
+
+        retries_map = active.setdefault("protocol_retries", {})
+        modes_map = active.setdefault("reviewer_modes", {})
+        errors_log = active.setdefault("protocol_errors", [])
+        for reviewer in self.contract["reviewers"]:
+            reviewer_id = reviewer["id"]
+            if reviewer_id in completed:
+                continue
+            default_mode = reviewer.get("review_mode", "interactive")
+            review = None
+            retry_feedback = None
+            force_new = False
+            while True:
+                mode = modes_map.get(reviewer_id, default_mode)
+                evidence_path = os.path.join(self.state_dir, active["evidence"])
+                if not force_new and mode == default_mode:
+                    review = self.review_turn(reviewer, checkpoint, active["number"], evidence_path)
+                else:
+                    review = self.review_turn(reviewer, checkpoint, active["number"], evidence_path,
+                                              force_new=force_new, retry_feedback=retry_feedback, mode_override=mode)
+                verdict = review.get("verdict") if isinstance(review.get("verdict"), dict) else None
+                verdict_error = review.get("verdict_error")
+                if review.get("identity_error") and verdict is None:
+                    active["reviews"].append(review)
+                    self.write_evidence(checkpoint)
+                    self.save()
+                    raise DeliveryError(verdict_error or "reviewer identity verification failed")
+                if verdict is not None and not verdict_error and verdict.get("verdict") in ("pass", "reject"):
+                    active["reviews"].append(review)
+                    if self.write_evidence(checkpoint) is None:
+                        return
+                    self.save()
+                    break
+                if verdict is not None and not verdict_error and verdict.get("verdict") == "needs_evidence":
+                    outcome_kind = "needs_evidence"
+                    detail = verdict.get("summary") or "reviewer requested missing evidence"
+                    missing_items = copy.deepcopy(verdict.get("missing_evidence") or [])
+                    diagnostic = {"reviewer_id": reviewer_id, "kind": "needs_evidence",
+                                  "detail": detail[:2000], "missing_evidence": missing_items[:20]}
+                    if mode == "one_shot":
+                        modes_map[reviewer_id] = "interactive"
+                        note = "Switched to interactive mode with Read/Grep/Glob tools: read the needed files directly and return valid JSON."
+                    else:
+                        note = "Use available tools to inspect requestable files and return pass/reject, or needs_evidence only if truly unreadable."
+                    retry_feedback = json.dumps({"missing_evidence": missing_items, "summary": detail},
+                                                ensure_ascii=False) + "\n" + note
+                else:
+                    outcome_kind = "format"
+                    detail = verdict_error or "reviewer returned an invalid or unsupported verdict"
+                    diagnostic = {"reviewer_id": reviewer_id, "kind": "format", "detail": detail[:2000]}
+                    retry_feedback = detail + ("\nOutput ONE JSON object with exact required keys and observation.reference "
+                                               "copied verbatim from ALLOWED OBSERVATION REFERENCES.")
+                errors_log.append(diagnostic)
+                if len(errors_log) > 20:
+                    del errors_log[:-20]
+                count = retries_map.get(reviewer_id, 0)
+                if count >= 2:
+                    owner_kind = "reviewer_evidence_blocked" if outcome_kind == "needs_evidence" \
+                        else "reviewer_protocol_failed"
+                    missing = (verdict or {}).get("missing_evidence") if outcome_kind == "needs_evidence" else []
+                    self.state["phase"] = "awaiting_owner"
+                    self.state["status"] = "awaiting_owner"
+                    self.state["pending_owner_action"] = {
+                        "kind": owner_kind, "reviewer_id": reviewer_id, "detail": detail,
+                        "missing_evidence": copy.deepcopy(missing or [])}
+                    self.event("reviewer_protocol_owner_stop", reviewer=reviewer_id,
+                               reason=owner_kind, detail=detail[:2000])
+                    self.save()
+                    return
+                retries_map[reviewer_id] = count + 1
+                self.save()
+                force_new = True
         if self.write_evidence(checkpoint) is None:
             return
         self.state["phase"] = "evaluate"
+        self.save()
+
+    def max_attempts_per_checkpoint(self):
+        return self.contract["budgets"].get("max_attempts_per_checkpoint", 3)
+
+    def build_deterministic_correction(self, active, evidence):
+        lines = ["Deterministic verification rejected this attempt without reviewer or controller calls. "
+                 "Fix ALL causes below in the same stage and rerun the checks before finishing:"]
+
+        def log_excerpt(relative):
+            if not relative:
+                return ""
+            path = os.path.join(self.state_dir, relative)
+            ensure_inside(path, self.state_dir, "check log")
+            try:
+                size = os.path.getsize(path)
+                with open(path, "rb") as stream:
+                    if size > 65536:
+                        stream.seek(size - 65536)
+                    data = stream.read(65536)
+            except OSError:
+                return ""
+            text = redact_text(data.decode("utf-8", "replace"))
+            nonempty = [line for line in text.splitlines() if line.strip()][-40:]
+            return "\n".join(nonempty)[-4000:]
+
+        if active.get("executor_failure"):
+            lines.append(f"- executor failure: {active['executor_failure']}")
+        rollout_status = (evidence.get("rollout_identity") or {}).get("status")
+        if rollout_status != "verified":
+            lines.append(f"- rollout identity status is {rollout_status!r}, expected 'verified'")
+        for lane in active.get("lanes") or []:
+            lane_status = (lane.get("rollout_identity") or {}).get("status")
+            if lane_status != "verified" or lane.get("executor_failure"):
+                lines.append(f"- parallel lane {lane.get('lane_index', lane.get('index'))} failure: "
+                             f"{lane.get('executor_failure') or 'rollout status ' + str(lane_status)}")
+        for failure in active.get("required_change_failures") or []:
+            lines.append(f"- required_change failure: {failure}")
+        if not active.get("required_change_failures"):
+            for item in evidence.get("required_changes") or []:
+                if not item.get("pass"):
+                    lines.append(f"- required_change failure: {item.get('path')}: {item.get('reason')}")
+        violations = active.get("deterministic_review_violations")
+        if violations is None:
+            violations = (evidence.get("deterministic_review") or {}).get("violations") or []
+        for violation in violations:
+            lines.append(f"- deterministic_review violation: {violation}")
+        for item in active.get("checks") or []:
+            if item.get("exit_code") != 0:
+                lines.append(f"- check {item.get('id')} exited {item.get('exit_code')} (expected 0)")
+                for stream_name in ("stdout", "stderr"):
+                    excerpt = log_excerpt(item.get(stream_name))
+                    if excerpt:
+                        lines.append(f"  {stream_name} tail:\n{excerpt}")
+        for item in active.get("artifacts") or []:
+            if not item.get("exists"):
+                lines.append(f"- missing required artifact: {item.get('path')}")
+        if len(lines) == 1:
+            for failure in evidence.get("failures") or []:
+                lines.append(f"- {failure}")
+        if len(lines) == 1:
+            lines.append("- base_ok is false; inspect published evidence and logs.")
+        return "\n".join(lines)[:30000]
+
+    def record_product_rejection(self, checkpoint, evidence_sha256, correction, decision_source):
+        unresolved = next((item for item in self.state.get("intents", [])
+                           if item.get("external")
+                           and item.get("status") in ("intended", "started", "reconciliation_required")
+                           and not self.retry_allowed(item["directory"])), None)
+        if unresolved is not None:
+            raise DeliveryError(f"owner reconciliation is required for unresolved external intent "
+                                f"{unresolved['intent_id']}; no new external call will be made")
+        active = self.state["active_attempt"]
+        evidence = self.state.get("current_evidence_document")
+        if evidence is None or self.state.get("current_evidence") != active.get("evidence"):
+            evidence = load_json(os.path.join(self.state_dir, self.state["current_evidence"]))
+        correction = correction if isinstance(correction, str) and correction.strip() \
+            else self.correction_for(evidence, {})
+        attempt = {"number": active["number"], "decision": "rejected",
+                   "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
+                   "tree_sha256": evidence.get("tree_sha256") or active.get("evidence_tree_sha256"),
+                   "correction": correction, "decision_source": decision_source}
+        next_state = copy.deepcopy(self.state)
+        next_state["checkpoints"][-1]["attempts"].append(attempt)
+        next_state.update({"active_attempt": None, "pending_correction": correction,
+                           "pending_controller_decision": None})
+        if attempt["number"] >= self.max_attempts_per_checkpoint():
+            next_state.update({"phase": "executor", "status": "blocked_budget",
+                               "pending_owner_action": {
+                                   "kind": "budget_amendment", "budget": "max_attempts_per_checkpoint",
+                                   "used": str(attempt["number"]), "required": str(attempt["number"] + 1)}})
+        else:
+            next_state.update({"phase": "executor", "status": "awaiting_correction"})
+        self.state = next_state
+        self.event("checkpoint_rejected", checkpoint=checkpoint["number"], attempt=attempt["number"],
+                   decision_source=decision_source, correction=correction)
         self.save()
 
     def correction_for(self, evidence, response):
@@ -6566,6 +7311,9 @@ class Delivery:
         self.state["status"] = "running"
         self.save()
         while True:
+            if self.state.get("status") in ("blocked_budget", "awaiting_owner", "needs_input") \
+                    or self.state.get("phase") in ("awaiting_owner",):
+                return 5
             phase = self.state["phase"]
             if phase == "plan":
                 decision = self.controller_decision("plan")
@@ -6578,15 +7326,24 @@ class Delivery:
                     self.save()
                     return 5
                 number = self.state["current_checkpoint"] + 1
+                decision_stages = decision.get("stages") or []
+                matrix_rows = list(decision.get("matrix_rows") or [])
+                for stage in decision_stages:
+                    for row_id in stage.get("matrix_rows") or []:
+                        if row_id not in matrix_rows:
+                            matrix_rows.append(row_id)
                 checkpoint = {"number": number, "name": decision["checkpoint"], "instruction": decision["instruction"],
                               "final": decision["final"], "checks": decision["checks"], "artifacts": decision["artifacts"],
-                              "attempts": []}
-                decision_stages = decision.get("stages") or []
+                              "attempts": [], "matrix_rows": matrix_rows}
                 if len(decision_stages) > 1:
                     checkpoint["stages"] = copy.deepcopy(decision_stages)
                     checkpoint["parallel"] = True
                     checkpoint["required_changes"] = copy.deepcopy(decision.get("required_changes", []))
                 next_state = copy.deepcopy(self.state)
+                if "contract_matrix" in decision and decision["contract_matrix"] is not None:
+                    next_state["contract_matrix"] = copy.deepcopy(decision["contract_matrix"])
+                else:
+                    next_state.setdefault("contract_matrix", copy.deepcopy(self.state.get("contract_matrix") or []))
                 next_state["checkpoints"].append(checkpoint)
                 next_state.update({"current_checkpoint": number, "pending_instruction": decision["instruction"],
                                    "pending_correction": None, "phase": "executor"})
@@ -6657,6 +7414,49 @@ class Delivery:
                     self.event("stale_evidence_invalidated", checkpoint=checkpoint["number"])
                     self.save()
                     continue
+                if self.policy("controller_review_policy") == "aggregate":
+                    accepted = bool(evidence.get("deterministic_ok")) \
+                        and (evidence.get("rollout_identity") or {}).get("status") == "verified"
+                    if accepted:
+                        attempt = {"number": active["number"], "decision": "accepted",
+                                   "evidence": self.state["current_evidence"],
+                                   "evidence_sha256": evidence_sha256, "tree_sha256": evidence["tree_sha256"],
+                                   "decision_source": "gate_aggregate"}
+                        next_state = copy.deepcopy(self.state)
+                        next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
+                        next_state["checkpoints"][-1]["attempts"].append(attempt)
+                        next_state.update({"pending_controller_decision": None,
+                                           "pending_completion": bool(checkpoint["final"]), "phase": "applying"})
+                        self.state = next_state
+                        self.event("checkpoint_accepted", checkpoint=checkpoint["number"], attempt=attempt["number"])
+                        self.save()
+                        continue
+                    lines = []
+                    for review in active.get("reviews", []):
+                        verdict = review.get("verdict")
+                        if not isinstance(verdict, dict) or verdict.get("verdict") != "reject":
+                            continue
+                        reviewer_lines = []
+                        for finding in verdict.get("findings") or []:
+                            if isinstance(finding, dict):
+                                reviewer_lines.append(
+                                    f"[{finding.get('id')}] ({finding.get('severity')}, {finding.get('spec_ref')}, "
+                                    f"{finding.get('file')}): {finding.get('expected')} -> {finding.get('actual')}; "
+                                    f"fix: {finding.get('minimal_fix')}")
+                            else:
+                                reviewer_lines.append(str(finding))
+                        if reviewer_lines:
+                            lines.append(f"Reviewer {review.get('id')}: {verdict.get('summary', '')}".rstrip())
+                            lines.extend("- " + item for item in reviewer_lines)
+                    if not lines:
+                        lines = list(evidence.get("failures") or [])
+                        lines.extend((evidence.get("deterministic_review") or {}).get("violations") or [])
+                    if not lines:
+                        lines.append(self.correction_for(evidence, {}))
+                    correction = "\n".join(lines)[:30000]
+                    self.record_product_rejection(checkpoint, evidence_sha256, correction,
+                                                  "reviewer_reject_aggregate")
+                    continue
                 decision = self.controller_decision("evaluate", evidence, evidence_sha256)
                 if sha256_file(evidence_path) != evidence_sha256:
                     raise DeliveryError("evidence changed during controller evaluation; its decision was not applied")
@@ -6695,15 +7495,11 @@ class Delivery:
                     self.state = next_state
                     self.event("checkpoint_accepted", checkpoint=checkpoint["number"], attempt=attempt["number"])
                 else:
+                    if decision["action"] == "fail":
+                        self.correction_for(evidence, decision)
                     correction = self.correction_for(evidence, decision)
-                    attempt["correction"] = correction
-                    next_state = copy.deepcopy(self.state)
-                    next_state["checkpoints"][-1]["attempts"].append(attempt)
-                    next_state.update({"active_attempt": None, "pending_correction": correction,
-                                       "phase": "executor", "status": "awaiting_correction"})
-                    self.state = next_state
-                    self.event("checkpoint_rejected", checkpoint=checkpoint["number"], attempt=attempt["number"],
-                               correction=correction)
+                    self.record_product_rejection(checkpoint, evidence_sha256, correction, "controller_reject")
+                    continue
                 self.save()
                 continue
             raise DeliveryError(f"unknown saved phase: {phase}")
@@ -7012,15 +7808,17 @@ def owner_confirmation_summary(contract):
         checks.append({key: copy.deepcopy(check[key]) for key in
                        ("id", "command", "cwd", "timeout_seconds", "external_call", "max_calls",
                         "estimated_tokens", "estimated_cost_usd") if key in check})
+    summary_budgets = copy.deepcopy(contract["budgets"])
+    summary_budgets.setdefault("max_attempts_per_checkpoint", 3)
     return {"confirmation_question": "Run this exact contract?",
             "repository": contract["repository"], "task": contract["task"],
             "allowed_writes": copy.deepcopy(contract["allowed_writes"]),
             "allowed_actions": copy.deepcopy(contract["allowed_actions"]),
             "forbidden_actions": copy.deepcopy(contract["forbidden_actions"]),
             "artifacts": copy.deepcopy(contract["definition_of_done"]["artifacts"]),
-            "checks": checks, "roles": roles, "budgets": copy.deepcopy(contract["budgets"]),
+            "checks": checks, "roles": roles, "budgets": summary_budgets,
             "max_parallel_executors": contract.get("max_parallel_executors", 2),
-            "executor_check_policy": contract["executor_check_policy"],
+            "executor_check_policy": contract.get("executor_check_policy", "launcher_only"),
             "executor_context": copy.deepcopy(contract["executor_context"]),
             "review_context": copy.deepcopy(contract["review_context"]),
             "deterministic_review": copy.deepcopy(contract["deterministic_review"]),
@@ -7048,6 +7846,7 @@ def validate_dry_run(contract_path, state_dir):
         result.update({"spawned_roles": 0, "spawned_checks": 0, "product_writes": 0, "state_writes": 0})
         return result
     contract = validate_contract(source, os.path.dirname(path))
+    load_spec_sources(contract.get("spec_paths") or [], os.path.dirname(path))
     canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
     if same_or_inside(canonical_state, contract["repository"]):
         raise ContractError("state directory must be outside the target repository")
@@ -7249,16 +8048,26 @@ def compare_amended_budgets(old_contract, new_contract):
     new_budgets = new_other.pop("budgets")
     if old_other != new_other:
         raise ContractError("budget amendment must not change any non-budget contract field")
-    if set(old_budgets) != set(new_budgets):
+    if (set(old_budgets) - {"max_attempts_per_checkpoint"}) != (set(new_budgets) - {"max_attempts_per_checkpoint"}):
         raise ContractError("budget amendment must not add or remove budget fields")
     changes = {}
     for key in old_budgets:
+        if key == "max_attempts_per_checkpoint":
+            continue
         before = budget_amount(old_budgets[key])
         after = budget_amount(new_budgets[key])
         if after < before:
             raise ContractError(f"budget amendment may only raise budgets: {key}")
         if after > before:
             changes[key] = {"before": old_budgets[key], "after": new_budgets[key]}
+    before_raw = old_budgets.get("max_attempts_per_checkpoint", 3)
+    after_raw = new_budgets.get("max_attempts_per_checkpoint", 3)
+    before_attempts = budget_amount(before_raw)
+    after_attempts = budget_amount(after_raw)
+    if after_attempts < before_attempts:
+        raise ContractError("budget amendment may only raise budgets: max_attempts_per_checkpoint")
+    if after_attempts > before_attempts:
+        changes["max_attempts_per_checkpoint"] = {"before": before_raw, "after": after_raw}
     if not changes:
         raise ContractError("budget amendment requires at least one budget increase")
     return changes
@@ -7865,6 +8674,37 @@ def retry_controller_decision(state_dir, intent_id):
             "spawned_roles": 0, "spawned_checks": 0, "product_writes": 0}
 
 
+def resolve_review_block(state_dir):
+    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+    contract_path = os.path.join(canonical_state, "contract.json")
+    if not os.path.isfile(contract_path):
+        raise ContractError("resolve-review-block requires a saved run contract.json")
+    instance = Delivery(contract_path, canonical_state)
+    with FileLock(instance.shared_lock_path()) as repo_lock:
+        instance.repository_lock = repo_lock
+        with FileLock(os.path.join(canonical_state, "run.lock")) as run_lock:
+            instance.run_lock = run_lock
+            state = load_json(os.path.join(canonical_state, "state.json"))
+            pending = state.get("pending_owner_action") or {}
+            if state.get("phase") != "awaiting_owner" or pending.get("kind") not in (
+                    "reviewer_protocol_failed", "reviewer_evidence_blocked"):
+                raise ContractError("no reviewer protocol or evidence block awaits owner resolution")
+            reviewer_id = pending.get("reviewer_id")
+            active = state.get("active_attempt") or {}
+            if reviewer_id:
+                active.setdefault("protocol_retries", {}).pop(reviewer_id, None)
+                active.setdefault("reviewer_modes", {}).pop(reviewer_id, None)
+            state["phase"] = "review"
+            state["status"] = "ready"
+            state["pending_owner_action"] = None
+            instance.state = state
+            instance.baseline = load_json(instance.baseline_path)
+            instance.event("review_block_resolved", reviewer_id=reviewer_id)
+            instance.save()
+            return {"resolved": True, "status": "ready", "phase": "review",
+                    "reviewer_id": reviewer_id, "spawned_roles": 0, "product_writes": 0}
+
+
 def doctor_report(state_dir):
     canonical_state = os.path.realpath(os.path.abspath(state_dir))
     current = build_identity()
@@ -7940,7 +8780,8 @@ def print_status(state_dir, as_json=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Fresh Kimi controller, resumable Codex CLI executor, verified checkpoints")
+    parser = argparse.ArgumentParser(
+        description="Evidence-based supervised delivery with Kimi, Codex and Pi controller, executor and reviewer adapters")
     parser.add_argument("--version", action="version", version=VERSION)
     subparsers = parser.add_subparsers(dest="command", required=True)
     run_parser = subparsers.add_parser("run", help="start or resume a delivery")
@@ -7974,6 +8815,10 @@ def main(argv=None):
     status_parser = subparsers.add_parser("status", help="read a saved delivery")
     status_parser.add_argument("--state-dir", required=True)
     status_parser.add_argument("--json", action="store_true")
+    resolve_review_parser = subparsers.add_parser(
+        "resolve-review-block", help="clear an owner-resolved reviewer protocol/evidence stop so review resumes")
+    resolve_review_parser.add_argument("--state-dir", required=True)
+    resolve_review_parser.add_argument("--json", action="store_true")
     doctor_parser = subparsers.add_parser("doctor", help="inspect launcher build and saved/current identity without starting roles")
     doctor_parser.add_argument("--state-dir", required=True)
     doctor_parser.add_argument("--json", action="store_true")
@@ -8008,6 +8853,11 @@ def main(argv=None):
             return 0
         if args.command == "status":
             print_status(args.state_dir, args.json)
+            return 0
+        if args.command == "resolve-review-block":
+            result = resolve_review_block(args.state_dir)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True) if args.json
+                  else f"RESOLVED={str(result['resolved']).lower()}\nSTATUS={result['status']}")
             return 0
         if args.command == "doctor":
             result = doctor_report(args.state_dir)

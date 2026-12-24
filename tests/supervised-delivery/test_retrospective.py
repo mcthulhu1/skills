@@ -65,7 +65,7 @@ class RetrospectiveUnitTest(unittest.TestCase):
         self.assertEqual(single["by_executor"]["executor"]["total_tokens"], 44)
         self.assertIsNone(single["by_executor"]["executor"]["lane"])
 
-    def test_session_summary_unknown_usage_and_rework_ratio(self):
+    def test_session_summary_unknown_usage_and_attempt_rejection_rate(self):
         state = {
             "run_id": "r1", "status": "completed", "phase": "completed",
             "created_at": "2026-12-23T10:00:00+00:00", "updated_at": "2026-12-23T10:01:30+00:00",
@@ -79,7 +79,9 @@ class RetrospectiveUnitTest(unittest.TestCase):
         self.assertEqual(summary["wall_seconds"], 90.0)
         self.assertEqual(summary["tokens"]["total"], 0)
         self.assertEqual(summary["tokens"]["unknown_actual_intents"], 1)
-        self.assertEqual(summary["quality"]["rework_ratio"], 0.5)
+        self.assertEqual(summary["quality"]["attempt_rejection_rate"], 0.5)
+        self.assertEqual(summary["quality"]["first_pass_accept_rate"], 0.0)
+        self.assertNotIn("rework_ratio", summary["quality"])
         self.assertEqual(summary["quality"]["corrections"][0]["correction"], "Fix units in preflight")
         self.assertEqual(summary["task"], "T")
 
@@ -204,10 +206,13 @@ class RetrospectiveE2ETest(unittest.TestCase):
 
     def test_lessons_cli_and_auto_injection_into_next_run(self):
         fixture = self.make_fixture()
+        lessons_input = fixture.directory / "lessons-input.json"
+        lessons_input.write_text(json.dumps([
+            {"text": "Always pin timezone units in pre-flight rows", "tags": ["general"]},
+            {"text": "Keep every required change inside lane writes", "tags": ["general"]},
+        ]))
         cli = subprocess.run(
-            [sys.executable, str(LAUNCHER), "lessons", "--json",
-             "--text", "Always pin timezone units in pre-flight rows",
-             "--text", "Keep every required change inside lane writes"],
+            [sys.executable, str(LAUNCHER), "lessons", "--json", "--add", str(lessons_input)],
             env=fixture.environment(), capture_output=True, text=True, timeout=60)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         added_ids = sorted(item["id"] for item in json.loads(cli.stdout)["added"])

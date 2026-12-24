@@ -152,6 +152,7 @@ class ReadinessFixtureTest(unittest.TestCase):
             return delivery.amend_budgets(str(self.fixture.contract_path), str(self.fixture.state), digest)
 
     def test_budget_amendment_resumes_without_repeating_executor(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         before = self.budget_blocked()
         result = self.amend()
         self.assertTrue(result["amended"])
@@ -260,6 +261,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.calls("controller"), [])
 
     def test_budget_amendment_adds_bundle_to_unreviewed_legacy_evidence(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         before = self.budget_blocked()
         state = self.fixture.saved()
         evidence_path = self.fixture.state / state["current_evidence"]
@@ -326,6 +328,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertIsNone(executor["actual"]["total_tokens"])
 
     def test_cached_usage_is_split_and_profiled_without_double_counting(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_CACHED_USAGE="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         state = self.fixture.saved()
@@ -438,8 +441,9 @@ class ReadinessFixtureTest(unittest.TestCase):
             delivery.validate_contract(contract)
 
     def test_repair_review_basis_delta_refs_and_metrics(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         self.fixture.contract["declared_evidence_gaps"] = ["external literature not fetched"]
-        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_FAIL_ONCE="1")
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_REJECT_ONCE_CLEAN="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         state = self.fixture.saved()
         evidence = json.loads(self.fixture.state.joinpath(state["current_evidence"]).read_text())
@@ -497,16 +501,20 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.fixture.contract["deterministic_review"] = {
             "required_strings": [{"path": "result.txt", "values": ["done\n"]}],
             "forbidden_strings": [{"path": "result.txt", "values": ["wrong\n"]}]}
+        self.fixture.contract["budgets"]["max_attempts_per_checkpoint"] = 1
         result = self.fixture.run(FAKE_UNSUPPORTED_AVOIDANCE="1")
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertEqual(self.fixture.saved()["status"], "failed")
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(self.fixture.saved()["status"], "blocked_budget")
         self.assertEqual(self.fixture.calls("reviewer"), [])
         state = self.fixture.saved()
+        self.assertEqual(state["controller_turns"], 1)
+        self.assertEqual(state["checkpoints"][0]["attempts"][0]["decision_source"], "deterministic_checks")
         evidence = json.loads(self.fixture.state.joinpath(state["current_evidence"]).read_text())
         self.assertTrue(evidence["deterministic_review"]["violations"])
         self.assertFalse(evidence["deterministic_ok"])
 
     def test_fresh_acceptance_uses_new_session_and_action(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         controller = self.fixture.contract["controller"]
         controller["controller_acceptance_mode"] = "fresh"
         self.fixture.contract["authorized_external_actions"][0] = delivery.role_action(
@@ -540,6 +548,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertEqual(transition["status"], "version_transition")
 
     def test_invalid_controller_decision_retry_has_no_new_calls(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_TWO_STAGE="1", FAKE_CONTROLLER_DONE_NONFINAL="1")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         state = self.fixture.saved()
@@ -558,6 +567,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertFalse(self.fixture.repository.joinpath("result.txt").exists())
 
     def test_review_bundle_contains_new_file_and_raw_checks_and_scopes_prompts(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         self.fixture.contract["executor_context"] = {"paths": ["existing.txt"]}
         self.fixture.contract["executor_check_policy"] = "launcher_only"
         result = self.fixture.run(FAKE_START_CORRECT="1")
@@ -611,6 +621,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         for role in ("controller", "executor", "reviewer", "check"):
             with self.subTest(role=role):
                 fixture = self.fresh()
+                fixture.contract["controller_review_policy"] = "llm_evaluate"
                 if role == "controller":
                     fixture.contract["budgets"]["controller_turns"] = 1
                     extra = {"FAKE_START_CORRECT": "1"}
@@ -677,12 +688,16 @@ class ReadinessFixtureTest(unittest.TestCase):
                 self.assertFalse((fixture.repository / "result.txt").exists())
 
     def test_reused_reviewer_thread_is_rejected(self):
-        self.fixture.contract["budgets"]["executor_turns"] = 1
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_REUSED="1")
-        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(len(self.fixture.calls("reviewer")), 1)
         state = self.fixture.saved()
-        review = json.loads((self.fixture.state / state["checkpoints"][0]["attempts"][-1]["evidence"]).read_text())["reviews"][0]
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["checkpoints"][0]["attempts"], [])
+        review = state["active_attempt"]["reviews"][0]
+        self.assertIsNone(review["verdict"])
         self.assertIn("reused", review["verdict_error"])
+        self.assertFalse((self.fixture.repository / "result.txt").exists())
         self.assertFalse((self.fixture.repository / "result.txt").exists())
 
     def test_reviewer_identity_change_between_review_and_acceptance_is_rejected(self):
@@ -949,13 +964,19 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.calls("controller"), [])
 
     def test_oversized_verdict_never_becomes_accepted_evidence(self):
-        self.fixture.contract["budgets"]["executor_turns"] = 1
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_LARGE="1")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         state = self.fixture.saved()
-        evidence = json.loads((self.fixture.state / state["checkpoints"][0]["attempts"][-1]["evidence"]).read_text())
-        self.assertFalse(evidence["deterministic_ok"])
-        self.assertIsNone(evidence["reviews"][0]["verdict"])
+        self.assertEqual(state["status"], "awaiting_owner")
+        self.assertEqual(state["pending_owner_action"]["kind"], "reviewer_protocol_failed")
+        self.assertEqual(state["checkpoints"][0]["attempts"], [])
+        self.assertEqual(state["reviewer_calls"], 3)
+        processes = sorted(self.fixture.state.glob("checkpoints/0001/attempt-01/reviews/fresh-turn-*/process.json"))
+        self.assertEqual(len(processes), 3)
+        for path in processes:
+            process = json.loads(path.read_text())
+            self.assertIsNone(process["verdict"])
+            self.assertTrue(process["verdict_error"])
         self.assertFalse((self.fixture.repository / "result.txt").exists())
 
     def test_initialization_deadline_stops_before_roles_or_original_writes(self):
@@ -992,6 +1013,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertFalse(self.fixture.state.exists())
 
     def test_owner_confirmed_migration_resumes_and_repeated_migrate_is_idempotent(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         self.interrupt_before_executor()
         legacy_process = json.loads(next(self.fixture.state.glob("turns/controller-*/process.json")).read_text())
         self.assertNotIn("usage", legacy_process)
@@ -1347,7 +1369,8 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertEqual(summary["allowed_writes"], ["result.txt"])
         self.assertEqual(summary["artifacts"], ["result.txt"])
         self.assertEqual(summary["state_dir"], os.path.realpath(self.fixture.state))
-        self.assertEqual(summary["budgets"], self.fixture.contract["budgets"])
+        expected_summary_budgets = dict(self.fixture.contract["budgets"], max_attempts_per_checkpoint=3)
+        self.assertEqual(summary["budgets"], expected_summary_budgets)
         self.assertEqual(summary["budget_analysis"]["enforcement"], "admission_only")
         self.assertEqual(summary["budget_analysis"]["minimum_estimated_total_tokens"], 40)
         self.assertEqual(summary["executor_check_policy"], "launcher_only")
@@ -1499,7 +1522,7 @@ class ReadinessLogicTest(unittest.TestCase):
             child_script = ("import subprocess,sys,time; child=subprocess.Popen([sys.executable,'-c',"
                             "'import time; time.sleep(30)']); print(child.pid, flush=True); time.sleep(30)")
             result = delivery.run_process([sys.executable, "-c", child_script], directory,
-                                          os.path.join(directory, "child-out"), os.path.join(directory, "child-err"), 0.2)
+                                          os.path.join(directory, "child-out"), os.path.join(directory, "child-err"), 1.5)
             self.assertEqual(result["exit_code"], 124)
             pid = int(pathlib.Path(directory, "child-out").read_text().splitlines()[0])
             deadline = time.monotonic() + 15

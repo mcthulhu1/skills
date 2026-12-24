@@ -102,7 +102,9 @@ class MultiModelFixtureTest(unittest.TestCase):
                          ("muse-ember-1.1", "opencode-go", "max"))
         self.assertEqual((reviewer["cli"], reviewer["model"], reviewer["effort"]), ("kimi", "k3.2-flash", "max"))
         self.assertEqual(example["max_parallel_executors"], 2)
-        self.assertEqual(example["executor_check_policy"], "launcher_only")
+        self.assertEqual(example["executor_check_policy"], "executor_must_test")
+        self.assertEqual(example["verdict_format"], 2)
+        self.assertEqual(example["review_policy"], "final_only")
         self.assertNotIn("max_total_tokens", example["budgets"])
         tdir = PLUGIN / "templates"
         ctrl_t, exec_t, rev_t = ((tdir / n).read_text() for n in ("controller.md", "executor.md", "reviewer.md"))

@@ -265,18 +265,21 @@ class FixtureTest(unittest.TestCase):
         self.assertTrue(rollout.is_file())
 
     def test_unsupported_avoidance_is_terminal_and_never_resumes(self):
-        self.prepare_required_change()
-        result = self.fixture.run(FAKE_REQUIRED_CHANGES="1", FAKE_UNSUPPORTED_AVOIDANCE="1")
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE="reject-zero",
+                                  FAKE_CONTROLLER_FAIL_EVALUATE="1")
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         state = self.fixture.saved()
         attempt = state["checkpoints"][0]["attempts"][0]
         evidence = json.loads((self.fixture.state / attempt["evidence"]).read_text())
         self.assertEqual(attempt["decision"], "failed")
         self.assertFalse(evidence["deterministic_ok"])
-        self.assertIn("baseline bytes/tree entry did not change", evidence["required_changes"][0]["reason"])
+        self.assertTrue(evidence["reviews"])
+        self.assertEqual(evidence["reviews"][0]["verdict"]["verdict"], "reject")
         self.assertEqual(len(self.fixture.calls("executor")), 1)
-        self.assertEqual((self.fixture.repository / "result.txt").read_text(), "alpha\n")
-        recovered = self.fixture.run(FAKE_REQUIRED_CHANGES="1", FAKE_UNSUPPORTED_AVOIDANCE="1")
+        self.assertFalse((self.fixture.repository / "result.txt").exists())
+        recovered = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE="reject-zero",
+                                     FAKE_CONTROLLER_FAIL_EVALUATE="1")
         self.assertEqual(recovered.returncode, 3)
         self.assertEqual(len(self.fixture.calls("executor")), 1)
         self.assertEqual(len(self.fixture.calls("controller")), 2)
@@ -339,10 +342,14 @@ class FixtureTest(unittest.TestCase):
     def test_invalid_utf8_reviewer_verdict_is_rejected_then_corrected(self):
         result = self.fixture.run(FAKE_REVIEWER_INVALID_UTF8_ONCE="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.decisions(), ["rejected", "rejected", "accepted"])
+        self.assertEqual(self.decisions(), ["rejected", "accepted"])
+        self.assertEqual(len(self.fixture.calls("executor")), 2)
+        self.assertEqual(len(self.fixture.calls("reviewer")), 2)
         state = self.fixture.saved()
-        first = json.loads((self.fixture.state / state["checkpoints"][0]["attempts"][1]["evidence"]).read_text())
-        self.assertIn("not valid UTF-8", first["failures"][0])
+        self.assertEqual(state["checkpoints"][0]["attempts"][0]["decision_source"], "deterministic_checks")
+        retry_prompt = next(self.fixture.state.glob("checkpoints/0001/attempt-02/reviews/fresh-turn-*/prompt.txt"))
+        prompts = sorted(p.read_text() for p in self.fixture.state.glob("checkpoints/0001/attempt-02/reviews/*/prompt.txt"))
+        self.assertTrue(any("PROTOCOL RETRY FEEDBACK" in p and "UTF-8" in p for p in prompts))
         self.assertEqual(self.fixture.calls("executor")[1]["argv"][:2], ["resume", state["executor_session_id"]])
 
     def test_executor_stdout_is_rechecked_before_interpreting_failure_events(self):
@@ -385,8 +392,8 @@ class FixtureTest(unittest.TestCase):
                     fixture.contract["budgets"]["executor_turns"] = 1
                     result = fixture.run(FAKE_START_CORRECT="1", FAKE_EXECUTOR_MODE=mode)
                     evidence = json.loads((fixture.state / fixture.saved()["current_evidence"]).read_text())
-                    expected_code = 3 if mode == "missing-completion" else 5
-                    self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+                    self.assertEqual(fixture.saved()["status"], "blocked_budget")
                     self.assertFalse(evidence["deterministic_ok"])
                     self.assertIn(error, evidence["executor_failure"] or "")
                     self.assertEqual(fixture.calls("reviewer"), [])
@@ -586,20 +593,25 @@ class FixtureTest(unittest.TestCase):
                 try:
                     result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE=mode)
                     self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-                    self.assertEqual(fixture.saved()["status"], "blocked_budget")
-                    attempts = fixture.saved()["checkpoints"][0]["attempts"]
-                    self.assertTrue(attempts)
-                    self.assertTrue(all(attempt["decision"] == "rejected" for attempt in attempts))
-                    first = json.loads((fixture.state / attempts[0]["evidence"]).read_text())
-                    self.assertFalse(first["deterministic_ok"])
-                    if mode in ("empty", "invalid-object", "invalid-ref"):
-                        self.assertIn("verdict invalid", first["failures"][0])
-                    else:
+                    state = fixture.saved()
+                    if mode == "reject-zero":
+                        self.assertEqual(state["status"], "blocked_budget")
+                        attempts = state["checkpoints"][0]["attempts"]
+                        self.assertTrue(attempts)
+                        self.assertTrue(all(attempt["decision"] == "rejected" for attempt in attempts))
+                        first = json.loads((fixture.state / attempts[0]["evidence"]).read_text())
+                        self.assertFalse(first["deterministic_ok"])
                         self.assertIn("rejected", first["failures"][0])
+                    else:
+                        self.assertEqual(state["status"], "awaiting_owner")
+                        self.assertEqual(state["pending_owner_action"]["kind"], "reviewer_protocol_failed")
+                        self.assertEqual(state["checkpoints"][0]["attempts"], [])
+                        self.assertEqual(state["reviewer_calls"], 3)
                 finally:
                     fixture.close()
 
     def test_stale_evidence_does_not_repeat_unknown_controller(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         process = self.fixture.start(FAKE_START_CORRECT="1", FAKE_CONTROLLER_SLEEP_ONCE="1")
         try:
             deadline = time.monotonic() + 30
@@ -634,6 +646,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.saved()["status"], "completed")
 
     def test_original_worktree_is_not_overwritten_if_it_changes(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_ORIGINAL_EDIT="1")
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("controller changed the original repository", result.stderr)
@@ -913,6 +926,34 @@ class FixtureTest(unittest.TestCase):
         self.assertTrue((self.fixture.repository / "generated").is_dir())
         self.assertEqual((self.fixture.repository / "generated").stat().st_mode & 0o777, 0o700)
 
+    def test_new_parent_directory_of_allowed_file_is_applied_without_dir_pattern(self):
+        self.fixture.contract["allowed_writes"] = ["generated/result.txt"]
+        self.fixture.contract["definition_of_done"]["artifacts"] = ["generated/result.txt"]
+        self.fixture.contract["definition_of_done"]["checks"][0]["command"] = [
+            sys.executable, "-c",
+            "import pathlib,sys; sys.exit(pathlib.Path('generated/result.txt').read_text() != 'done\\n')"]
+        result = self.fixture.run(FAKE_NESTED="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.fixture.repository / "generated" / "result.txt").read_text(), "done\n")
+
+        baseline = json.loads((self.fixture.state / "baseline.json").read_text())
+        workspace = self.fixture.state / "workspace"
+        patterns = self.fixture.contract["allowed_writes"]
+        delivery.enforce_allowed(str(workspace), baseline, patterns)
+
+        nested = workspace / "generated" / "deeper"
+        nested.mkdir()
+        (nested / "extra.txt").write_text("extra\n")
+        with self.assertRaisesRegex(delivery.DeliveryError, "writes outside allowed_writes.*extra.txt"):
+            delivery.enforce_allowed(str(workspace), baseline, patterns)
+        (nested / "extra.txt").unlink()
+        nested.rmdir()
+
+        unrelated = workspace / "unrelated-empty"
+        unrelated.mkdir()
+        with self.assertRaisesRegex(delivery.DeliveryError, "writes outside allowed_writes.*unrelated-empty"):
+            delivery.enforce_allowed(str(workspace), baseline, patterns)
+
     def test_single_check_that_changes_its_input_is_rerun(self):
         self.fixture.contract["allowed_writes"].append("check-ran.txt")
         self.fixture.contract["definition_of_done"]["checks"][0]["command"] = [
@@ -1058,6 +1099,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(backup.read_text(), "first racing owner version\n")
 
     def test_saved_evaluate_decision_is_used_once_after_interruption(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_turn = delivery.Delivery.controller_turn
         interrupted = [False]
 
@@ -1177,6 +1219,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.saved()["status"], "completed")
 
     def test_decision_file_recovers_without_repeating_controller_call(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_atomic = delivery.atomic_json
         interrupted = [False]
 
@@ -1216,6 +1259,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(len(self.fixture.calls("reviewer")), calls)
 
     def test_changed_evidence_discards_saved_controller_decision(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_turn = delivery.Delivery.controller_turn
         interrupted = [False]
 
@@ -1262,6 +1306,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual((self.fixture.repository / "generated").stat().st_mode & 0o777, 0o755)
 
     def test_owner_authorization_request_stops_without_another_executor(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_NEEDS_OWNER="1")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         state = self.fixture.saved()
@@ -1361,6 +1406,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.saved()["check_invocations"], invocations)
 
     def test_first_controller_decision_recovers_session_id(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_atomic = delivery.atomic_json
         interrupted = [False]
 
@@ -1383,6 +1429,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(calls[1]["argv"][:2], ["-S", "01KCONTROLLER000000000000001"])
 
     def test_controller_process_recovers_when_decision_file_was_not_written(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_atomic = delivery.atomic_json
         interrupted = [False]
 
@@ -1547,6 +1594,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.saved()["status"], "failed")
 
     def test_controller_invokes_configured_model_alias(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         controller = self.fixture.contract["controller"]
         controller.update({"model": "k3.1-pro", "model_alias": "kimi-code/k3.1-pro",
                            "service_type": "kimi", "service_vendor": "moonshot",
@@ -1593,8 +1641,8 @@ class FixtureTest(unittest.TestCase):
         state = self.fixture.saved()
         evidence = json.loads((self.fixture.state / state["current_evidence"]).read_text())
         verdict = evidence["reviews"][0]["verdict"]
-        self.assertEqual(verdict["diagnostic"], "[REDACTED]")
-        self.assertNotIn("diagnostic\": 123456", json.dumps(evidence))
+        self.assertEqual(verdict["summary"], "value=[REDACTED]")
+        self.assertNotIn("123456", json.dumps(evidence))
 
     def test_executor_intent_does_not_forget_an_existing_session(self):
         real_run_process = delivery.run_process
@@ -1912,6 +1960,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.saved()["active_attempt"]["number"], 1)
 
     def test_evidence_change_during_controller_decision_is_not_accepted(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_decision = delivery.Delivery.controller_decision
         changed = [False]
 
@@ -2069,6 +2118,7 @@ class FixtureTest(unittest.TestCase):
         self.assertFalse((self.fixture.repository / (backup + ".new")).exists())
 
     def test_malformed_evidence_fails_cleanly_without_traceback(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_decision = delivery.Delivery.controller_decision
 
         def interrupt_evaluate(instance, phase, *args):
@@ -2301,6 +2351,7 @@ class FixtureTest(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_unknown_controller_result_blocks_a_new_evidence_binding(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_atomic = delivery.atomic_json
         interrupted = [False]
 
@@ -2417,8 +2468,9 @@ class FixtureTest(unittest.TestCase):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
-        self.assertEqual(self.decisions(), ["rejected", "accepted"])
-        self.assertEqual(len(self.fixture.calls("executor")), 2)
+        self.assertEqual(self.decisions(), ["accepted"])
+        self.assertEqual(len(self.fixture.calls("executor")), 1)
+        self.assertEqual(len(self.fixture.calls("reviewer")), 2)
 
     def test_published_evidence_revision_is_never_overwritten(self):
         real_publish = delivery.atomic_write_noreplace
@@ -2467,6 +2519,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(len(self.fixture.calls("reviewer")), 1)
 
     def test_log_mutation_during_controller_evaluation_blocks_acceptance(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_decision = delivery.Delivery.controller_decision
 
         def mutate_log(instance, phase, *args):
@@ -2506,6 +2559,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.calls("executor"), [])
 
     def test_saved_controller_plan_with_default_string_lists_recovers(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_atomic = delivery.atomic_json
 
         def stop_after_initial_decision(path, value):
@@ -2892,6 +2946,7 @@ class FixtureTest(unittest.TestCase):
         self.assertFalse((self.fixture.repository / "result.txt").exists())
 
     def test_saved_controller_decision_must_match_hashed_stdout(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_atomic = delivery.atomic_json
         interrupted = [False]
 
@@ -2934,6 +2989,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual((self.fixture.repository / "result.txt").read_text(), "done\n")
 
     def test_pending_controller_decision_must_match_hashed_stdout(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_save = delivery.Delivery.save
         stopped = [False]
 
@@ -3008,6 +3064,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.calls("reviewer"), [])
 
     def test_executor_process_is_verified_after_evidence_publication(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_decision = delivery.Delivery.controller_decision
         stopped = [False]
 
@@ -3177,6 +3234,7 @@ class FixtureTest(unittest.TestCase):
         self.assertNotIn("SUBSTITUTED_CONTROLLER_INSTRUCTION", prompt.read_text())
 
     def test_controller_recovers_process_when_request_file_is_lost(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_atomic = delivery.atomic_json
         interrupted = [False]
 
@@ -3255,6 +3313,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.calls("executor"), [])
 
     def test_pending_decision_recovers_when_request_file_is_lost(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         real_save = delivery.Delivery.save
         stopped = [False]
 
@@ -3353,37 +3412,36 @@ class FixtureTest(unittest.TestCase):
 
     def test_interrupt_during_reject_transition_resumes_with_same_executor(self):
         stopped = [False]
-
-        class InterruptingAttempts(list):
-            def append(self, value):
-                super().append(value)
-                if value.get("decision") == "rejected" and not stopped[0]:
-                    stopped[0] = True
-                    raise KeyboardInterrupt()
-
         real_save = delivery.Delivery.save
 
         def save(instance):
             real_save(instance)
-            for checkpoint in instance.state.get("checkpoints", []):
-                if not isinstance(checkpoint["attempts"], InterruptingAttempts):
-                    checkpoint["attempts"] = InterruptingAttempts(checkpoint["attempts"])
+            checkpoints = instance.state.get("checkpoints") or []
+            attempts = checkpoints[-1].get("attempts", []) if checkpoints else []
+            if not stopped[0] and attempts and attempts[-1].get("decision_source") == "deterministic_checks":
+                stopped[0] = True
+                raise KeyboardInterrupt()
 
         with unittest.mock.patch.object(delivery.Delivery, "save", side_effect=save, autospec=True):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process()
         saved = self.fixture.saved()
-        self.assertEqual(saved["phase"], "evaluate")
-        self.assertEqual(saved["checkpoints"][0]["attempts"], [])
+        self.assertEqual(saved["phase"], "executor")
+        self.assertIsNone(saved["active_attempt"])
+        self.assertEqual(len(saved["checkpoints"][0]["attempts"]), 1)
+        self.assertIsNotNone(saved["pending_correction"])
         executor_id = saved["executor_session_id"]
+        checks_at_stop = saved["check_invocations"]
         self.assertEqual(self.fixture.run_in_process(), 0)
         self.assertEqual(self.fixture.saved()["executor_session_id"], executor_id)
+        self.assertEqual(self.fixture.saved()["check_invocations"], checks_at_stop + 1)
         self.assertEqual(len(self.fixture.calls("executor")), 2)
         attempts = self.fixture.saved()["checkpoints"][0]["attempts"]
         self.assertEqual([attempt["number"] for attempt in attempts], [1, 2])
         self.assertEqual([attempt["decision"] for attempt in attempts], ["rejected", "accepted"])
 
     def test_interrupt_during_plan_append_does_not_skip_checkpoint(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         stopped = [False]
 
         class InterruptingCheckpoints(list):
@@ -3436,6 +3494,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual([attempt["number"] for attempt in attempts], [1])
 
     def test_interrupt_during_owner_append_does_not_duplicate_attempt(self):
+        self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         stopped = [False]
 
         class InterruptingAttempts(list):
