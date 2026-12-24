@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -728,6 +728,19 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
     if not isinstance(task_size, str) or task_size not in ("S", "M", "L"):
         raise ContractError("task_size must be S, M or L")
     contract["task_size"] = task_size
+    copy_ignored = contract.get("workspace_copy_ignored", [])
+    if not isinstance(copy_ignored, list) or len(copy_ignored) > 32 \
+            or any(not isinstance(item, str) or not item.strip() or len(item) > 512 for item in copy_ignored):
+        raise ContractError("workspace_copy_ignored must be an array of up to 32 non-empty relative paths")
+    normalized_copy = []
+    for entry in copy_ignored:
+        cleaned = entry.strip().rstrip("/")
+        validate_repository_path(cleaned, "workspace_copy_ignored entries")
+        if cleaned in ("", ".") or secret_file_path(cleaned):
+            raise ContractError(f"workspace_copy_ignored entry is forbidden: {entry}")
+        if cleaned not in normalized_copy:
+            normalized_copy.append(cleaned)
+    contract["workspace_copy_ignored"] = normalized_copy
     max_parallel = contract.get("max_parallel_executors", 2)
     if type(max_parallel) is not int or max_parallel not in (1, 2, 3):
         raise ContractError("max_parallel_executors must be 1, 2 or 3")
@@ -1594,7 +1607,9 @@ def raise_walk_error(error):
     raise error
 
 
-def snapshot_tree(root):
+def snapshot_tree(root, skip_dirs=None, skip_files=None):
+    skip_dir_set = set(skip_dirs or ())
+    skip_file_set = set(skip_files or ())
     result = {}
     for directory, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=raise_walk_error):
         relative_dir = os.path.relpath(directory, root)
@@ -1602,8 +1617,10 @@ def snapshot_tree(root):
             result["."] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
             relative_dir = ""
         elif relative_dir:
+            relative_dir = relative_dir.replace(os.sep, "/")
             result[relative_dir] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
-        dirs[:] = sorted(d for d in dirs if not (not relative_dir and d == ".git"))
+        dirs[:] = sorted(d for d in dirs if not (not relative_dir and d == ".git")
+                         and ((f"{relative_dir}/{d}" if relative_dir else d)) not in skip_dir_set)
         for name in list(dirs):
             absolute = os.path.join(directory, name)
             if os.path.islink(absolute):
@@ -1612,8 +1629,10 @@ def snapshot_tree(root):
                 dirs.remove(name)
         for name in sorted(files):
             check_deadline()
+            relative = f"{relative_dir}/{name}" if relative_dir else name
+            if relative in skip_file_set and not secret_file_path(relative):
+                continue
             absolute = os.path.join(directory, name)
-            relative = os.path.join(relative_dir, name) if relative_dir else name
             metadata = os.lstat(absolute)
             if os.path.islink(absolute):
                 result[relative] = {"type": "link", "target": os.readlink(absolute)}
@@ -1626,15 +1645,19 @@ def snapshot_tree(root):
     return result
 
 
-def secret_metadata(root):
+def secret_metadata(root, skip_dirs=None):
+    skip_dir_set = set(skip_dirs or ())
     result = {}
     for directory, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=raise_walk_error):
         relative_dir = os.path.relpath(directory, root)
         if relative_dir == ".":
             relative_dir = ""
-            dirs[:] = sorted(name for name in dirs if name != ".git")
+            candidates = [d for d in dirs if d != ".git"]
         else:
-            dirs.sort()
+            relative_dir = relative_dir.replace(os.sep, "/")
+            candidates = list(dirs)
+        dirs[:] = sorted(d for d in candidates
+                         if ((f"{relative_dir}/{d}" if relative_dir else d)) not in skip_dir_set)
         for name in sorted(files):
             check_deadline()
             relative = os.path.join(relative_dir, name) if relative_dir else name
@@ -1878,8 +1901,63 @@ def allowed(path, patterns):
     return any(fnmatch.fnmatchcase(normalized, pattern) for pattern in patterns)
 
 
-def enforce_allowed(repository, baseline, patterns):
-    current = snapshot_tree(repository)
+def git_ignored_paths(repository, paths):
+    if not paths:
+        return set()
+    payload = "\0".join(paths).encode("utf-8") + b"\0"
+    proc = subprocess.run(["git", "-C", repository, "check-ignore", "-z", "--stdin"],
+                          input=payload, capture_output=True, timeout=GIT_TIMEOUT_SECONDS)
+    if proc.returncode not in (0, 1):
+        raise DeliveryError(f"git check-ignore failed: {proc.stderr.decode('utf-8', 'replace')[:300]}")
+    return {item for item in proc.stdout.decode("utf-8", "replace").split("\0") if item}
+
+
+def git_snapshot_exclusions(contract):
+    repository = contract["repository"]
+    patterns = contract["allowed_writes"]
+    first_segments = {pattern.split("/", 1)[0] for pattern in patterns}
+    raw = [item for item in git_output(
+        repository, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]).split("\0") if item]
+    skip_dirs = set()
+    skip_files = set()
+
+    def add_file(rel):
+        if secret_file_path(rel) or allowed(rel, patterns):
+            return
+        skip_files.add(rel)
+
+    for item in raw:
+        rel = item.rstrip("/")
+        if not rel or rel == ".git" or contains_git_segment(rel):
+            continue
+        if item.endswith("/"):
+            rel_first = rel.split("/", 1)[0]
+            tracked_inside = [x for x in git_output(repository, ["ls-files", "-z", "--", rel]).split("\0") if x]
+            if not tracked_inside and rel_first not in first_segments:
+                skip_dirs.add(rel)
+            else:
+                for sub in git_output(repository, [
+                        "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", rel]).split("\0"):
+                    if sub:
+                        add_file(sub)
+        else:
+            add_file(rel)
+    exclusions = {"skip_dirs": sorted(skip_dirs), "skip_files": sorted(skip_files)}
+
+    for entry in contract.get("workspace_copy_ignored") or []:
+        covered_dir = any(entry == d or entry.startswith(d + "/") for d in skip_dirs)
+        if not (covered_dir or entry in skip_files):
+            raise ContractError(f"workspace_copy_ignored entry is not a skipped git-ignored path: {entry}")
+        full = os.path.join(repository, entry)
+        if not os.path.lexists(full):
+            raise ContractError(f"workspace_copy_ignored path does not exist: {entry}")
+        if os.path.islink(full):
+            raise ContractError(f"workspace_copy_ignored entry must not be a symlink: {entry}")
+    return exclusions
+
+
+def enforce_allowed(repository, baseline, patterns, snapshot=None):
+    current = (snapshot or snapshot_tree)(repository)
     changes = changed_paths(baseline, current)
 
     def scope_violation(path):
@@ -1918,9 +1996,19 @@ def copy_file_checked(source, destination):
     return destination
 
 
-def copy_repository_tree(source, destination, baseline):
-    def ignore(_, names):
-        return [name for name in names if secret_file_path(name)]
+def copy_repository_tree(source, destination, baseline, skip_dirs=None, skip_files=None, copy_ignored=()):
+    skip_dir_set = set(skip_dirs or ())
+    skip_file_set = set(skip_files or ())
+
+    def ignore(directory, names):
+        rel_dir = os.path.relpath(directory, source)
+        rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+        ignored = []
+        for name in names:
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if secret_file_path(name) or rel in skip_dir_set or rel in skip_file_set:
+                ignored.append(name)
+        return ignored
 
     shutil.copytree(source, destination, symlinks=True, ignore=ignore, copy_function=copy_file_checked)
     for path, record in baseline.items():
@@ -1932,16 +2020,30 @@ def copy_repository_tree(source, destination, baseline):
         with open(target, "wb"):
             pass
         os.chmod(target, record["mode"])
+    for entry in copy_ignored or ():
+        check_deadline()
+        src = os.path.join(source, entry)
+        dst = os.path.join(destination, entry)
+        ensure_inside(src, source, "workspace_copy_ignored source")
+        ensure_inside(dst, destination, "workspace_copy_ignored destination")
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True,
+                            ignore=lambda _directory, names: [n for n in names if secret_file_path(n)],
+                            copy_function=copy_file_checked)
+        else:
+            os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+            copy_file_checked(src, dst)
 
 
 def inspect_repository(contract):
     repository = contract["repository"]
     reject_git_symlinks(repository)
+    exclusions = git_snapshot_exclusions(contract)
     status, dirty_paths = git_status(repository)
     conflicts = sorted(path for path in dirty_paths if allowed(path, contract["allowed_writes"]))
     if conflicts:
         raise ContractError("allowed_writes overlap pre-existing changes; clean or preserve them first: " + ", ".join(conflicts))
-    baseline = snapshot_tree(repository)
+    baseline = snapshot_tree(repository, exclusions["skip_dirs"], exclusions["skip_files"])
     links = sorted(path for path, record in baseline.items() if record["type"] in ("link", "dirlink"))
     if links:
         raise ContractError("repositories with symlinks are not accepted because their targets cannot be isolated safely: " + ", ".join(links))
@@ -1968,6 +2070,7 @@ def inspect_repository(contract):
         **git_state(repository),
         "status": status,
         "preexisting_paths": sorted(dirty_paths),
+        "snapshot_exclusions": exclusions,
         "baseline_sha256": hashlib.sha256(json_text(baseline).encode("utf-8")).hexdigest(),
     }
     return baseline, record
@@ -1975,9 +2078,11 @@ def inspect_repository(contract):
 
 def preflight(contract, state_dir):
     baseline, record = inspect_repository(contract)
+    exclusions = record["snapshot_exclusions"]
     atomic_json(os.path.join(state_dir, "preflight.json"), record)
     atomic_json(os.path.join(state_dir, "baseline.json"), baseline)
-    atomic_json(os.path.join(state_dir, "original-secrets.json"), secret_metadata(contract["repository"]))
+    atomic_json(os.path.join(state_dir, "original-secrets.json"),
+                secret_metadata(contract["repository"], skip_dirs=exclusions["skip_dirs"]))
     return baseline
 
 
@@ -3766,6 +3871,7 @@ class Delivery:
         elif kind == "executor":
             contract["executor_check_policy"] = self.policy("executor_check_policy")
             contract["executor_context"] = copy.deepcopy(self.contract["executor_context"])
+            contract["workspace_copy_ignored"] = copy.deepcopy(self.contract.get("workspace_copy_ignored") or [])
             contract["authorized_external_actions"] = [role_action("executor", "", self.contract["executor"])]
         elif kind == "reviewer":
             contract["review_context"] = copy.deepcopy(self.contract["review_context"])
@@ -3981,18 +4087,26 @@ class Delivery:
             if os.path.lexists(original_secret_ledger):
                 raise DeliveryError("original secret metadata exists without its initialization baseline")
             self.baseline = preflight(self.contract, self.state_dir)
+            self._exclusions_cache = None
+            self._tracked_paths_cache = None
+            self._baseline_paths_cache = None
+            self._ignore_decisions_cache = None
             trusted_ledgers["original"] = sha256_file(original_secret_ledger)
             self.save()
         self.guard_secret_file("original", "initialization")
         saved = load_json(os.path.join(self.state_dir, "preflight.json"))
         expected_git = {key: saved[key] for key in GIT_STATE_KEYS}
-        if snapshot_tree(self.source_repository) != self.baseline or git_state(self.source_repository) != expected_git:
+        if self.snapshot_for(self.source_repository) != self.baseline or git_state(self.source_repository) != expected_git:
             raise DeliveryError("source repository changed during interrupted initialization")
         if os.path.isdir(self.repository):
             shutil.rmtree(self.repository)
-        copy_repository_tree(self.source_repository, self.repository, self.baseline)
+        exclusions = self._snapshot_exclusions()
+        self.state["snapshot_exclusions"] = exclusions
+        copy_repository_tree(self.source_repository, self.repository, self.baseline,
+                             exclusions["skip_dirs"], exclusions["skip_files"],
+                             self.contract.get("workspace_copy_ignored") or ())
         reject_git_symlinks(self.repository)
-        copied = snapshot_tree(self.repository)
+        copied = self.snapshot_for(self.repository)
         copied_root = git_output(self.repository, ["rev-parse", "--show-toplevel"]).strip()
         if os.path.realpath(copied_root) != self.repository:
             raise DeliveryError("isolated Git commands resolve outside the copied repository")
@@ -4004,7 +4118,7 @@ class Delivery:
         if copied != self.baseline or copied_status != saved["status"] or git_state(self.repository) != expected_git:
             raise DeliveryError("source repository changed while the isolated workspace was being copied")
         workspace_secret_ledger = os.path.join(self.state_dir, "workspace-secrets.json")
-        atomic_json(workspace_secret_ledger, secret_metadata(self.repository))
+        atomic_json(workspace_secret_ledger, secret_metadata(self.repository, skip_dirs=exclusions["skip_dirs"]))
         trusted_ledgers["workspace"] = sha256_file(workspace_secret_ledger)
         self.save()
         self.guard_secret_files("initialization")
@@ -4380,6 +4494,55 @@ class Delivery:
             paths.append(self.state["current_evidence"])
         return {path: optional_sha256_file(os.path.join(self.state_dir, path)) for path in paths}
 
+    def _snapshot_exclusions(self):
+        cached = getattr(self, "_exclusions_cache", None)
+        if cached is not None:
+            return cached
+        state_dir = getattr(self, "state_dir", None)
+        if not state_dir:
+            return {"skip_dirs": [], "skip_files": []}
+        preflight_path = os.path.join(state_dir, "preflight.json")
+        if not os.path.isfile(preflight_path):
+            return {"skip_dirs": [], "skip_files": []}
+        saved = load_json(preflight_path)
+        raw = saved.get("snapshot_exclusions") if isinstance(saved, dict) else None
+        if isinstance(raw, dict):
+            exclusions = {"skip_dirs": list(raw.get("skip_dirs") or []),
+                          "skip_files": list(raw.get("skip_files") or [])}
+        else:
+            exclusions = {"skip_dirs": [], "skip_files": []}
+        self._exclusions_cache = exclusions
+        return exclusions
+
+    def snapshot_for(self, root):
+        exclusions = self._snapshot_exclusions()
+        snap = snapshot_tree(root, exclusions["skip_dirs"], exclusions["skip_files"])
+        state_dir = getattr(self, "state_dir", None)
+        if not state_dir or not os.path.isdir(os.path.join(root, ".git")):
+            return snap
+        patterns = (getattr(self, "contract", None) or {}).get("allowed_writes", [])
+        tracked = getattr(self, "_tracked_paths_cache", None)
+        if tracked is None:
+            tracked = {p for p in git_output(root, ["ls-files", "-z"]).split("\0") if p}
+            self._tracked_paths_cache = tracked
+        baseline_paths = getattr(self, "_baseline_paths_cache", None)
+        if baseline_paths is None:
+            baseline_path = os.path.join(self.state_dir, "baseline.json")
+            baseline_paths = set(load_json(baseline_path)) if os.path.isfile(baseline_path) else set()
+            self._baseline_paths_cache = baseline_paths
+        ignore_cache = getattr(self, "_ignore_decisions_cache", None)
+        if ignore_cache is None:
+            ignore_cache = self._ignore_decisions_cache = {}
+        candidates = [p for p in snap
+                      if p != "." and p not in tracked and p not in baseline_paths
+                      and not secret_file_path(p) and not allowed(p, patterns)
+                      and p not in ignore_cache]
+        for chunk_start in range(0, len(candidates), 2000):
+            ignored = git_ignored_paths(root, candidates[chunk_start:chunk_start + 2000])
+            for candidate in candidates[chunk_start:chunk_start + 2000]:
+                ignore_cache[candidate] = candidate in ignored
+        return {p: record for p, record in snap.items() if not ignore_cache.get(p, False)}
+
     def guard_secret_file(self, label, actor):
         root = self.source_repository if label == "original" else self.repository
         ledger_path = os.path.join(self.state_dir, label + "-secrets.json")
@@ -4388,7 +4551,7 @@ class Delivery:
             raise DeliveryError(f"{actor} changed or removed the {label} secret metadata ledger; "
                                 "its result is not accepted")
         expected = load_json(ledger_path)
-        if secret_metadata(root) != expected:
+        if secret_metadata(root, skip_dirs=self._snapshot_exclusions()["skip_dirs"]) != expected:
             raise DeliveryError(f"{actor} changed {label} secret-file metadata; its result is not accepted")
 
     def guard_secret_files(self, actor):
@@ -4398,7 +4561,7 @@ class Delivery:
     def guard_unchanged(self, before, actor):
         self.guard_git()
         self.guard_secret_files(actor)
-        current = snapshot_tree(self.repository)
+        current = self.snapshot_for(self.repository)
         changes = changed_paths(before, current)
         if changes:
             raise DeliveryError(f"{actor} changed the repository despite its read-only role: " + ", ".join(changes))
@@ -4406,7 +4569,7 @@ class Delivery:
         if turn.get("protected_state") and self.protected_state_hashes() != turn["protected_state"]:
             raise DeliveryError(f"{actor} changed protected state evidence; its result is not accepted")
         expected_original = load_json(os.path.join(self.state_dir, "applied.json"))
-        if snapshot_tree(self.source_repository) != expected_original:
+        if self.snapshot_for(self.source_repository) != expected_original:
             raise DeliveryError(f"{actor} changed the original repository; its result is not accepted")
         return current
 
@@ -4425,7 +4588,7 @@ class Delivery:
     def verify_interrupted_read_only(self):
         if self.state["read_only_turn"] is None:
             return
-        current = snapshot_tree(self.repository)
+        current = self.snapshot_for(self.repository)
         current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
         actor = self.state["read_only_turn"]["actor"]
         if current_hash != self.state["read_only_turn"]["tree_sha256"]:
@@ -4792,12 +4955,12 @@ class Delivery:
         active.setdefault("directory_intents", {})
         applied = load_json(os.path.join(self.state_dir, "applied.json"))
         self.recover_apply_journal(applied)
-        current = snapshot_tree(self.repository)
+        current = self.snapshot_for(self.repository)
         current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
         if current_hash != evidence_hash:
             raise DeliveryError("accepted workspace changed after evidence verification; nothing was applied")
         self.remaining_seconds()
-        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
         self.guard_git()
         saved = load_json(os.path.join(self.state_dir, "preflight.json"))
         expected_git = {key: saved[key] for key in GIT_STATE_KEYS}
@@ -4836,7 +4999,7 @@ class Delivery:
                 raise DeliveryError(f"replacement by a directory is not supported: {path}")
             if old is not None and old["type"] == "dir":
                 raise DeliveryError(f"deleting or replacing an existing directory is not supported: {path}")
-        raw_original = snapshot_tree(self.source_repository)
+        raw_original = self.snapshot_for(self.source_repository)
         for journal in active["apply_backups"].values():
             raw_original.pop(journal["source"], None)
             raw_original.pop(journal["source"] + ".new", None)
@@ -4847,7 +5010,7 @@ class Delivery:
                     and raw_original.get(path) not in (applied.get(path), current.get(path)):
                 raise DeliveryError(f"original target changed before apply; nothing was written for it: {path}")
         for path in paths:
-            raw_original = snapshot_tree(self.source_repository)
+            raw_original = self.snapshot_for(self.source_repository)
             original = dict(raw_original)
             for journal in active["apply_backups"].values():
                 original.pop(journal["source"], None)
@@ -4863,7 +5026,7 @@ class Delivery:
         if active["apply_backups"]:
             raise DeliveryError("apply journal still contains backups")
         self.guard_secret_files("apply")
-        if snapshot_tree(self.source_repository) != current:
+        if self.snapshot_for(self.source_repository) != current:
             raise DeliveryError("applied worktree does not match the accepted isolated snapshot")
         if git_state(self.source_repository) != expected_git:
             raise DeliveryError("original repository Git state changed during apply; inspect the applied paths and owner changes")
@@ -5257,7 +5420,7 @@ class Delivery:
              "directory": relative_path(directory, self.state_dir), "binding": binding})
         self.state["status"] = "running"
         self.save()
-        before = snapshot_tree(self.repository)
+        before = self.snapshot_for(self.repository)
         self.begin_read_only("controller", before)
 
         def mark_started():
@@ -5656,7 +5819,7 @@ class Delivery:
                 or sha256_file(os.path.join(directory, "stdout.json")) != result["stdout_sha256"] \
                 or sha256_file(os.path.join(directory, "stderr.log")) != result["stderr_sha256"]:
             raise DeliveryError("executor output changed after its process record; refusing to recover it")
-        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
         self.guard_git()
         active = self.state["active_attempt"]
         required_results = evaluate_required_changes(active["required_changes"], self.baseline, self.repository)
@@ -5690,7 +5853,7 @@ class Delivery:
         if not os.path.isfile(pre_wave_path):
             return ["parallel pre-wave snapshot is missing"]
         before = load_json(pre_wave_path)
-        after = snapshot_tree(self.repository)
+        after = self.snapshot_for(self.repository)
         stages = checkpoint.get("stages", [])
 
         def in_scope(path):
@@ -5815,7 +5978,7 @@ class Delivery:
         if not lanes:
             raise DeliveryError("parallel executor active attempt has no lane records; owner reconciliation is required")
         self.guard_secret_files("executor")
-        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
         self.guard_git()
         lane_records = []
         for lane in lanes:
@@ -5896,7 +6059,7 @@ class Delivery:
             })
         atomic_json(os.path.join(attempt_abs, "required-changes.json"), combined_manifest)
         checkpoint["required_changes"] = copy.deepcopy(combined_manifest)
-        atomic_json(os.path.join(attempt_abs, "pre-wave-tree.json"), snapshot_tree(self.repository))
+        atomic_json(os.path.join(attempt_abs, "pre-wave-tree.json"), self.snapshot_for(self.repository))
         self.state["active_attempt"] = {
             "number": attempt_number, "directory": attempt_dir, "required_changes": combined_manifest,
             "required_change_results": None, "required_change_failures": [],
@@ -5987,7 +6150,7 @@ class Delivery:
                 for index, future in enumerate(futures):
                     results[index] = future.result()
         self.guard_secret_files("executor")
-        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        _, changes = enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
         self.guard_git()
         lane_records = []
         for index, lane in enumerate(lanes):
@@ -6029,7 +6192,7 @@ class Delivery:
             raise DeliveryError(f"saved external check {check_id} process record is missing or changed; refusing to repeat it")
 
     def checks_turn(self, checkpoint):
-        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
         self.guard_git()
         active = self.state["active_attempt"]
         attempt_dir = os.path.join(self.state_dir, active["directory"])
@@ -6081,7 +6244,7 @@ class Delivery:
         if history_changed:
             self.save()
         if active["checks"]:
-            current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+            current_hash = hashlib.sha256(json_text(self.snapshot_for(self.repository)).encode("utf-8")).hexdigest()
             if current_hash != active["checks"][-1]["tree_sha256"]:
                 active["check_rounds"] += 1
                 if active["check_rounds"] > 2:
@@ -6109,7 +6272,7 @@ class Delivery:
                                         "owner reconciliation is required; refusing to repeat it")
                 if os.path.isfile(previous):
                     result = load_json(previous)
-                    current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+                    current_hash = hashlib.sha256(json_text(self.snapshot_for(self.repository)).encode("utf-8")).hexdigest()
                     if result.get("id") == check_id and result.get("argv") == check["command"] \
                             and result.get("cwd") == cwd and result.get("tree_sha256") == current_hash \
                             and result.get("round") == active["check_rounds"] \
@@ -6123,7 +6286,7 @@ class Delivery:
             invocation = self.state["check_invocations"] + 1
             directory = os.path.join(attempt_dir, "checks", f"{check_id}-turn-{invocation:04d}")
             os.makedirs(directory, mode=0o700, exist_ok=True)
-            check_before_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+            check_before_hash = hashlib.sha256(json_text(self.snapshot_for(self.repository)).encode("utf-8")).hexdigest()
             binding = {"round": active["check_rounds"], "before_tree_sha256": check_before_hash, "cwd": cwd}
             intent = self.admit_call("check", check_id, directory, check["command"], binding,
                                      external=check.get("external_call", True))
@@ -6145,14 +6308,14 @@ class Delivery:
                                  min(check.get("timeout_seconds", 300), self.remaining_seconds()),
                                  lock_fd=self.repository_lock.stream.fileno(), on_start=mark_started,
                                  start_marker=os.path.join(directory, "started"), home=check_home)
-            enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+            enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
             self.guard_git()
             self.guard_secret_files(f"check {check_id}")
             result.update({"id": check_id, "argv": check["command"], "cwd": cwd, "round": active["check_rounds"],
                            "stdout": relative_path(directory, self.state_dir) + "/stdout.log",
                            "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
                            "before_tree_sha256": check_before_hash,
-                           "tree_sha256": hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()})
+                           "tree_sha256": hashlib.sha256(json_text(self.snapshot_for(self.repository)).encode("utf-8")).hexdigest()})
             result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.log"))
             result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
             if intent["paid"]:
@@ -6172,7 +6335,7 @@ class Delivery:
                 item["sha256"] = sha256_file(absolute)
             artifacts.append(item)
         active["artifacts"] = artifacts
-        final_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+        final_hash = hashlib.sha256(json_text(self.snapshot_for(self.repository)).encode("utf-8")).hexdigest()
         if any(result["before_tree_sha256"] != final_hash or result["tree_sha256"] != final_hash
                for result in active["checks"]):
             active["check_rounds"] += 1
@@ -6512,7 +6675,7 @@ class Delivery:
 
     def write_evidence(self, checkpoint):
         active = self.state["active_attempt"]
-        current = snapshot_tree(self.repository)
+        current = self.snapshot_for(self.repository)
         current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
         if current_hash != active["evidence_tree_sha256"]:
             self.invalidate_active_evidence()
@@ -6677,7 +6840,7 @@ class Delivery:
         refs = {f"check:{item['id']}" for item in evidence.get("checks", [])} \
             | {f"artifact:{item['path']}" for item in evidence.get("artifacts", [])}
         if mode == "interactive":
-            for path, entry in snapshot_tree(self.repository).items():
+            for path, entry in self.snapshot_for(self.repository).items():
                 if isinstance(entry, dict) and entry.get("type") == "file":
                     refs.add(f"file:{path}")
         else:
@@ -7065,7 +7228,7 @@ class Delivery:
             {"id": reviewer_id, "intent_id": intent["intent_id"],
              "directory": relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
         self.save()
-        before = snapshot_tree(self.repository)
+        before = self.snapshot_for(self.repository)
         self.begin_read_only(f"reviewer {reviewer_id}", before)
 
         def mark_started():
@@ -7170,7 +7333,7 @@ class Delivery:
         evidence_path = os.path.join(self.state_dir, active["evidence"])
         if sha256_file(evidence_path) != active["evidence_sha256"]:
             raise DeliveryError("published evidence changed before independent review")
-        current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+        current_hash = hashlib.sha256(json_text(self.snapshot_for(self.repository)).encode("utf-8")).hexdigest()
         if current_hash != active["evidence_tree_sha256"]:
             self.invalidate_active_evidence()
             self.state["phase"] = "checks"
@@ -7462,7 +7625,7 @@ class Delivery:
             self.state["active_attempt"] = None
         if self.state["phase"] == "executor" and self.state["active_attempt"] is not None \
                 and not self.state["active_attempt"].get("parallel"):
-            enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+            enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
             self.guard_git()
             marker = os.path.join(self.state_dir, self.state["active_attempt"]["executor_log"], "started")
             if os.path.isfile(marker):
@@ -7609,7 +7772,7 @@ class Delivery:
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise DeliveryError("published evidence is not valid UTF-8 JSON") from exc
                 self.verify_evidence_logs(evidence)
-                current = snapshot_tree(self.repository)
+                current = self.snapshot_for(self.repository)
                 current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
                 if current_hash != evidence["tree_sha256"]:
                     self.invalidate_active_evidence()
@@ -7718,14 +7881,14 @@ class Delivery:
         applied = load_json(applied_path) if os.path.isfile(applied_path) else self.baseline
         preflight = load_json(os.path.join(self.state_dir, "preflight.json"))
         expected_git = {key: preflight[key] for key in GIT_STATE_KEYS}
-        if snapshot_tree(self.source_repository) != applied or git_state(self.source_repository) != expected_git:
+        if self.snapshot_for(self.source_repository) != applied or git_state(self.source_repository) != expected_git:
             raise DeliveryError("original repository differs from the applied baseline; budget amendment is unsafe")
-        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"])
+        enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
         if git_state(self.repository) != expected_git:
             raise DeliveryError("workspace Git state differs from the saved baseline; budget amendment is unsafe")
         active = state.get("active_attempt")
         if active and active.get("evidence_tree_sha256"):
-            current_hash = hashlib.sha256(json_text(snapshot_tree(self.repository)).encode("utf-8")).hexdigest()
+            current_hash = hashlib.sha256(json_text(self.snapshot_for(self.repository)).encode("utf-8")).hexdigest()
             if current_hash != active["evidence_tree_sha256"]:
                 raise DeliveryError("workspace differs from the active evidence; budget amendment is unsafe")
 
@@ -8025,6 +8188,7 @@ def owner_confirmation_summary(contract):
             "checks": checks, "roles": roles, "budgets": summary_budgets,
             "max_parallel_executors": contract.get("max_parallel_executors", 2),
             "task_size": contract.get("task_size", "M"),
+            "workspace_copy_ignored": copy.deepcopy(contract.get("workspace_copy_ignored") or []),
             "executor_check_policy": contract.get("executor_check_policy", "launcher_only"),
             "executor_context": copy.deepcopy(contract["executor_context"]),
             "review_context": copy.deepcopy(contract["review_context"]),
@@ -8213,9 +8377,9 @@ def migrate_secret_ledgers(instance):
     applied = load_json(applied_path) if os.path.isfile(applied_path) else baseline
     saved = load_json(preflight_path)
     expected_git = {key: saved[key] for key in GIT_STATE_KEYS}
-    if snapshot_tree(instance.source_repository) != applied or git_state(instance.source_repository) != expected_git:
+    if instance.snapshot_for(instance.source_repository) != applied or git_state(instance.source_repository) != expected_git:
         raise DeliveryError("original repository differs from the schema 1 applied baseline; secret migration is not safe")
-    enforce_allowed(instance.repository, baseline, instance.contract["allowed_writes"])
+    enforce_allowed(instance.repository, baseline, instance.contract["allowed_writes"], snapshot=instance.snapshot_for)
     if git_state(instance.repository) != expected_git:
         raise DeliveryError("workspace Git state differs from the schema 1 baseline; secret migration is not safe")
     digests = {}
@@ -8482,6 +8646,8 @@ def migrate_state(contract_path, state_dir, confirmed_sha256):
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ContractError("migration contract must be valid UTF-8 JSON") from exc
     contract = validate_contract(source, os.path.dirname(contract_path), enforce_reviewer_floor=False)
+    if contract.get("workspace_copy_ignored"):
+        raise ContractError("workspace_copy_ignored is not supported when migrating a legacy schema 1 baseline")
     canonical_state = os.path.realpath(os.path.abspath(state_dir))
     state_path = os.path.join(canonical_state, "state.json")
     old_contract_path = os.path.join(canonical_state, "contract.json")

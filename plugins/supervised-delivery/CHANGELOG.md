@@ -2,6 +2,16 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.9.0] - 2026-12-24
+
+### Added
+
+- Universal `workspace_copy_ignored` contract field (optional array of up to 32 relative paths, default `[]`, materialized into the validated contract, shown in `owner_confirmation_summary` and executor `role_contract`, canonical `role_action` strings unchanged). Listed git-ignored paths (dependencies directories such as package caches, virtualenvs or build inputs) are physically copied into the isolated workspace at initialization while staying excluded from baseline/tree snapshots, `allowed_writes` scope checks and `apply_accepted` publication. Entries must be fully git-ignored untracked paths (skipped by snapshot exclusions), exist at preflight and not be symlinks; invalid entries fail preflight with `ContractError` (exit 2) before any role call. Not supported on legacy schema 1 baseline migration.
+
+### Changed
+
+- Gitignore-aware snapshots and workspace isolation (universal, stack-agnostic): `git_snapshot_exclusions` derives pure git-ignored directories (no tracked files inside, first path segment outside `allowed_writes` first segments, never `.git`) and ignored individual files (never secret-named files like `.env` and never paths matched by `allowed_writes`), persisted immutably in `preflight.json` `snapshot_exclusions` and reused on resume. `snapshot_tree`, `inspect_repository`, `enforce_allowed` (via `snapshot=self.snapshot_for`), `apply_accepted`/`guard_unchanged`/evidence tree hashes and `copy_repository_tree` skip those excluded ignored directories/files, and `secret_metadata` prunes skipped directories while still protecting root/file secret names. Result: large ignored output trees and gitignored symlinks (dependency `.bin` links, ignored tool links) are neither hashed nor copied nor rejected by preflight and do not trip scope enforcement when checks regenerate them; workspace changes under ignored paths are never published to the source repository. Tracked or non-ignored symlinks, `.git` metadata, secret-file metadata and pre-existing ignored files matched by `allowed_writes` remain rejected/protected exactly as before. Legacy saved runs lacking `snapshot_exclusions` in `preflight.json` keep legacy full-tree snapshots (`skip_dirs`/`skip_files` empty). `snapshot_tree` and `secret_metadata` default arguments are unchanged.
+
 ## [0.8.0] - 2026-12-24
 
 ### Fixed

@@ -37,6 +37,7 @@
   "controller_review_policy": "aggregate",
   "max_parallel_executors": 2,
   "task_size": "M",
+  "workspace_copy_ignored": [],
   "executor_context": {
     "paths": []
   },

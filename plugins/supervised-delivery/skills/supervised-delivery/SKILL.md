@@ -7,7 +7,7 @@ description: >-
   and accepted-only application. Use for controller/executor delivery, supervised implementation, checkpoint
   delegation or recovery. Exact authorization is required for every external action.
 metadata:
-  version: "0.8.0"
+  version: "0.9.0"
 ---
 
 # Supervised delivery
@@ -52,7 +52,7 @@ python3 <skill-directory>/supervised_delivery.py run /absolute/path/contract.jso
 ```
 
 - Validate first: no role/check starts, no writes. Show the owner a human rendering of `owner_summary` (repository, task, writes/actions/artifacts, roles, checks, budgets, Git status, authorizations); ask only «Запускаем этот контракт?» Never ask the owner to retype the digest; the agent supplies it after confirmation. Resume unchanged contract+state without new confirmation. Ambiguity needs an owner answer, never invented defaults.
-- State dir outside the repository, same filesystem/user. Validate/init share full inspection (HEAD/branch/Git state, non-secret hashes, symlink/ignored checks, disjointness). The launcher copies the repo into its private workspace; secret files are neither opened nor hashed (content-free ledgers + digests; empty placeholders).
+- State dir outside the repository, same filesystem/user. Validate/init share full inspection (HEAD/branch/Git state, non-secret hashes, symlink/disjointness checks) over git-visible files: pure git-ignored directories (no tracked files inside, first segment outside `allowed_writes` first segments, never `.git`) and ignored single files NOT matched by `secret_file_path` or `allowed_writes` are excluded via `snapshot_exclusions` frozen in `preflight.json` (never walk/hash/copy/publish them; `.env` and other secret-named files stay tracked/protected; tracked/non-ignored symlinks still rejected; pre-existing ignored files matching `allowed_writes` still rejected). `workspace_copy_ignored` (optional list of up to 32 repo-relative git-ignored untracked paths, default `[]`) physically copies listed dependency/dependency-like dirs into the isolated workspace after copy (not into baseline/snapshot/scope and never published at apply); entries must exist at preflight, be covered by snapshot exclusions and not be symlinks (exit 2 `ContractError` otherwise; rejected on legacy schema 1 migration). On legacy saved runs missing `snapshot_exclusions` in `preflight.json`, skip lists are empty (legacy full-tree snapshots). The launcher copies visible repo files into its private workspace; secret files are neither opened nor hashed (content-free ledgers + digests; empty placeholders).
 - Wall time covers init→apply. Timeout/cancellation terminates and reaps the process group. Completed valid results recover without a new call; unknown external outcomes never repeat automatically.
 
 ## 4. Stages and parallel waves
