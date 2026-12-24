@@ -41,7 +41,7 @@ VERBATIM SPEC SOURCES:
 CORRECTION FROM PREVIOUS ATTEMPT (fix these concrete failures; stay within allowed_writes):
 {{correction}}
 
-Scope expansion protocol (only if a real, required consumer or file outside your `allowed_writes` MUST change):
+Scope expansion protocol (only if a real, required consumer outside the current approved scope MUST change):
 Verify the target file on disk first, then include ONE line in your final message:
-`SCOPE_EXPANSION_REQUEST: [{"repo": "<repo path relative to workspace root>", "expected_branch": "<branch>", "base_branch": "<base>", "evidence_file": "<path relative to that repo or workspace root>", "reason": "<why change is required>"}]`
-The launcher verifies `evidence_file` on disk and pauses for owner approval; it never expands scope on its own.
+`SCOPE_EXPANSION_REQUEST: [{"repo": "<out-of-scope repo path relative to workspace root>", "expected_branch": "<branch>", "base_branch": "<base>", "evidence_file": "<path relative to that repo or workspace root>", "line": 1, "symbol": "<optional symbol on that line>", "reason": "<why change is required>"}]`
+Provide `line` (1-based integer) and/or `symbol` for `evidence_file`. The launcher verifies `evidence_file` on disk (and any declared line/symbol) inside an inventoried non-excluded repository NOT already in scope and pauses for owner approval; it never expands scope on its own. Unverified markers or markers pointing into an already-scoped repo are ignored and do NOT stop valid work.

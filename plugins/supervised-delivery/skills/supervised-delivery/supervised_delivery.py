@@ -30,7 +30,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -108,6 +108,10 @@ class BudgetExhausted(DeliveryError):
         self.required = required
 
 
+class ScopeOwnerStop(DeliveryError):
+    exit_code = 5
+
+
 class ControllerDecisionError(DeliveryError):
     exit_code = 5
 
@@ -144,6 +148,15 @@ def secure_write(path, text):
         stream.write(text)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def secure_copy_stream(src, dst):
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as out:
+        with open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out, length=1024 * 1024)
+        out.flush()
+        os.fsync(out.fileno())
 
 
 def secure_write_bytes(path, data):
@@ -632,6 +645,8 @@ def load_spec_sources(spec_paths, base_dir=None):
 
 
 SOURCE_ADAPTER_MAX_BYTES = 16 * 1024 * 1024
+SOURCE_COMMAND_DEFAULT_MAX_BYTES = 1024 * 1024
+SOURCE_COMMAND_MAX_BYTES = 4 * 1024 * 1024
 RULE_SOURCE_MAX_FILE_BYTES = 256 * 1024
 RULE_SOURCE_MAX_TOTAL_BYTES = 1024 * 1024
 
@@ -649,6 +664,8 @@ def canonical_check_action(check):
 def canonical_source_action(entry):
     payload = {"command": list(entry["command"]),
                "timeout_seconds": entry["timeout_seconds"]}
+    if entry.get("cwd"):
+        payload["cwd"] = entry["cwd"]
     return canonical_action("source", entry["id"], payload)
 
 
@@ -675,7 +692,8 @@ def _positive_bounded_int(value, label, minimum, maximum):
     return value
 
 
-def validate_sources(sources, base_dir=None):
+def validate_sources(sources, base_dir=None, default_source_max_bytes=None):
+    default_cap = default_source_max_bytes if default_source_max_bytes is not None else SOURCE_COMMAND_DEFAULT_MAX_BYTES
     if not isinstance(sources, list):
         raise ContractError("sources must be an array of source adapter objects")
     normalized = []
@@ -697,13 +715,14 @@ def validate_sources(sources, base_dir=None):
                     or any(not isinstance(p, str) or not p.strip() for p in paths):
                 raise ContractError(f"{label}.paths must be a non-empty array of non-empty strings")
             max_file = _positive_bounded_int(entry.get("max_file_bytes", SPEC_SOURCE_MAX_FILE_BYTES),
-                                             f"{label}.max_file_bytes", 1, MAX_EVIDENCE_BYTES)
+                                             f"{label}.max_file_bytes", 1, SPEC_SOURCE_MAX_FILE_BYTES)
             max_total = _positive_bounded_int(entry.get("max_total_bytes", SPEC_SOURCE_MAX_TOTAL_BYTES),
-                                              f"{label}.max_total_bytes", 1, MAX_EVIDENCE_BYTES)
+                                              f"{label}.max_total_bytes", 1, SPEC_SOURCE_MAX_TOTAL_BYTES)
             item = {"kind": kind, "id": sid, "paths": list(paths),
                     "max_file_bytes": max_file, "max_total_bytes": max_total}
         elif kind == "command":
-            allowed_keys = {"kind", "id", "source_ref", "command", "timeout_seconds", "max_output_bytes"}
+            allowed_keys = {"kind", "id", "source_ref", "command", "timeout_seconds", "max_output_bytes",
+                            "source_max_bytes", "cwd"}
             if set(entry) - allowed_keys:
                 raise ContractError(f"{label} command has unsupported keys: {sorted(set(entry) - allowed_keys)}")
             sid = entry.get("id")
@@ -711,11 +730,24 @@ def validate_sources(sources, base_dir=None):
                 raise ContractError(f"{label} command id must be a non-empty identifier")
             command = list(entry.get("command")) if isinstance(entry.get("command"), list) else entry.get("command")
             validate_command(command, f"{label} command {sid}", agent=False)
+            if "max_output_bytes" in entry and "source_max_bytes" in entry \
+                    and entry["max_output_bytes"] != entry["source_max_bytes"]:
+                raise ContractError(f"{label} max_output_bytes and source_max_bytes must match when both set")
+            raw_cap = entry.get("source_max_bytes", entry.get("max_output_bytes", default_cap))
             item = {"kind": kind, "id": sid, "command": list(command),
                     "timeout_seconds": _positive_bounded_int(entry.get("timeout_seconds", 300),
                                                            f"{label}.timeout_seconds", 1, 3600),
-                    "max_output_bytes": _positive_bounded_int(entry.get("max_output_bytes", SOURCE_ADAPTER_MAX_BYTES),
-                                                            f"{label}.max_output_bytes", 1, MAX_CAPTURE_BYTES)}
+                    "max_output_bytes": _positive_bounded_int(raw_cap, f"{label}.source_max_bytes",
+                                                             1, SOURCE_COMMAND_MAX_BYTES)}
+            if "cwd" in entry:
+                if not isinstance(entry["cwd"], str) or not entry["cwd"].strip():
+                    raise ContractError(f"{label}.cwd must be a non-empty relative path string")
+                cwd_expanded = os.path.expanduser(entry["cwd"].strip()).replace("\\", "/")
+                cwd_norm = os.path.normpath(cwd_expanded).replace("\\", "/")
+                if cwd_expanded.startswith("/") or cwd_norm == ".." or cwd_norm.startswith("../") \
+                        or cwd_norm.startswith("~"):
+                    raise ContractError(f"{label}.cwd must be relative inside the contract directory")
+                item["cwd"] = cwd_norm
         elif kind == "mcp_bridge":
             allowed_keys = {"kind", "id", "source_ref", "input_file", "expected_sha256", "max_output_bytes"}
             if set(entry) - allowed_keys:
@@ -764,6 +796,32 @@ def _decode_source_bytes(raw, label, max_bytes, require_nonempty=False):
     if contains_environment_secret(text):
         raise ContractError(f"{label} contains environment secret values; refusing to persist source")
     return text
+
+
+def original_contract_base_dir(state, fallback_dir):
+    path = (state or {}).get("contract_path")
+    if isinstance(path, str) and path and os.path.isabs(path):
+        return os.path.dirname(os.path.realpath(path))
+    return fallback_dir
+
+
+def legacy_spec_records(legacy_specs):
+    return [{"source_id": f"spec-path-{index}", "adapter_kind": "legacy_spec_paths",
+             "source_ref": item["path"], "verbatim_path": item["path"],
+             "content_sha256": item["sha256"],
+             "byte_size": len(item["content"].encode("utf-8")), "retrieved_at": utcnow()}
+            for index, item in enumerate(legacy_specs or [])]
+
+
+def allowed_initial_state_names(contract):
+    names = {"run.lock", "executor.lock"}
+    for entry in (contract or {}).get("sources") or []:
+        if entry.get("kind") == "mcp_bridge":
+            raw_in = os.path.expanduser(entry.get("input_file") or "")
+            norm = os.path.normpath(raw_in)
+            if raw_in and not os.path.isabs(raw_in) and norm != ".." and not norm.startswith(".." + os.sep):
+                names.add(norm.split(os.sep)[0])
+    return names
 
 
 def ingest_sources(sources, base_dir, state_dir, authorized_actions, timeout_fn=None):
@@ -817,7 +875,13 @@ def ingest_sources(sources, base_dir, state_dir, authorized_actions, timeout_fn=
             timeout = entry["timeout_seconds"]
             if timeout_fn is not None:
                 timeout = min(timeout, timeout_fn())
-            result = run_process(entry["command"], base_dir or os.getcwd(), stdout_path, stderr_path,
+            base_real = os.path.realpath(base_dir or os.getcwd())
+            work_cwd = os.path.realpath(os.path.join(base_real, entry.get("cwd") or ""))
+            if not os.path.isdir(work_cwd):
+                raise ContractError(f"command source {sid} cwd is not a directory: {entry.get('cwd')}")
+            if entry.get("cwd"):
+                ensure_inside(work_cwd, base_real, "command source cwd")
+            result = run_process(entry["command"], work_cwd, stdout_path, stderr_path,
                                  timeout, lock_fd=None, home=None, raw_output=True)
             if result.get("exit_code") != 0 or result.get("timed_out") or result.get("output_truncated"):
                 raise ContractError(f"command source {sid} failed: exit={result.get('exit_code')} "
@@ -826,7 +890,7 @@ def ingest_sources(sources, base_dir, state_dir, authorized_actions, timeout_fn=
                 raw = stream.read(entry["max_output_bytes"] + 1)
             text = _decode_source_bytes(raw, f"command source {sid}", entry["max_output_bytes"], require_nonempty=True)
             snapshot_path = os.path.join(adapter_dir, f"{sid}.txt")
-            secure_write(snapshot_path, text)
+            atomic_write(snapshot_path, text)
             os.chmod(snapshot_path, 0o600)
             digest = hashlib.sha256(raw).hexdigest()
             spec_sources.append({"path": snapshot_path, "sha256": digest, "content": text})
@@ -835,22 +899,28 @@ def ingest_sources(sources, base_dir, state_dir, authorized_actions, timeout_fn=
                             "verbatim_path": snapshot_path, "content_sha256": digest,
                             "byte_size": len(raw), "retrieved_at": now})
         elif kind == "mcp_bridge":
-            candidate = _resolve_adapter_path(entry["input_file"], base_dir)
+            expanded_in = os.path.expanduser(entry["input_file"])
+            candidate = expanded_in if os.path.isabs(expanded_in) else os.path.join(state_dir, expanded_in)
             if os.path.islink(candidate):
                 raise ContractError(f"mcp_bridge input_file must not be a symlink: {entry['input_file']}")
-            if not os.path.isfile(candidate):
+            absolute_in = os.path.realpath(os.path.abspath(candidate))
+            if not os.path.isabs(expanded_in):
+                ensure_inside(absolute_in, os.path.realpath(os.path.abspath(state_dir)), "mcp_bridge input_file")
+            if secret_file_path(absolute_in) or secret_file_path(entry["input_file"]):
+                raise ContractError(f"mcp_bridge input_file is a secret path: {entry['input_file']}")
+            if not os.path.isfile(absolute_in):
                 raise ContractError(f"mcp_bridge input_file is missing: {entry['input_file']}")
-            size = os.path.getsize(candidate)
+            size = os.path.getsize(absolute_in)
             if size > entry["max_output_bytes"]:
                 raise ContractError(f"mcp_bridge input exceeds max_output_bytes for {sid}")
-            with open(candidate, "rb") as stream:
+            with open(absolute_in, "rb") as stream:
                 raw = stream.read(entry["max_output_bytes"] + 1)
             if entry.get("expected_sha256") and hashlib.sha256(raw).hexdigest() != entry["expected_sha256"]:
                 raise ContractError(f"mcp_bridge expected_sha256 mismatch for source {sid}")
             text = _decode_source_bytes(raw, f"mcp_bridge source {sid}", entry["max_output_bytes"],
                                         require_nonempty=True)
             snapshot_path = os.path.join(adapter_dir, f"{sid}.txt")
-            secure_write(snapshot_path, text)
+            atomic_write(snapshot_path, text)
             os.chmod(snapshot_path, 0o600)
             digest = hashlib.sha256(raw).hexdigest()
             spec_sources.append({"path": snapshot_path, "sha256": digest, "content": text})
@@ -881,12 +951,16 @@ def validate_workspace_config(raw, check_ids=None):
     allowed_keys = {"dead_repo_names", "excluded_repo_paths", "required_coverage_repos",
                     "required_coverage_spec_items", "rule_files", "branch_required_template",
                     "default_base_branch", "max_discovery_protocol_retries", "spec_gap_policy",
-                    "repo_scan_depth", "wave_gate_checks"}
+                    "repo_scan_depth", "max_scan_depth", "exclude_dirs", "excluded_repos",
+                    "source_max_bytes", "wave_gate_checks"}
     unknown = set(raw) - allowed_keys
     if unknown:
         raise ContractError(f"workspace_config has unsupported keys: {sorted(unknown)}")
+    if "max_scan_depth" in raw and "repo_scan_depth" in raw \
+            and raw["max_scan_depth"] != raw["repo_scan_depth"]:
+        raise ContractError("workspace_config.max_scan_depth and repo_scan_depth must match when both set")
     normalized = {}
-    for key in ("dead_repo_names", "excluded_repo_paths", "required_coverage_repos"):
+    for key in ("dead_repo_names", "excluded_repo_paths", "excluded_repos", "exclude_dirs", "required_coverage_repos"):
         items = raw.get(key, [])
         if not isinstance(items, list):
             raise ContractError(f"workspace_config.{key} must be an array")
@@ -896,6 +970,9 @@ def validate_workspace_config(raw, check_ids=None):
             if cleaned not in cleaned_list:
                 cleaned_list.append(cleaned)
         normalized[key] = cleaned_list
+    if "source_max_bytes" in raw:
+        normalized["source_max_bytes"] = _positive_bounded_int(
+            raw["source_max_bytes"], "workspace_config.source_max_bytes", 1, SOURCE_COMMAND_MAX_BYTES)
     for key in ("required_coverage_spec_items",):
         items = raw.get(key, [])
         if not isinstance(items, list) or any(not isinstance(i, str) or not i.strip() for i in items):
@@ -924,8 +1001,10 @@ def validate_workspace_config(raw, check_ids=None):
     if policy not in ("proceed", "require_assumptions"):
         raise ContractError("workspace_config.spec_gap_policy must be proceed or require_assumptions")
     normalized["spec_gap_policy"] = policy
-    normalized["repo_scan_depth"] = _positive_bounded_int(raw.get("repo_scan_depth", 1),
-                                                         "workspace_config.repo_scan_depth", 1, 2)
+    depth = _positive_bounded_int(raw.get("max_scan_depth", raw.get("repo_scan_depth", 3)),
+                                  "workspace_config.max_scan_depth", 1, 8)
+    normalized["repo_scan_depth"] = depth
+    normalized["max_scan_depth"] = depth
     wave_checks = raw.get("wave_gate_checks", [])
     if not isinstance(wave_checks, list) or any(not isinstance(c, str) or not c for c in wave_checks):
         raise ContractError("workspace_config.wave_gate_checks must be an array of check ids")
@@ -1093,12 +1172,14 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
                                      or any(not isinstance(path, str) or not path.strip()
                                             for path in contract["spec_paths"])):
         raise ContractError("spec_paths must be an array of non-empty strings")
-    if "sources" in contract:
-        contract["sources"] = validate_sources(contract["sources"], base_dir)
     if is_workspace:
         contract["workspace_config"] = validate_workspace_config(contract.get("workspace_config", {}), ids)
     elif "workspace_config" in contract:
         raise ContractError("workspace_config is supported only with workspace_root")
+    if "sources" in contract:
+        contract["sources"] = validate_sources(
+            contract["sources"], base_dir,
+            default_source_max_bytes=(contract.get("workspace_config") or {}).get("source_max_bytes"))
     if "tags" in contract and (not isinstance(contract["tags"], list) or len(contract["tags"]) > 8
                                or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 40
                                       for tag in contract["tags"])):
@@ -1324,7 +1405,7 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
     calls += [("check", check["id"], check) for check in checks]
     for kind, name, spec in calls:
         action = role_action(kind, name, spec) if kind != "check" else canonical_check_action(spec)
-        required = kind != "check" or spec.get("external_call", True)
+        required = kind != "check" or spec.get("external_call", True) or bool(spec.get("env"))
         if required and action not in authorizations:
             raise ContractError(f"external call is not explicitly authorized; add exact action: {action}")
         if kind != "check" and not offline_fake_enabled():
@@ -2025,6 +2106,8 @@ def snapshot_tree(root, skip_dirs=None, skip_files=None):
                 result[relative] = {"type": "dirlink", "target": os.readlink(absolute)}
                 dirs.remove(name)
         for name in sorted(files):
+            if not relative_dir and name == ".git":
+                continue
             check_deadline()
             relative = f"{relative_dir}/{name}" if relative_dir else name
             if relative in skip_file_set and not secret_file_path(relative):
@@ -2185,9 +2268,6 @@ def clean_environment(home=None, extra_env=None):
             if (key.startswith("FAKE_") or key.startswith("FIXTURE_")) and not SECRET_KEY.search(key):
                 environment[key] = value
         environment["SUPERVISED_DELIVERY_OFFLINE_FAKE"] = "1"
-    if extra_env:
-        for key, value in extra_env.items():
-            environment[key] = value
     if home is not None:
         environment["HOME"] = home
         environment["CODEX_HOME"] = home
@@ -2200,6 +2280,9 @@ def clean_environment(home=None, extra_env=None):
     environment["GIT_CONFIG_GLOBAL"] = os.devnull
     environment["GIT_CONFIG_SYSTEM"] = os.devnull
     environment["GIT_OPTIONAL_LOCKS"] = "0"
+    if extra_env:
+        for key, value in extra_env.items():
+            environment[key] = value
     return environment
 
 
@@ -2269,7 +2352,20 @@ def git_state(repository):
         path = git_path(repository, name)
         state[name + "_sha256"] = sha256_file(path) if os.path.isfile(path) else None
     git_directory = os.path.join(repository, ".git")
-    metadata = {".": path_record(git_directory), **snapshot_tree(git_directory)}
+    if os.path.isfile(git_directory) and not os.path.islink(git_directory):
+        wt_git_dir = os.path.realpath(os.path.dirname(git_path(repository, "HEAD")))
+        common_raw = git_output(repository, ["rev-parse", "--git-common-dir"]).strip()
+        common_dir = common_raw if os.path.isabs(common_raw) else os.path.join(repository, common_raw)
+        common_dir = os.path.realpath(common_dir)
+        metadata = {".": path_record(wt_git_dir), **snapshot_tree(wt_git_dir),
+                    "gitfile": path_record(git_directory)}
+        for inner, rec in snapshot_tree(common_dir).items():
+            if inner == "objects" or inner.startswith("objects/") \
+                    or inner == "worktrees" or inner.startswith("worktrees/"):
+                continue
+            metadata["common/" + inner if inner != "." else "common"] = rec
+    else:
+        metadata = {".": path_record(git_directory), **snapshot_tree(git_directory)}
     state["metadata_sha256"] = hashlib.sha256(json_text(metadata).encode("utf-8")).hexdigest()
     return state
 
@@ -4192,14 +4288,19 @@ class Delivery:
         WALL_DEADLINE = time.monotonic() + requested_wall
         resolved_state_dir = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
         floor = None if not os.path.exists(os.path.join(resolved_state_dir, "state.json")) else False
-        self.contract = validate_contract(source, os.path.dirname(self.contract_path),
-                                          enforce_reviewer_floor=floor)
+        contract_base_dir = os.path.dirname(self.contract_path)
+        saved_state_file = os.path.join(resolved_state_dir, "state.json")
+        if os.path.isfile(saved_state_file):
+            saved_orig = load_json(saved_state_file).get("contract_path")
+            if isinstance(saved_orig, str) and os.path.isabs(saved_orig):
+                contract_base_dir = os.path.dirname(os.path.realpath(saved_orig))
+        self.contract = validate_contract(source, contract_base_dir, enforce_reviewer_floor=floor)
         self.source_repository = self.contract["repository"]
         self.state_dir = resolved_state_dir
         if same_or_inside(self.state_dir, self.source_repository):
             raise ContractError("state directory must be outside the target repository")
         if os.path.isdir(self.state_dir) and not os.path.exists(os.path.join(self.state_dir, "state.json")):
-            existing = set(os.listdir(self.state_dir)) - {"run.lock", "executor.lock"}
+            existing = set(os.listdir(self.state_dir)) - allowed_initial_state_names(self.contract)
             if existing:
                 raise ContractError("a new run needs an empty dedicated state directory")
         os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
@@ -4475,6 +4576,16 @@ class Delivery:
 
     def finish_initialization(self):
         saved_contract = os.path.join(self.state_dir, "contract.json")
+        if not self.state.get("legacy_sources_ingested"):
+            base_dir = original_contract_base_dir(self.state, os.path.dirname(self.contract_path))
+            adapter_specs, adapter_records = ingest_sources(
+                self.contract.get("sources") or [], base_dir, self.state_dir,
+                self.contract["authorized_external_actions"], timeout_fn=self.remaining_seconds)
+            legacy_specs = self.state.get("spec_sources") or []
+            self.state["spec_sources"] = legacy_specs + adapter_specs
+            self.state["spec_source_records"] = legacy_spec_records(legacy_specs) + adapter_records
+            self.state["legacy_sources_ingested"] = True
+            self.save()
         contract_matches = False
         if os.path.exists(saved_contract):
             with open(saved_contract, "rb") as stream:
@@ -4573,7 +4684,7 @@ class Delivery:
                 if policy_name not in self.state["policies"]:
                     self.state["policies"][policy_name] = legacy_value
                     backfilled = True
-            for state_key, default_value in (("spec_sources", []), ("lessons_snapshot", []),
+            for state_key, default_value in (("spec_sources", []), ("spec_source_records", []), ("lessons_snapshot", []),
                                              ("contract_matrix", []),
                                              ("stack_tag", detect_stack_tag(self.source_repository)),
                                              ("reviewer_specs", reviewer_identity_specs(self.contract["reviewers"]))):
@@ -6809,10 +6920,16 @@ class Delivery:
             sources.append(record)
         return sources
 
+    def _last_evidence_attempt(self, checkpoint):
+        for item in reversed(checkpoint.get("attempts") or []):
+            if item.get("evidence") and item.get("evidence_sha256"):
+                return item
+        return None
+
     def repair_review_context(self, checkpoint, evidence):
-        if not checkpoint["attempts"]:
+        previous_attempt = self._last_evidence_attempt(checkpoint)
+        if previous_attempt is None:
             return None
-        previous_attempt = checkpoint["attempts"][-1]
         previous_path = os.path.join(self.state_dir, previous_attempt["evidence"])
         if optional_sha256_file(previous_path) != previous_attempt["evidence_sha256"]:
             raise DeliveryError("previous attempt evidence changed before repair review")
@@ -7608,6 +7725,8 @@ class Delivery:
                 "--ignore-user-config", "--ignore-rules", "--strict-config", "--color", "never",
                 "--sandbox", "read-only", "-C", self.repository,
             ]
+            if not os.path.exists(os.path.join(self.repository, ".git")):
+                command.append("--skip-git-repo-check")
             if mode == "one_shot":
                 command += ["--disable", "shell_tool", "--output-schema", schema_path]
             command += ["--json", "--output-last-message", output_path, "-"]
@@ -8355,6 +8474,9 @@ class Delivery:
                             self.state["pending_owner_action"] = {
                                 "kind": "budget_amendment", "budget": exc.budget_key,
                                 "used": exc.used, "required": exc.required}
+                        elif isinstance(exc, ScopeOwnerStop):
+                            self.save()
+                            raise
                         else:
                             self.state["status"] = "interrupted" if isinstance(exc, Interrupted) else "failed"
                         self.event("interrupted" if isinstance(exc, Interrupted) else "failed", reason=str(exc))
@@ -8372,18 +8494,15 @@ class Delivery:
 
 
 def light_git_state(repo_path):
-    git_dir = os.path.join(repo_path, ".git")
-    git_real = os.path.realpath(git_dir)
-
     def file_hash(p):
         return sha256_file(p) if os.path.isfile(p) else None
 
     return {
         "branch": repo_branch_name(repo_path),
         "head_sha": repo_head_commit(repo_path),
-        "index_sha256": file_hash(os.path.join(git_real, "index")),
-        "config_sha256": file_hash(os.path.join(git_real, "config")),
-        "packed_refs_sha256": file_hash(os.path.join(git_real, "packed-refs")),
+        "index_sha256": file_hash(git_path(repo_path, "index")),
+        "config_sha256": file_hash(git_path(repo_path, "config")),
+        "packed_refs_sha256": file_hash(git_path(repo_path, "packed-refs")),
     }
 
 
@@ -8414,8 +8533,16 @@ def excluded_repo_rel(rel, workspace_config):
     dead = set(workspace_config.get("dead_repo_names") or [])
     if rel in dead or first in dead:
         return True
-    for item in workspace_config.get("excluded_repo_paths") or []:
-        if rel == item or rel.startswith(item + "/"):
+    for item in list(workspace_config.get("excluded_repo_paths") or []) \
+            + list(workspace_config.get("excluded_repos") or []):
+        if rel == item or rel.startswith(item + "/") or first == item:
+            return True
+    return False
+
+
+def excluded_dir_rel(rel, name, workspace_config):
+    for item in workspace_config.get("exclude_dirs") or []:
+        if name == item or rel == item or rel.startswith(item + "/"):
             return True
     return False
 
@@ -8426,17 +8553,14 @@ def scan_workspace_inventory(workspace_root, max_depth=1, workspace_config=None)
 
     def consider_dir(abs_path, rel):
         git_dir = os.path.join(abs_path, ".git")
-        if not os.path.isdir(git_dir) or os.path.islink(git_dir):
+        if os.path.islink(git_dir) or not (os.path.isdir(git_dir) or os.path.isfile(git_dir)):
             return False
-        worktree = local_process(["git", "-C", abs_path, "config", "--local", "--get", "core.worktree"], check=False)
-        if worktree.returncode != 1:
-            return True
         top = local_process(["git", "-C", abs_path, "rev-parse", "--show-toplevel"], check=False)
         if top.returncode != 0:
-            return True
+            return False
         resolved_top = os.path.realpath(top.stdout.decode("utf-8", "surrogateescape").strip())
         if resolved_top != os.path.realpath(abs_path):
-            return True
+            return False
         if rel not in found:
             found[rel] = {
                 "path": rel, "repo_id": rel, "branch": repo_branch_name(abs_path),
@@ -8445,20 +8569,22 @@ def scan_workspace_inventory(workspace_root, max_depth=1, workspace_config=None)
             }
         return True
 
+    frontier = []
     with os.scandir(workspace_root) as entries:
-        level_one = sorted((e for e in entries if not e.name.startswith(".")),
-                           key=lambda e: e.name)
-    dirs_level_one = []
+        level_one = sorted((e for e in entries if not e.name.startswith(".")), key=lambda e: e.name)
     for entry in level_one:
-        if not entry.is_dir(follow_symlinks=False):
+        if not entry.is_dir(follow_symlinks=False) or excluded_dir_rel(rel=entry.name, name=entry.name, workspace_config=workspace_config):
             continue
         abs_p = os.path.join(workspace_root, entry.name)
         rel = entry.name
         is_repo = consider_dir(abs_p, rel)
         if not is_repo:
-            dirs_level_one.append((abs_p, rel))
-    if max_depth >= 2:
-        for abs_p, rel in dirs_level_one:
+            frontier.append((abs_p, rel))
+
+    depth = 1
+    while frontier and depth < max_depth:
+        next_frontier = []
+        for abs_p, rel in frontier:
             if excluded_repo_rel(rel, workspace_config):
                 continue
             try:
@@ -8467,8 +8593,16 @@ def scan_workspace_inventory(workspace_root, max_depth=1, workspace_config=None)
             except OSError:
                 continue
             for child in children:
+                child_rel = rel + "/" + child.name
+                if excluded_dir_rel(child_rel, child.name, workspace_config):
+                    continue
                 if child.is_dir(follow_symlinks=False):
-                    consider_dir(os.path.join(abs_p, child.name), rel + "/" + child.name)
+                    child_abs = os.path.join(abs_p, child.name)
+                    is_repo = consider_dir(child_abs, child_rel)
+                    if not is_repo and depth + 1 < max_depth:
+                        next_frontier.append((child_abs, child_rel))
+        frontier = next_frontier
+        depth += 1
     return [found[key] for key in sorted(found)]
 
 
@@ -8531,7 +8665,7 @@ def validate_allowed_write_patterns(patterns, label):
     return normalized
 
 
-def verify_evidence_item(item, workspace_root, inventory, default_repo_rel, label="evidence"):
+def verify_evidence_item(item, workspace_root, inventory, default_repo_rel, label="evidence", workspace_config=None):
     if not isinstance(item, dict) or set(item) - {"path", "line", "symbol", "repo"}:
         raise ContractError(f"{label} must be an object with path and optional line, symbol, repo")
     if not isinstance(item.get("path"), str) or not item["path"].strip():
@@ -8539,9 +8673,14 @@ def verify_evidence_item(item, workspace_root, inventory, default_repo_rel, labe
     target_rel = resolve_repo_name(item["repo"], inventory) if "repo" in item else default_repo_rel
     if target_rel is None:
         raise ContractError(f"{label}.repo does not resolve to an inventoried repository: {item.get('repo')!r}")
+    target_entry = next((e for e in inventory if e["path"] == target_rel), None)
+    if (target_entry and target_entry.get("excluded")) \
+            or (workspace_config is not None and excluded_repo_rel(target_rel, workspace_config)):
+        raise ContractError(f"{label}.repo is an excluded repository: {target_rel}")
     repo_abs = os.path.realpath(os.path.join(workspace_root, target_rel))
-    raw_path = item["path"].strip().replace("\\", "/").lstrip("./") if item["path"].strip().startswith("./") \
-        else item["path"].strip().replace("\\", "/")
+    raw_path = item["path"].strip().replace("\\", "/")
+    while raw_path.startswith("./"):
+        raw_path = raw_path[2:]
     if raw_path.startswith(target_rel + "/"):
         candidates = [os.path.join(workspace_root, raw_path)]
     else:
@@ -8639,11 +8778,17 @@ def normalize_spec_item_coverage(raw_items, required_items, inventory, label="sp
 def validate_impact_map(document, workspace_root, inventory, workspace_config, check_ids):
     if not isinstance(document, dict):
         raise ContractError("discovery impact map must be a JSON object")
-    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix"}
+    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks"}
     if set(document) - allowed_top:
         raise ContractError(f"impact map has unsupported keys: {sorted(set(document) - allowed_top)}")
-    if not isinstance(document.get("summary"), str) or not document["summary"].strip():
-        raise ContractError("impact map summary must be a non-empty string")
+    summary_raw = document.get("summary")
+    if summary_raw is not None and (not isinstance(summary_raw, str) or not summary_raw.strip()):
+        raise ContractError("impact map summary must be a non-empty string when present")
+    summary_text = summary_raw.strip() if isinstance(summary_raw, str) else ""
+    top_checks = document.get("checks")
+    if top_checks is not None and (not isinstance(top_checks, list) or not top_checks
+                                   or any(not isinstance(c, str) or c not in check_ids for c in top_checks)):
+        raise ContractError("impact map top-level checks must be a non-empty list of declared check IDs")
     raw_rows = document.get("repos")
     if not isinstance(raw_rows, list):
         raise ContractError("impact map repos must be an array")
@@ -8686,7 +8831,7 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
         if not isinstance(raw_ev, list) or not raw_ev:
             raise ContractError(f"evidence must be a non-empty array for {rel}")
         evidence = [verify_evidence_item(ev, workspace_root, inventory, rel,
-                                         label=f"evidence[{rel}]") for ev in raw_ev]
+                                         label=f"evidence[{rel}]", workspace_config=workspace_config) for ev in raw_ev]
         if disposition == "not_required":
             item = {"repo": rel, "disposition": "not_required", "reason": reason.strip(), "evidence": evidence}
             if isinstance(row.get("no_changes_reason"), str) and row["no_changes_reason"].strip():
@@ -8696,16 +8841,16 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
         if excluded_repo_rel(rel, workspace_config) \
                 or next(e for e in inventory if e["path"] == rel).get("excluded"):
             raise ContractError(f"excluded/dead repository cannot be marked change: {rel}")
-        if not any(ev["repo"] == rel and ("line" in ev or "symbol" in ev) for ev in evidence):
-            raise ContractError(f"change row needs >=1 verified evidence with line or symbol inside {rel}: {rel}")
         patterns = validate_allowed_write_patterns(row.get("allowed_writes"), f"allowed_writes[{rel}]")
         branch = row.get("expected_branch")
-        if not isinstance(branch, str) or not branch.strip():
-            raise ContractError(f"change row expected_branch must be a non-empty string for {rel}")
+        if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+            raise ContractError(f"change row expected_branch must be a non-empty string when set for {rel}")
         base_branch = row.get("base_branch") or workspace_config.get("default_base_branch")
         if base_branch is not None and (not isinstance(base_branch, str) or not base_branch.strip()):
             raise ContractError(f"base_branch must be non-empty for {rel}")
         row_checks = row.get("checks")
+        if row_checks is None:
+            row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
         if not isinstance(row_checks, list) or not row_checks \
                 or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
             raise ContractError(f"change row checks must be non-empty declared check IDs for {rel}")
@@ -8720,7 +8865,7 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
             if dep_rel not in resolved_deps:
                 resolved_deps.append(dep_rel)
         norm = {"repo": rel, "disposition": "change", "reason": reason.strip(), "evidence": evidence,
-                "allowed_writes": patterns, "expected_branch": branch.strip(),
+                "allowed_writes": patterns, "expected_branch": branch.strip() if branch else None,
                 "checks": sorted(set(row_checks)), "depends_on": sorted(resolved_deps)}
         if base_branch:
             norm["base_branch"] = base_branch.strip()
@@ -8731,6 +8876,8 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
                     raise ContractError(f"{optional_key} must be a non-empty string when present for {rel}")
                 if optional_key == "commit_title" and ("\n" in value or "\r" in value):
                     raise ContractError(f"commit_title must be single-line for {rel}")
+                if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
+                    raise ContractError(f"commit_title must be an English ASCII string for {rel}")
                 norm[optional_key] = value.strip()
         if "spec_items" in row:
             if not isinstance(row["spec_items"], list) or any(not isinstance(s, str) or not s.strip()
@@ -8738,6 +8885,13 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
                 raise ContractError(f"spec_items must be non-empty strings for {rel}")
             norm["spec_items"] = list(dict.fromkeys(s.strip() for s in row["spec_items"]))
         normalized_rows.append(norm)
+
+    map_row_repos = {r["repo"] for r in normalized_rows}
+    for row in normalized_rows:
+        if row["disposition"] == "change":
+            missing_deps = sorted(d for d in (row.get("depends_on") or []) if d not in map_row_repos)
+            if missing_deps:
+                raise ContractError(f"depends_on targets missing from impact map rows for {row['repo']}: {missing_deps}")
 
     required_coverage = []
     for entry in workspace_config.get("required_coverage_repos") or []:
@@ -8762,7 +8916,7 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
         if not isinstance(mrow, dict) or not set(CONTRACT_MATRIX_ROW_KEYS) <= set(mrow) \
                 or not isinstance(mrow.get("id"), str) or not mrow["id"]:
             raise ContractError("each contract_matrix row needs all CONTRACT_MATRIX_ROW_KEYS and non-empty id")
-    return {"summary": document["summary"].strip(),
+    return {"summary": summary_text or f"Impact map covering {len(normalized_rows)} repositories",
             "repos": sorted(normalized_rows, key=lambda r: r["repo"]),
             "spec_gaps": gaps, "spec_item_coverage": spec_items, "contract_matrix": matrix_rows}
 
@@ -8847,9 +9001,15 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
         delta_rels.append(rel)
         prior = merged.get(rel, {})
         branch = raw.get("expected_branch", prior.get("expected_branch"))
-        if not isinstance(branch, str) or not branch.strip():
+        if branch is None:
+            inv_branch = next((e.get("branch") or "" for e in inventory if e["path"] == rel), "")
+            inv_clean = inv_branch.strip()
+            branch_norm = inv_clean if inv_clean and inv_clean != "HEAD" else None
+        elif not isinstance(branch, str) or not branch.strip():
             raise ContractError(f"expected_branch must be a non-empty string for {rel}")
-        base_branch = raw.get("base_branch", prior.get("base_branch") or workspace_config.get("default_base_branch"))
+        else:
+            branch_norm = None if branch.strip() == "HEAD" else branch.strip()
+        base_branch = raw.get("base_branch", prior.get("base_branch") or workspace_config.get("default_base_branch") or "main")
         if not isinstance(base_branch, str) or not base_branch.strip():
             raise ContractError(f"base_branch must be a non-empty string for {rel}")
         patterns = raw.get("allowed_writes", prior.get("allowed_writes"))
@@ -8871,7 +9031,7 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                 raise ContractError(f"depends_on repo not inventoried for {rel}: {dep!r}")
             if dep_rel not in deps:
                 deps.append(dep_rel)
-        entry = {"repo": rel, "expected_branch": branch.strip(), "base_branch": base_branch.strip(),
+        entry = {"repo": rel, "expected_branch": branch_norm, "base_branch": base_branch.strip(),
                  "allowed_writes": merged_patterns, "checks": merged_checks, "depends_on": deps}
         for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
             value = raw.get(optional_key, prior.get(optional_key))
@@ -8880,6 +9040,8 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                     raise ContractError(f"{optional_key} must be non-empty string for {rel}")
                 if optional_key == "commit_title" and ("\n" in value or "\r" in value):
                     raise ContractError(f"commit_title must be single-line for {rel}")
+                if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
+                    raise ContractError(f"commit_title must be an English ASCII string for {rel}")
                 entry[optional_key] = value.strip()
         if "spec_items" in raw or "spec_items" in prior:
             sitems = raw.get("spec_items", prior.get("spec_items") or [])
@@ -8911,6 +9073,10 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
     if spec_gap_policy not in ("proceed", "require_assumptions"):
         raise ContractError("spec_gap_policy must be proceed or require_assumptions")
     if spec_gap_policy == "require_assumptions":
+        raw_policy_assumptions = scope_doc.get("assumptions")
+        if isinstance(raw_policy_assumptions, list) \
+                and any(isinstance(item, str) for item in raw_policy_assumptions):
+            raise ContractError("spec_gap_policy=require_assumptions requires {question, answer} objects, not bare strings")
         unmatched = gaps_matched_by_assumptions(state.get("spec_gaps") or [], assumptions)
         if unmatched:
             raise ContractError(f"spec_gap_policy=require_assumptions but assumptions missing for gaps: {unmatched}")
@@ -8934,13 +9100,15 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
             if not evidence or not isinstance(evidence, list):
                 raise ContractError(f"coverage_notes evidence must be a non-empty array for {rel}")
             norm_ev = [verify_evidence_item(ev, state["workspace_root"], inventory, rel,
-                                            label=f"coverage_notes[{rel}].evidence") for ev in evidence]
+                                            label=f"coverage_notes[{rel}].evidence", workspace_config=workspace_config)
+                       for ev in evidence]
             coverage_notes[rel] = {"reason": note["reason"].strip(), "evidence": norm_ev}
 
     scope_payload = {"repos": all_repos, "spec_item_coverage": spec_items}
     rebaseline = bool(scope_doc.get("rebaseline", False))
     target_version = int(state.get("scope_version") or 0) + 1
     digest_payload = {"scope": scope_payload, "assumptions": assumptions,
+                      "coverage_notes": coverage_notes,
                       "spec_gap_policy": spec_gap_policy, "scope_version": target_version,
                       "spec_version": state.get("spec_version", 1), "rebaseline": rebaseline}
     return {"scope": scope_payload, "assumptions": assumptions, "spec_item_coverage": spec_items,
@@ -8991,7 +9159,8 @@ def find_scope_violations(baseline_snap, current_snap, patterns):
 
 
 def compute_workspace_coverage(state, workspace_root, inventory, baseline, current, repo_tree_hashes,
-                               latest_checks, required_coverage_cfg, required_spec_items_cfg):
+                               latest_checks, required_coverage_cfg, required_spec_items_cfg,
+                               required_dod_checks=None):
     scope_repos = {r["repo"]: r for r in (state.get("scope") or {}).get("repos") or []}
     universe = set(scope_repos)
     unresolved_required = []
@@ -9027,8 +9196,11 @@ def compute_workspace_coverage(state, workspace_root, inventory, baseline, curre
                     green_checks.append(cid)
             row["green_checks"] = green_checks
             row["checks"] = [{"id": cid, "exit_code": 0} for cid in green_checks]
-            missing_checks = sorted(set(scope_entry.get("checks") or []) - set(green_checks)) \
-                if scope_entry else []
+            required_for_repo = set(scope_entry.get("checks") or [])
+            for dc in required_dod_checks or []:
+                if not dc.get("repo") or resolve_repo_name(dc["repo"], inventory) == rel:
+                    required_for_repo.add(dc["id"])
+            missing_checks = sorted(required_for_repo - set(green_checks)) if scope_entry else []
             if missing_checks:
                 errors.append(f"repo {rel} has non-current-green scope checks: {missing_checks}")
         else:
@@ -9090,7 +9262,13 @@ class WorkspaceDelivery(Delivery):
         WALL_DEADLINE = time.monotonic() + requested_wall
         resolved_state_dir = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
         floor = None if not os.path.exists(os.path.join(resolved_state_dir, "state.json")) else False
-        self.contract = validate_contract(source, os.path.dirname(self.contract_path),
+        contract_base_dir = os.path.dirname(self.contract_path)
+        saved_state_file = os.path.join(resolved_state_dir, "state.json")
+        if os.path.isfile(saved_state_file):
+            saved_orig = load_json(saved_state_file).get("contract_path")
+            if isinstance(saved_orig, str) and os.path.isabs(saved_orig):
+                contract_base_dir = os.path.dirname(os.path.realpath(saved_orig))
+        self.contract = validate_contract(source, contract_base_dir,
                                           enforce_reviewer_floor=floor)
         if not self.contract.get("workspace_root"):
             raise ContractError("WorkspaceDelivery requires workspace_root contract")
@@ -9103,7 +9281,7 @@ class WorkspaceDelivery(Delivery):
         if os.path.islink(os.path.abspath(os.path.expanduser(state_dir))):
             raise ContractError("state directory must not be a symlink")
         if os.path.isdir(self.state_dir) and not os.path.exists(os.path.join(self.state_dir, "state.json")):
-            existing = set(os.listdir(self.state_dir)) - {"run.lock", "executor.lock"}
+            existing = set(os.listdir(self.state_dir)) - allowed_initial_state_names(self.contract)
             if existing:
                 raise ContractError("a new run needs an empty dedicated state directory")
         os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
@@ -9177,6 +9355,7 @@ class WorkspaceDelivery(Delivery):
                 "assumptions": copy.deepcopy(self.state.get("assumptions") or []) if self.state else [],
                 "spec_gaps": copy.deepcopy(self.state.get("spec_gaps") or []) if self.state else []}
         if kind == "reviewer":
+            base["spec_sources"] = copy.deepcopy(self.state.get("spec_sources") or []) if self.state else []
             base["review_context"] = copy.deepcopy(self.contract["review_context"])
             base["authorized_external_actions"] = []
             base["note"] = ("Work is in real repositories on owner branches under workspace_root; Git is read-only. "
@@ -9218,12 +9397,7 @@ class WorkspaceDelivery(Delivery):
             self.contract.get("sources") or [], base_dir, self.state_dir,
             self.contract["authorized_external_actions"], timeout_fn=self.remaining_seconds)
         legacy_specs = load_spec_sources(self.contract.get("spec_paths") or [], base_dir)
-        legacy_records = []
-        for index, item in enumerate(legacy_specs):
-            legacy_records.append({"source_id": f"spec-path-{index}", "adapter_kind": "legacy_spec_paths",
-                                   "source_ref": item["path"], "verbatim_path": item["path"],
-                                   "content_sha256": item["sha256"],
-                                   "byte_size": len(item["content"].encode("utf-8")), "retrieved_at": utcnow()})
+        legacy_records = legacy_spec_records(legacy_specs)
         rule_sources = ingest_rule_sources(ws_cfg["rule_files"], self.workspace_root)
         inventory = scan_workspace_inventory(self.workspace_root, ws_cfg["repo_scan_depth"], ws_cfg)
         for required in ws_cfg["required_coverage_repos"]:
@@ -9303,7 +9477,14 @@ class WorkspaceDelivery(Delivery):
             repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
             current = git_state(repo_abs)
             if current != expected_git:
+                if self.check_scope_drift_or_stop():
+                    raise ScopeOwnerStop(f"Branch or HEAD drift in repository {repo_rel}; stopping with exit 5")
                 raise DeliveryError(f"Git state changed in repository {repo_rel}: expected {expected_git}, got {current}")
+
+    def review_turn(self, reviewer, checkpoint, attempt, evidence_path, *args, **kwargs):
+        if self.check_scope_drift_or_stop():
+            raise ScopeOwnerStop("Branch or HEAD drift before reviewer turn; stopping with exit 5")
+        return super().review_turn(reviewer, checkpoint, attempt, evidence_path, *args, **kwargs)
 
     def guard_secret_file(self, label, actor):
         return None
@@ -9320,11 +9501,36 @@ class WorkspaceDelivery(Delivery):
             if secret_metadata(repo_abs, skip_dirs=ex["skip_dirs"]) != load_json(ledger_path):
                 raise DeliveryError(f"{actor} changed secret-file metadata in {repo_rel}; result is not accepted")
 
+    def _discovery_guard_files(self):
+        combined = {}
+        for entry in (self.state or {}).get("inventory") or []:
+            rel = entry["path"]
+            for inner, record in self._repo_snapshot(rel).items():
+                combined[f"{rel}/{inner}"] = record
+        repo_rels = {e["path"] for e in (self.state or {}).get("inventory") or []}
+        for item in os.scandir(self.workspace_root):
+            if item.name == ".git" or secret_file_path(item.name):
+                continue
+            if item.is_file(follow_symlinks=False):
+                combined[item.name] = {"type": "file", "mode": item.stat(follow_symlinks=False).st_mode & 0o7777,
+                                       "sha256": sha256_file(item.path)}
+            elif item.is_dir(follow_symlinks=False):
+                tree = snapshot_tree(item.path)
+                for inner, record in tree.items():
+                    if inner == ".":
+                        continue
+                    key = f"{item.name}/{inner}"
+                    if not any(key == r or key.startswith(r + "/") for r in repo_rels):
+                        combined[key] = record
+        return combined
+
     def _workspace_guard_snapshot(self, strict_all=True):
         inventory = (self.state or {}).get("inventory") or []
         status = {e["path"]: repo_status_porcelain(os.path.realpath(os.path.join(self.workspace_root, e["path"])))
                   for e in inventory}
-        return {"files": self.snapshot_for(), "status": status, "strict_all": strict_all,
+        in_discover = (self.state or {}).get("phase") == "discover"
+        return {"files": self._discovery_guard_files() if in_discover else self.snapshot_for(),
+                "status": status, "strict_all": strict_all, "guard_all": in_discover,
                 "protected_state": self.protected_state_hashes()}
 
     def guard_unchanged(self, before, actor):
@@ -9334,13 +9540,18 @@ class WorkspaceDelivery(Delivery):
             wrapper = before
         else:
             saved_path = os.path.join(self.state_dir, "read-only-before.json")
-            wrapper = load_json(saved_path) if os.path.isfile(saved_path) else {
-                "files": before, "status": {}, "strict_all": False, "protected_state": self.protected_state_hashes()}
-            wrapper["files"] = before
-        current_files = self.snapshot_for()
+            if os.path.isfile(saved_path):
+                wrapper = load_json(saved_path)
+                if "guard_all" not in wrapper:
+                    wrapper["files"] = before
+            else:
+                wrapper = {"files": before, "status": {}, "strict_all": False, "guard_all": False,
+                           "protected_state": self.protected_state_hashes()}
+        current_files = self._discovery_guard_files() if wrapper.get("guard_all") else self.snapshot_for()
         changed = changed_paths(wrapper["files"], current_files)
         if changed:
-            raise DeliveryError(f"{actor} changed files during read-only turn: " + ", ".join(changed[:20]))
+            raise DeliveryError(f"{actor} modified repository or workspace files during read-only turn: "
+                                + ", ".join(changed[:20]))
         scope_set = {r["repo"] for r in ((self.state or {}).get("scope") or {}).get("repos") or []}
         inventory = (self.state or {}).get("inventory") or []
         deltas = []
@@ -9368,8 +9579,10 @@ class WorkspaceDelivery(Delivery):
         if not (isinstance(before, dict) and {"files", "status"} <= set(before)):
             status = {e["path"]: repo_status_porcelain(os.path.realpath(os.path.join(self.workspace_root, e["path"])))
                       for e in (self.state.get("inventory") or [])}
-            before = {"files": before, "status": status, "strict_all": False,
-                      "protected_state": self.protected_state_hashes()}
+            strict_all = str(actor).startswith("reviewer")
+            files_snap = self._discovery_guard_files() if strict_all else before
+            before = {"files": files_snap, "status": status, "strict_all": strict_all,
+                      "guard_all": strict_all, "protected_state": self.protected_state_hashes()}
         self.state["read_only_turn"] = {"actor": actor, "protected_state": before.get("protected_state"),
                                         "strict_all": before.get("strict_all", True)}
         atomic_json(os.path.join(self.state_dir, "read-only-before.json"), before)
@@ -9564,13 +9777,16 @@ class WorkspaceDelivery(Delivery):
 
     def suggested_scope_from_impact(self, impact_map):
         repos = []
+        change_rels = {r["repo"] for r in impact_map["repos"] if r["disposition"] == "change"}
         for row in impact_map["repos"]:
             if row["disposition"] != "change":
                 continue
-            entry = {"repo": row["repo"], "expected_branch": row["expected_branch"],
-                     "base_branch": row.get("base_branch") or self.contract["workspace_config"].get("default_base_branch") or "",
+            entry = {"repo": row["repo"], "expected_branch": row.get("expected_branch"),
+                     "base_branch": row.get("base_branch")
+                     or self.contract["workspace_config"].get("default_base_branch") or "main",
                      "allowed_writes": row["allowed_writes"], "checks": row["checks"],
-                     "depends_on": row.get("depends_on") or [], "notes": row["reason"]}
+                     "depends_on": sorted(d for d in (row.get("depends_on") or []) if d in change_rels),
+                     "notes": row["reason"]}
             for k in ("commit_title", "instruction"):
                 if k in row:
                     entry[k] = row[k]
@@ -9590,7 +9806,18 @@ class WorkspaceDelivery(Delivery):
                                        "last_error": (correction or "discovery output invalid")[:2000]}})
                 self.save()
                 return 5
-            candidate, parse_error = self.discovery_turn(correction)
+            try:
+                candidate, parse_error = self.discovery_turn(correction)
+            except BudgetExhausted as exc:
+                if exc.budget_key != "discovery_turns":
+                    raise
+                self.state.update({"phase": "awaiting_owner", "status": "awaiting_owner",
+                                   "pending_owner_action": {
+                                       "kind": "discovery_blocked", "failures": failures + 1,
+                                       "last_error": (correction or str(exc))[:2000],
+                                       "budget": "discovery_turns"}})
+                self.save()
+                return 5
             error = parse_error
             impact_map = None
             if error is None:
@@ -9745,6 +9972,8 @@ class WorkspaceDelivery(Delivery):
         if inner_rel in (meta.get("backed_up_paths") or []) and os.path.isfile(blob_abs):
             with open(blob_abs, "rb") as stream:
                 return stream.read()
+        if inner_rel in (meta.get("pre_dirty_paths") or []):
+            raise DeliveryError(f"baseline backup missing for pre-dirty file {repo_rel}:{inner_rel}; refusing HEAD overwrite")
         repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
         return self._read_head_file_bytes(repo_abs, inner_rel)
 
@@ -9757,7 +9986,6 @@ class WorkspaceDelivery(Delivery):
         tracked = set(x for x in git_output(repo_abs, ["ls-files", "-z"]).split("\0") if x)
         dirty = set(porcelain_paths(repo_status_porcelain(repo_abs)))
         slug = self._repo_slug(repo_rel)
-        backup_total = 0
         backed_up = []
         for inner, rec in sorted(snap.items()):
             if rec.get("type") != "file" or secret_file_path(inner) or rec.get("mode", 0) is None:
@@ -9767,16 +9995,10 @@ class WorkspaceDelivery(Delivery):
             full = os.path.join(repo_abs, inner)
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
-            size = os.path.getsize(full)
-            if size > 16 * 1024 * 1024 or backup_total + size > 256 * 1024 * 1024:
-                continue
-            with open(full, "rb") as stream:
-                data = stream.read()
             blob_abs = os.path.join(self.state_dir, "baseline-blobs", slug, inner)
             os.makedirs(os.path.dirname(blob_abs), mode=0o700, exist_ok=True)
-            secure_write_bytes(blob_abs, data)
+            secure_copy_stream(full, blob_abs)
             os.chmod(blob_abs, 0o600)
-            backup_total += size
             backed_up.append(inner)
         os.makedirs(os.path.join(self.state_dir, "baselines"), mode=0o700, exist_ok=True)
         snap_rel = os.path.join("baselines", slug + ".json")
@@ -9800,29 +10022,101 @@ class WorkspaceDelivery(Delivery):
         self.state.setdefault("repo_progress", {})[repo_rel] = self.state["repo_progress"].get(repo_rel) \
             or {"status": "pending"}
 
-    def _restore_repo_baseline_paths(self, repo_rel, inner_rels, quarantine_root):
+    def _prepare_turn_isolation_guard(self, turn_repos):
+        turn_set = set(turn_repos or [])
+        pre_snaps = {}
+        backups = {}
+        guard_root = os.path.join(self.state_dir, "turn-isolation-backups",
+                                  time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6])
+        for entry in (self.state.get("scope") or {}).get("repos") or []:
+            repo_rel = entry["repo"]
+            if repo_rel in turn_set:
+                continue
+            snap = self._repo_snapshot(repo_rel)
+            pre_snaps[repo_rel] = snap
+            base_snap = self._baseline_snapshot_for(repo_rel)
+            repo_backups = {}
+            repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
+            for inner, rec in sorted(snap.items()):
+                if rec.get("type") != "file" or base_snap.get(inner) == rec:
+                    continue
+                full = os.path.join(repo_abs, inner)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue
+                blob_abs = os.path.join(guard_root, self._repo_slug(repo_rel), inner)
+                os.makedirs(os.path.dirname(blob_abs), mode=0o700, exist_ok=True)
+                secure_copy_stream(full, blob_abs)
+                os.chmod(blob_abs, 0o600)
+                repo_backups[inner] = blob_abs
+            backups[repo_rel] = repo_backups
+        return {"turn_repos": sorted(turn_set), "pre_snaps": pre_snaps, "backups": backups}
+
+    def _prune_new_empty_dirs(self, repo_abs, keep_snap, quarantine_root, label):
+        after = snapshot_tree(repo_abs)
+        dirs = sorted((d for d, r in after.items() if r.get("type") == "dir" and d != "." and d not in keep_snap),
+                      key=lambda d: (-d.count("/"), d))
+        moved = []
+        for d in dirs:
+            full = os.path.join(repo_abs, d)
+            if not os.path.isdir(full) or os.path.islink(full):
+                continue
+            try:
+                if os.listdir(full):
+                    continue
+            except OSError:
+                continue
+            qdest = os.path.join(quarantine_root, label, d)
+            if os.path.lexists(qdest):
+                qdest = qdest + "." + uuid.uuid4().hex[:6]
+            os.makedirs(os.path.dirname(qdest), mode=0o700, exist_ok=True)
+            shutil.move(full, qdest)
+            moved.append(d)
+        return moved
+
+    def _restore_repo_baseline_paths(self, repo_rel, inner_rels, quarantine_root, byte_map=None, snap_override=None,
+                                     repo_label=None):
         repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
-        slug = self._repo_slug(repo_rel)
-        for inner in sorted(inner_rels):
+        snap_base = snap_override if snap_override is not None else self._baseline_snapshot_for(repo_rel)
+        qrepo = os.path.join(quarantine_root, repo_label or repo_rel)
+        for inner in sorted(set(inner_rels)):
             target = os.path.join(repo_abs, inner)
+            parts = inner.split("/")[:-1]
+            prefix = ""
+            for part in parts:
+                prefix = f"{prefix}/{part}" if prefix else part
+                pabs = os.path.join(repo_abs, prefix)
+                if os.path.lexists(pabs) and not os.path.isdir(pabs):
+                    qdest = os.path.join(qrepo, "parent-blockers", prefix)
+                    os.makedirs(os.path.dirname(qdest), mode=0o700, exist_ok=True)
+                    if os.path.lexists(qdest):
+                        qdest = qdest + "." + uuid.uuid4().hex[:6]
+                    shutil.move(pabs, qdest)
             parent = os.path.dirname(target)
             os.makedirs(parent, mode=0o700, exist_ok=True)
             if os.path.islink(target):
-                qdest = os.path.join(quarantine_root, repo_rel, inner + ".symlink")
+                qdest = os.path.join(qrepo, inner + ".symlink")
                 os.makedirs(os.path.dirname(qdest), mode=0o700, exist_ok=True)
                 shutil.move(target, qdest)
-            elif os.path.lexists(target) and not os.path.isfile(target):
-                qdest = os.path.join(quarantine_root, repo_rel, inner + ".dir-or-other")
+            elif os.path.lexists(target) and (not os.path.isfile(target) or os.path.isdir(target)):
+                qdest = os.path.join(qrepo, inner + ".dir-or-other")
                 os.makedirs(os.path.dirname(qdest), mode=0o700, exist_ok=True)
+                if os.path.isdir(target):
+                    qdest = os.path.join(qrepo, inner + ".replaced-dir")
+                if os.path.lexists(qdest):
+                    qdest = qdest + "." + uuid.uuid4().hex[:6]
                 shutil.move(target, qdest)
-            data = self._baseline_bytes_for(repo_rel, inner)
+            if byte_map is not None and inner in byte_map:
+                with open(byte_map[inner], "rb") as stream:
+                    data = stream.read()
+            else:
+                data = self._baseline_bytes_for(repo_rel, inner)
             if data is None:
                 raise DeliveryError(f"cannot restore baseline bytes for {repo_rel}:{inner}")
-            baseline_rec = (self._baseline_snapshot_for(repo_rel).get(inner)) or {}
+            baseline_rec = snap_base.get(inner) or {}
             secure_write_bytes(target, data)
-            os.chmod(target, baseline_rec.get("mode", 0o644) & 0o7777)
+            os.chmod(target, (baseline_rec.get("mode") or 0o644) & 0o7777)
 
-    def enforce_scope_and_quarantine(self, actor):
+    def enforce_scope_and_quarantine(self, actor, turn_guard=None):
         ordinary_reports = []
         quarantine_root = os.path.join(self.state_dir, "quarantine", time.strftime("%Y%m%dT%H%M%S"),
                                        uuid.uuid4().hex[:6])
@@ -9833,6 +10127,45 @@ class WorkspaceDelivery(Delivery):
             baseline_snap = self._baseline_snapshot_for(repo_rel)
             current_snap = snapshot_tree(repo_abs, ex["skip_dirs"], ex["skip_files"])
             current_snap.pop(".", None)
+            q_sub = f"{self._repo_slug(repo_rel)}-{uuid.uuid4().hex[:4]}"
+            qbase = os.path.join(quarantine_root, q_sub)
+            if turn_guard is not None and repo_rel not in set(turn_guard["turn_repos"]):
+                pre_snap = turn_guard["pre_snaps"].get(repo_rel, {})
+                nonturn_ordinary, nonturn_hard = find_scope_violations(pre_snap, current_snap, [])
+                if nonturn_hard:
+                    self.guard_git()
+                    self.guard_secret_files(actor)
+                    raise DeliveryError(f"{actor} touched protected Git/secret/symlink paths in non-target {repo_rel}: "
+                                        f"{nonturn_hard[:10]}")
+                if nonturn_ordinary:
+                    restore_inner = [p for p, rec in pre_snap.items()
+                                     if rec.get("type") == "file" and current_snap.get(p) != rec]
+                    new_roots = []
+                    for p in sorted((x for x in nonturn_ordinary if x not in pre_snap),
+                                    key=lambda x: (x.count("/"), x)):
+                        if not any(p == r or p.startswith(r + "/") for r in new_roots):
+                            new_roots.append(p)
+                    moved = []
+                    for p in new_roots:
+                        target = os.path.join(repo_abs, p)
+                        if os.path.lexists(target):
+                            qdest = os.path.join(qbase, "new-files", p)
+                            os.makedirs(os.path.dirname(qdest), mode=0o700, exist_ok=True)
+                            shutil.move(target, qdest)
+                            moved.append(p)
+                    self._restore_repo_baseline_paths(repo_rel, restore_inner, quarantine_root,
+                                                      byte_map=turn_guard["backups"].get(repo_rel, {}),
+                                                      snap_override=pre_snap, repo_label=f"{repo_rel}-{q_sub}")
+                    self._prune_new_empty_dirs(repo_abs, pre_snap, qbase, "empty-dirs")
+                    roots = []
+                    for p in sorted(nonturn_ordinary, key=lambda x: (x.count("/"), x)):
+                        if not any(p.startswith(r + "/") for r in roots):
+                            roots.append(p)
+                    for p in roots:
+                        ordinary_reports.append({"repo": repo_rel, "path": f"{repo_rel}/{p}",
+                                                 "cross_repo_write": True})
+                continue
+
             ordinary, hard = find_scope_violations(baseline_snap, current_snap, entry["allowed_writes"])
             if hard:
                 self.guard_git()
@@ -9840,41 +10173,44 @@ class WorkspaceDelivery(Delivery):
                 raise DeliveryError(f"{actor} violated protected Git/secret/symlink paths in {repo_rel}: {hard[:10]}")
             if not ordinary:
                 continue
-            ordinary_set = set(ordinary)
-            roots = []
-            for path in sorted(ordinary, key=lambda p: (p.count("/"), p)):
-                if any(path.startswith(r + "/") for r in roots):
-                    continue
-                roots.append(path)
-            to_restore = [p for p in roots if p in baseline_snap and baseline_snap[p].get("type") == "file"]
-            to_quarantine = []
-            for p in roots:
-                if p in to_restore:
-                    continue
-                to_quarantine.append(p)
-            for p in to_restore:
-                target = os.path.join(repo_abs, p)
-                if os.path.isdir(target) and not os.path.islink(target):
-                    qdest = os.path.join(quarantine_root, "replaced-dirs", repo_rel, p)
-                    os.makedirs(os.path.dirname(qdest), mode=0o700, exist_ok=True)
-                    shutil.move(target, qdest)
-            self._restore_repo_baseline_paths(repo_rel, to_restore, quarantine_root)
+            to_restore = sorted(p for p, rec in baseline_snap.items()
+                                if rec.get("type") == "file" and not allowed(p, entry["allowed_writes"])
+                                and current_snap.get(p) != rec)
+            new_roots = []
+            for p in sorted((x for x in ordinary if x not in baseline_snap), key=lambda x: (x.count("/"), x)):
+                if not any(p == r or p.startswith(r + "/") for r in new_roots):
+                    new_roots.append(p)
+            extra_quar = [p for p in ordinary
+                          if p in baseline_snap and baseline_snap[p].get("type") == "dir"
+                          and os.path.lexists(os.path.join(repo_abs, p))
+                          and not os.path.isdir(os.path.join(repo_abs, p))]
             moved = []
-            for p in to_quarantine:
+            for p in sorted(set(new_roots + extra_quar), key=lambda p: (p.count("/"), p)):
                 target = os.path.join(repo_abs, p)
                 if os.path.lexists(target):
                     if any(p == m or p.startswith(m + "/") for m in moved):
                         continue
-                    qdest = os.path.join(quarantine_root, repo_rel, p)
+                    qdest = os.path.join(qbase, "new-files", p)
                     os.makedirs(os.path.dirname(qdest), mode=0o700, exist_ok=True)
                     shutil.move(target, qdest)
                     moved.append(p)
+            self._restore_repo_baseline_paths(repo_rel, to_restore, quarantine_root, repo_label=f"{repo_rel}-{q_sub}")
+            for d_name, d_rec in sorted(baseline_snap.items()):
+                if d_rec.get("type") == "dir" and d_name != ".":
+                    dp_abs = os.path.join(repo_abs, d_name)
+                    if os.path.isdir(dp_abs) and not os.path.islink(dp_abs):
+                        os.chmod(dp_abs, (d_rec.get("mode") or 0o755) & 0o7777)
+            self._prune_new_empty_dirs(repo_abs, baseline_snap, qbase, "empty-dirs")
             after_snap = snapshot_tree(repo_abs, ex["skip_dirs"], ex["skip_files"])
             after_snap.pop(".", None)
             remaining, hard_after = find_scope_violations(baseline_snap, after_snap, entry["allowed_writes"])
             if remaining or hard_after:
                 raise DeliveryError(f"{actor} left unrestorable out-of-scope changes in {repo_rel}: "
                                     f"{(remaining + hard_after)[:10]}")
+            roots = []
+            for p in sorted(ordinary, key=lambda x: (x.count("/"), x)):
+                if not any(p.startswith(r + "/") for r in roots):
+                    roots.append(p)
             for p in roots:
                 ordinary_reports.append({"repo": repo_rel, "path": f"{repo_rel}/{p}"})
         if ordinary_reports:
@@ -9889,13 +10225,16 @@ class WorkspaceDelivery(Delivery):
             repo_rel = entry["repo"]
             repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
             branch = repo_branch_name(repo_abs)
-            if branch != entry["expected_branch"]:
+            expected_branch = entry.get("expected_branch")
+            branch_bad = branch in ("", "HEAD") or bool(expected_branch and branch != expected_branch)
+            if branch_bad:
                 template = self.contract["workspace_config"]["branch_required_template"]
+                shown_branch = expected_branch or branch or "non-detached"
                 branch_issues.append({"service": repo_rel, "repo": repo_rel,
-                                      "expected_branch": entry["expected_branch"], "current_branch": branch or None,
+                                      "expected_branch": shown_branch, "current_branch": branch or None,
                                       "base_branch": entry["base_branch"],
                                       "owner_line": render(template, {"service": repo_rel,
-                                                                    "expected_branch": entry["expected_branch"],
+                                                                    "expected_branch": shown_branch,
                                                                     "base_branch": entry["base_branch"]})})
                 continue
             meta = (self.state.get("repo_baselines_meta") or {}).get(repo_rel)
@@ -9904,13 +10243,13 @@ class WorkspaceDelivery(Delivery):
                 if head != meta["head_sha"]:
                     head_issues.append({"repo": repo_rel, "expected_head": meta["head_sha"], "actual_head": head})
         if branch_issues:
-            self.state.update({"status": "awaiting_owner",
+            self.state.update({"status": "awaiting_owner", "read_only_turn": None,
                                "pending_owner_action": {"kind": "branch_required", "repos": branch_issues,
                                                         "owner_line": branch_issues[0]["owner_line"]}})
             self.save()
             return True
         if head_issues:
-            self.state.update({"status": "awaiting_owner",
+            self.state.update({"status": "awaiting_owner", "read_only_turn": None,
                                "pending_owner_action": {"kind": "head_drift", "repos": head_issues}})
             self.save()
             return True
@@ -9934,19 +10273,22 @@ class WorkspaceDelivery(Delivery):
         for entry in repos:
             repo_rel = entry["repo"]
             repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
-            if not os.path.isdir(os.path.join(repo_abs, ".git")) or os.path.islink(os.path.join(repo_abs, ".git")):
-                raise DeliveryError(f"scope repo lacks a local .git directory: {repo_rel}")
+            git_marker = os.path.join(repo_abs, ".git")
+            if os.path.islink(git_marker) or not (os.path.isdir(git_marker) or os.path.isfile(git_marker)):
+                raise DeliveryError(f"scope repo lacks a local .git directory or gitfile: {repo_rel}")
             top = local_process(["git", "-C", repo_abs, "rev-parse", "--show-toplevel"], check=False)
             if top.returncode != 0 or os.path.realpath(top.stdout.decode("utf-8", "replace").strip()) != repo_abs:
                 raise DeliveryError(f"scope repo is not its own git worktree root: {repo_rel}")
             branch = repo_branch_name(repo_abs)
-            if branch != entry["expected_branch"]:
+            expected_branch = entry.get("expected_branch")
+            if branch in ("", "HEAD") or (expected_branch and branch != expected_branch):
                 template = self.contract["workspace_config"]["branch_required_template"]
+                shown_branch = expected_branch or branch or "non-detached"
                 branch_mismatches.append({"service": repo_rel, "repo": repo_rel,
-                                          "expected_branch": entry["expected_branch"], "current_branch": branch or None,
+                                          "expected_branch": shown_branch, "current_branch": branch or None,
                                           "base_branch": entry["base_branch"],
                                           "owner_line": render(template, {"service": repo_rel,
-                                                                        "expected_branch": entry["expected_branch"],
+                                                                        "expected_branch": shown_branch,
                                                                         "base_branch": entry["base_branch"]})})
         if branch_mismatches:
             self.state.update({"status": "awaiting_owner",
@@ -10008,7 +10350,8 @@ class WorkspaceDelivery(Delivery):
             wave_repos = sorted(ready)
             if not wave_repos:
                 wave_repos = sorted(targets_all)
-            self.state["correction_repos"] = None
+            remaining_corr = sorted(targets_all - set(wave_repos))
+            self.state["correction_repos"] = remaining_corr or None
             checkpoint = {"number": len(self.state["checkpoints"]) + 1,
                           "name": f"scope-fix-{len(self.state['checkpoints']) + 1}",
                           "instruction": self.state.get("pending_correction") or self.contract["task"],
@@ -10049,8 +10392,11 @@ class WorkspaceDelivery(Delivery):
             return None
 
         scope_check_union = {c for r in scope_repos for c in r["checks"]}
-        all_scope_ids = sorted(scope_check_union | {c["id"] for c in self.contract["definition_of_done"]["checks"]
-                                                    if not c.get("repo")})
+        scope_repo_set = set(scope_map)
+        applicable_dod = {c["id"] for c in self.contract["definition_of_done"]["checks"]
+                          if not c.get("repo")
+                          or resolve_repo_name(c["repo"], self.state["inventory"]) in scope_repo_set}
+        all_scope_ids = sorted(scope_check_union | applicable_dod)
         checkpoint = {"number": len(self.state["checkpoints"]) + 1, "name": "final-review",
                       "instruction": self.contract["task"], "repos": sorted(scope_map), "checks": all_scope_ids,
                       "artifacts": [], "final": True, "base_run_mode": "final", "run_mode": "final", "attempts": []}
@@ -10181,12 +10527,33 @@ class WorkspaceDelivery(Delivery):
         if lane["executor_session_id"]:
             self.state.setdefault("repo_executor_sessions", {})[lane["repo"]] = lane["executor_session_id"]
             self.state.setdefault("repo_executor_started", {})[lane["repo"]] = True
+        result["executor_failure"] = failure
+        result["executor_session_id"] = lane["executor_session_id"]
+        result["executor_log"] = lane.get("executor_log")
         atomic_json(os.path.join(directory, "process.json"), result)
         lane["executor_process_sha256"] = sha256_file(os.path.join(directory, "process.json"))
         self.complete_intent(intent, result, save=False)
         response_text = (result.get("executor_response") or {}).get("result") or ""
         requests = self.parse_scope_expansion_requests(response_text)
+        lane["scope_expansions"] = copy.deepcopy(requests)
         return lane, requests
+
+    def lane_public_from_saved_process(self, lane, result):
+        lane_obj = {k: v for k, v in lane.items() if k not in ("stdin_text", "aux_path")}
+        lane_obj.update({"status": "completed_process", "started": True})
+        for key in ("executor_stdout_sha256", "executor_stderr_sha256", "rollout_identity",
+                    "executor_failure", "executor_session_id", "last_message", "executor_log"):
+            if result.get(key) is not None or key in lane_obj:
+                lane_obj[key] = result.get(key)
+        lane_obj["executor_stdout_sha256"] = result.get("stdout_sha256") or result.get("executor_stdout_sha256")
+        lane_obj["executor_stderr_sha256"] = result.get("stderr_sha256") or result.get("executor_stderr_sha256")
+        if lane_obj.get("executor_session_id"):
+            lane_obj["session_id"] = lane_obj["executor_session_id"]
+            self.state.setdefault("repo_executor_sessions", {})[lane_obj["repo"]] = lane_obj["executor_session_id"]
+            self.state.setdefault("repo_executor_started", {})[lane_obj["repo"]] = True
+        process_path = os.path.join(self.state_dir, lane["directory"], "process.json")
+        lane_obj["executor_process_sha256"] = optional_sha256_file(process_path)
+        return lane_obj
 
     def parse_scope_expansion_requests(self, text):
         candidates = []
@@ -10206,6 +10573,9 @@ class WorkspaceDelivery(Delivery):
                         or not item["evidence_file"].strip():
                     ignored.append({"item": str(item)[:200], "reason": "missing reason or evidence_file"})
                     continue
+                if item.get("line") is None and item.get("symbol") is None:
+                    ignored.append({"item": str(item)[:200], "reason": "missing line or symbol"})
+                    continue
                 hint = item.get("repo") or item.get("repo_path_hint")
                 rel = resolve_repo_name(hint, self.state["inventory"]) if hint else None
                 if rel is None:
@@ -10213,20 +10583,26 @@ class WorkspaceDelivery(Delivery):
                     matches = [e["path"] for e in self.state["inventory"]
                                if ev_path == e["path"] or ev_path.startswith(e["path"] + "/")]
                     rel = max(matches, key=len) if matches else None
-                if rel is None or excluded_repo_rel(rel, self.contract["workspace_config"]):
+                if rel is None or excluded_repo_rel(rel, self.contract["workspace_config"]) \
+                        or next((e for e in self.state["inventory"] if e["path"] == rel), {}).get("excluded"):
                     ignored.append({"item": str(item)[:200], "reason": "repo not inventoried or excluded"})
                     continue
+                scope_map = {r["repo"]: r for r in self.state["scope"]["repos"]}
+                if rel in scope_map:
+                    ignored.append({"item": str(item)[:200], "reason": "repo already in approved scope"})
+                    continue
+                ev_ref = {"path": item["evidence_file"], "repo": rel}
+                if item.get("line") is not None:
+                    ev_ref["line"] = item["line"]
+                if item.get("symbol") is not None:
+                    ev_ref["symbol"] = item["symbol"]
                 try:
                     verified = verify_evidence_item(
-                        {"path": item["evidence_file"], "repo": rel}, self.workspace_root,
-                        self.state["inventory"], rel, label="scope_expansion.evidence_file")
+                        ev_ref, self.workspace_root,
+                        self.state["inventory"], rel, label="scope_expansion.evidence_file",
+                        workspace_config=self.contract["workspace_config"])
                 except ContractError as exc:
                     ignored.append({"item": str(item)[:200], "reason": str(exc)[:300]})
-                    continue
-                scope_map = {r["repo"]: r for r in self.state["scope"]["repos"]}
-                in_scope = scope_map.get(rel)
-                if in_scope and allowed(os.path.relpath(os.path.join(self.workspace_root, verified["path"]),
-                                                       os.path.join(self.workspace_root, rel)), in_scope["allowed_writes"]):
                     continue
                 candidate = {"repo": rel, "reason": item["reason"].strip(), "evidence": [verified]}
                 for k in ("expected_branch", "base_branch"):
@@ -10244,9 +10620,21 @@ class WorkspaceDelivery(Delivery):
         scope_map = {r["repo"]: r for r in self.state["scope"]["repos"]}
         mode = checkpoint.get("run_mode") or checkpoint.get("base_run_mode") or "wave"
         if mode == "targeted":
-            targets = self.state.get("correction_repos") or [
-                r for r in checkpoint["repos"]
-                if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
+            remaining_corr = self.state.get("correction_repos")
+            if remaining_corr:
+                targets_all = set(remaining_corr)
+                targets = []
+                for wave in topological_waves(list(scope_map.values())):
+                    ready_wave = sorted(r for r in wave if r in targets_all and all(
+                        dep not in targets_all for dep in (scope_map[r].get("depends_on") or [])))
+                    if ready_wave:
+                        targets = ready_wave
+                        break
+                if not targets:
+                    targets = sorted(targets_all)
+            else:
+                targets = [r for r in checkpoint["repos"]
+                           if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
         else:
             targets = [r for r in checkpoint["repos"]
                        if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
@@ -10284,6 +10672,14 @@ class WorkspaceDelivery(Delivery):
             active = self.new_active_attempt(checkpoint, targets, check_ids, final_stage=False)
             active["verify_repos"] = verify_repos
             correction = self.state.get("pending_correction")
+            if mode == "targeted" and checkpoint.get("base_run_mode") == "final":
+                prior_review = self._last_evidence_attempt(checkpoint)
+                base_corr = (prior_review or {}).get("correction")
+                if base_corr and correction and correction != base_corr:
+                    correction = utf8_byte_prefix(
+                        base_corr + "\n\nSub-wave check failure in current targets:\n" + correction, 32000)
+                elif base_corr and not correction:
+                    correction = base_corr
             lanes = []
             for index, repo_rel in enumerate(targets):
                 lane = self.build_executor_lane(repo_rel, checkpoint, active, index, correction)
@@ -10342,9 +10738,55 @@ class WorkspaceDelivery(Delivery):
                                start_marker=os.path.join(lane_abs, "started"),
                                home=None if cli == "pi" else executor["home"])
 
-        to_run = [i for i, lane in enumerate(lanes)
-                  if not (os.path.isfile(os.path.join(self.state_dir, lane["directory"], "process.json"))
-                          and lane.get("executor_process_sha256"))]
+        turn_guard = self.state.get("active_attempt", {}).get("turn_isolation_guard") if prepared else None
+        if turn_guard is None:
+            turn_guard = self._prepare_turn_isolation_guard(targets)
+        active["turn_isolation_guard"] = turn_guard
+        self.save()
+
+        lane_public_by_index = {}
+        expansions_by_index = {}
+        for index, lane in enumerate(lanes):
+            lane_abs = os.path.join(self.state_dir, lane["directory"])
+            process_path = os.path.join(lane_abs, "process.json")
+            if lane.get("executor_process_sha256") and os.path.isfile(process_path) \
+                    and sha256_file(process_path) == lane["executor_process_sha256"]:
+                lane_pub = {k: v for k, v in lane.items() if k not in ("stdin_text", "aux_path")}
+                lane_public_by_index[index] = lane_pub
+                if "scope_expansions" in lane_pub:
+                    expansions_by_index[index] = copy.deepcopy(lane_pub.get("scope_expansions") or [])
+                else:
+                    saved_res = load_json(process_path)
+                    resp = (saved_res.get("executor_response") or {}).get("result") or ""
+                    expansions_by_index[index] = self.parse_scope_expansion_requests(resp)
+                    lane_pub["scope_expansions"] = copy.deepcopy(expansions_by_index[index])
+            elif prepared and os.path.isfile(process_path) \
+                    and intents[index].get("status") in ("completed", "failed"):
+                result_saved = load_json(process_path)
+                lane_pub = self.lane_public_from_saved_process(lane, result_saved)
+                lane_public_by_index[index] = lane_pub
+                resp = (result_saved.get("executor_response") or {}).get("result") or ""
+                expansions_by_index[index] = self.parse_scope_expansion_requests(resp)
+                lane_pub["scope_expansions"] = copy.deepcopy(expansions_by_index[index])
+                active["lanes"][index] = lane_pub
+                self.event("workspace_lane_completion_recovered", repo=lane["repo"], index=index)
+        if lane_public_by_index:
+            self.save()
+
+        to_run = []
+        for index, lane in enumerate(lanes):
+            if index in lane_public_by_index:
+                continue
+            if prepared:
+                intent = intents[index]
+                retryable = intent.get("status") == "reconciled" \
+                    and (intent.get("reconciliation") or {}).get("decision") == "allow_retry"
+                if not retryable:
+                    raise DeliveryError(
+                        f"workspace lane executor intent {intent['intent_id']} for {lane['repo']} has unknown or closed "
+                        "outcome without a verified saved lane result; owner reconciliation is required before repeating")
+            to_run.append(index)
+
         results = [None] * len(lanes)
         if to_run:
             with FileLock(os.path.join(self.state_dir, "executor.lock")):
@@ -10352,23 +10794,19 @@ class WorkspaceDelivery(Delivery):
                     futures = {pool.submit(run_lane, i): i for i in to_run}
                     for future, index in futures.items():
                         results[index] = future.result()
+                        lane_obj, req = self.complete_workspace_lane(lanes[index], intents[index], results[index])
+                        lane_public = {k: v for k, v in lane_obj.items() if k not in ("stdin_text", "aux_path")}
+                        lane_public_by_index[index] = lane_public
+                        expansions_by_index[index] = req
+                        active["lanes"][index] = lane_public
+                        self.save()
 
-        lane_out = []
+        lane_out = [lane_public_by_index[i] for i in sorted(lane_public_by_index)]
         expansions = []
         failures = []
-        for index, lane in enumerate(lanes):
-            lane_abs = os.path.join(self.state_dir, lane["directory"])
-            process_path = os.path.join(lane_abs, "process.json")
-            if lane.get("executor_process_sha256") and os.path.isfile(process_path) \
-                    and sha256_file(process_path) == lane["executor_process_sha256"]:
-                lane_out.append(lane)
-                if lane.get("executor_failure"):
-                    failures.append(f"{lane['repo']}: {lane['executor_failure']}")
-                continue
-            lane_obj, req = self.complete_workspace_lane(lane, intents[index], results[index])
-            lane_public = {k: v for k, v in lane_obj.items() if k not in ("stdin_text", "aux_path")}
-            lane_out.append(lane_public)
-            expansions.extend(req)
+        for index in sorted(lane_public_by_index):
+            lane_public = lane_public_by_index[index]
+            expansions.extend(expansions_by_index.get(index) or [])
             if lane_public.get("executor_failure"):
                 failures.append(f"{lane_public['repo']}: {lane_public['executor_failure']}")
 
@@ -10381,7 +10819,7 @@ class WorkspaceDelivery(Delivery):
             active["executor_stdout_sha256"] = lane_out[0].get("executor_stdout_sha256")
             active["executor_stderr_sha256"] = lane_out[0].get("executor_stderr_sha256")
             active["executor_process_sha256"] = lane_out[0].get("executor_process_sha256")
-        violations = self.enforce_scope_and_quarantine("executor")
+        violations = self.enforce_scope_and_quarantine("executor", turn_guard=turn_guard)
         active["scope_violations_this_attempt"] = violations
         clean_map = self.state.setdefault("repo_clean_executor_tree", {})
         for lane in lane_out:
@@ -10410,11 +10848,11 @@ class WorkspaceDelivery(Delivery):
                 suggested_repos.append(entry)
             sug_path = os.path.join(self.state_dir, "suggested-expansion.json")
             atomic_json(sug_path, {"repos": suggested_repos, "assumptions": []})
-            self.state.update({"status": "awaiting_owner",
-                               "pending_owner_action": {
-                                   "kind": "scope_expansion", "candidates": expansions,
-                                   "suggested_scope_path": sug_path,
-                                   "scope_version": self.state.get("scope_version", 1)}})
+            exp_action = {"kind": "scope_expansion", "candidates": expansions,
+                          "suggested_scope_path": sug_path,
+                          "scope_version": self.state.get("scope_version", 1)}
+            exp_action["request_id"] = _expansion_request_id(exp_action)
+            self.state.update({"status": "awaiting_owner", "pending_owner_action": exp_action})
             self.event("scope_expansion_requested", repos=[c["repo"] for c in expansions])
             self.save()
             return 5
@@ -10470,6 +10908,8 @@ class WorkspaceDelivery(Delivery):
         check_home = os.path.join(self.state_dir, "check-home")
         os.makedirs(check_home, mode=0o700, exist_ok=True)
         for check_id in ids:
+            if self.check_scope_drift_or_stop():
+                return False
             check = selected[check_id]
             cwd = self.check_workdir(check)
             cur_hashes = self.repo_tree_hashes_map()
@@ -10606,20 +11046,28 @@ class WorkspaceDelivery(Delivery):
                 (self.state.get("check_results_latest", {}).get(cid) or {}).get("exit_code") == 0 for cid in active["check_ids"])) \
                 and not violations and not active.get("executor_failure"):
             active["evidence_tree_sha256"] = hashlib.sha256(json_text(self.snapshot_for()).encode("utf-8")).hexdigest()
-            attempt_record = {"number": active["number"], "decision": "accepted",
-                              "evidence": None, "evidence_sha256": None,
-                              "tree_sha256": active["evidence_tree_sha256"],
-                              "review_summary": [], "decision_source": "wave_checks"}
-            checkpoint["attempts"].append(attempt_record)
-            self.state["active_attempt"] = None
-            self.state["pending_correction"] = None
-            self.state["correction_repos"] = None
-            if checkpoint.get("base_run_mode") == "final" or checkpoint.get("run_mode") == "targeted":
-                checkpoint["run_mode"] = "final"
-                self.new_active_attempt(checkpoint, list(checkpoint["repos"]), checkpoint["checks"],
-                                         final_stage=True)
-                self.state["phase"] = "checks"
+            if checkpoint.get("base_run_mode") == "final":
+                remaining_corr = sorted(set(self.state.get("correction_repos") or []) - set(completed_now))
+                self.state["active_attempt"] = None
+                if remaining_corr:
+                    self.state["correction_repos"] = remaining_corr
+                    self.state["phase"] = "executor"
+                else:
+                    self.state["correction_repos"] = None
+                    self.state["pending_correction"] = None
+                    checkpoint["run_mode"] = "final"
+                    self.new_active_attempt(checkpoint, list(checkpoint["repos"]), checkpoint["checks"],
+                                             final_stage=True)
+                    self.state["phase"] = "checks"
             else:
+                attempt_record = {"number": active["number"], "decision": "accepted",
+                                  "evidence": None, "evidence_sha256": None,
+                                  "tree_sha256": active["evidence_tree_sha256"],
+                                  "review_summary": [], "decision_source": "wave_checks"}
+                checkpoint["attempts"].append(attempt_record)
+                self.state["active_attempt"] = None
+                self.state["pending_correction"] = None
+                self.state["correction_repos"] = None
                 self.state["phase"] = "plan"
             self.state["status"] = "running"
             self.save()
@@ -10627,9 +11075,27 @@ class WorkspaceDelivery(Delivery):
 
         targets = failed_targets or verify_repos or list(checkpoint["repos"])
         correction = self._check_failure_text(active)
+        if checkpoint.get("base_run_mode") == "final" and (
+                checkpoint.get("run_mode") == "targeted" or self.state.get("correction_repos")):
+            prior_corr = self.state.get("correction_repos") or list(active.get("target_repos") or targets)
+            remaining = set(prior_corr) - set(completed_now)
+            remaining.update(failed_targets or targets)
+            self.state["active_attempt"] = None
+            self.state["pending_correction"] = correction
+            self.state["correction_repos"] = sorted(remaining)
+            clean_map = self.state.get("repo_clean_executor_tree") or {}
+            for rel in (active.get("target_repos") or targets):
+                clean_map.pop(rel, None)
+            checkpoint["run_mode"] = "targeted"
+            self.state["phase"] = "executor"
+            self.state["status"] = "running"
+            self.event("workspace_subwave_checks_failed", checkpoint=checkpoint["number"],
+                       failed_targets=targets, remaining_corr=self.state["correction_repos"])
+            self.save()
+            return None
         self.reject_workspace_attempt(checkpoint, correction, "wave_checks", targets,
                                       active.get("evidence"), active.get("evidence_sha256"),
-                                      keep_mode_for_wave=True)
+                                      keep_mode_for_wave=(checkpoint.get("base_run_mode") != "final"))
         return None
 
     def _repos_for_failed_checks(self, active):
@@ -10777,7 +11243,13 @@ class WorkspaceDelivery(Delivery):
             abs_path = os.path.join(self.workspace_root, item["path"])
             current_view = self.review_text(abs_path, include_contents)
             record.update(current_view)
-            repo_rel, inner_rel = item["path"].split("/", 1) if "/" in item["path"] else ("", item["path"])
+            scope_paths = sorted((r["repo"] for r in ((self.state.get("scope") or {}).get("repos") or [])),
+                                 key=len, reverse=True)
+            matched_repo = next((rp for rp in scope_paths if item["path"].startswith(rp + "/")), None)
+            if matched_repo:
+                repo_rel, inner_rel = matched_repo, item["path"][len(matched_repo) + 1:]
+            else:
+                repo_rel, inner_rel = item["path"].split("/", 1) if "/" in item["path"] else ("", item["path"])
             base_bytes = self._baseline_bytes_for(repo_rel, inner_rel) if include_contents else None
             base_text = base_bytes.decode("utf-8", errors="replace") if base_bytes is not None else ""
             if include_contents and isinstance(current_view.get("content"), str):
@@ -10892,7 +11364,8 @@ class WorkspaceDelivery(Delivery):
             self.state, self.workspace_root, self.state["inventory"], self.baseline, current,
             repo_hashes, self.state.get("check_results_latest") or {},
             self.contract["workspace_config"]["required_coverage_repos"],
-            self.contract["workspace_config"]["required_coverage_spec_items"])
+            self.contract["workspace_config"]["required_coverage_spec_items"],
+            required_dod_checks=self.contract["definition_of_done"]["checks"])
         evidence = {
             "checkpoint": checkpoint["number"], "attempt": active["number"],
             "executor_failure": active.get("executor_failure"),
@@ -10942,7 +11415,7 @@ class WorkspaceDelivery(Delivery):
         else:
             evidence["review_bundle"] = self.write_review_bundle(evidence, active["directory"], revision)
         self.verify_review_bundle(evidence)
-        if checkpoint["attempts"] and checkpoint["attempts"][-1].get("evidence"):
+        if self._last_evidence_attempt(checkpoint) is not None:
             evidence["repair_review"] = self.repair_review_context(checkpoint, evidence)
         else:
             evidence["repair_review"] = None
@@ -10975,20 +11448,29 @@ class WorkspaceDelivery(Delivery):
             self.save()
             return None
         evidence_path = os.path.join(self.state_dir, active["evidence"])
+        if not active.get("evidence_sha256") or optional_sha256_file(evidence_path) != active["evidence_sha256"]:
+            raise DeliveryError("published workspace evidence changed before evaluation")
         evidence = load_json(evidence_path)
         self.verify_evidence_logs(evidence)
         coverage = compute_workspace_coverage(
             self.state, self.workspace_root, self.state["inventory"], self.baseline, self.snapshot_for(),
             self.repo_tree_hashes_map(), self.state.get("check_results_latest") or {},
             self.contract["workspace_config"]["required_coverage_repos"],
-            self.contract["workspace_config"]["required_coverage_spec_items"])
+            self.contract["workspace_config"]["required_coverage_spec_items"],
+            required_dod_checks=self.contract["definition_of_done"]["checks"])
         cur_hashes = self.repo_tree_hashes_map()
-        checks_ok = bool(active.get("checks")) and all(
+        done_check_ids = {r.get("id") for r in (active.get("checks") or [])}
+        checks_ok = bool(active.get("checks")) and not (set(active.get("check_ids") or []) - done_check_ids) and all(
             r.get("exit_code") == 0 and (r.get("repo_tree_hashes") or {}) == cur_hashes for r in active["checks"])
         reviewers_ok = len(active.get("reviews") or []) == len(self.contract["reviewers"]) and all(
             r.get("exit_code") == 0 and not r.get("verdict_error") and (r.get("verdict") or {}).get("verdict") == "pass"
             for r in (active.get("reviews") or []))
-        if checks_ok and reviewers_ok and not active.get("executor_failure"):
+        required_failures = active.get("required_change_failures") or []
+        deterministic_violations = evaluate_deterministic_review(
+            self.workspace_root, self.contract["deterministic_review"])
+        missing_artifacts = [a["path"] for a in (active.get("artifacts") or []) if not a.get("exists")]
+        if checks_ok and reviewers_ok and not active.get("executor_failure") \
+                and not required_failures and not deterministic_violations and not missing_artifacts:
             if not coverage["ok"]:
                 self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner",
                                    "pending_owner_action": {
@@ -11014,6 +11496,12 @@ class WorkspaceDelivery(Delivery):
                     lines.append(str(finding))
         for err in coverage["errors"]:
             lines.append("Coverage: " + err)
+        for item in required_failures:
+            lines.append("Required change failed: " + str(item))
+        for item in deterministic_violations:
+            lines.append("Deterministic review violation: " + str(item))
+        for item in missing_artifacts:
+            lines.append("Missing required artifact: " + str(item))
         if not lines:
             lines = self._check_failure_text(active).splitlines()
         correction = utf8_byte_prefix("\n".join(lines), 32000)
@@ -11061,17 +11549,20 @@ class WorkspaceDelivery(Delivery):
             if not inner_changed:
                 continue
             repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
-            default_title = self.contract["task"].splitlines()[0].strip()[:72] or "update service"
+            task_first = self.contract["task"].splitlines()[0].strip()
+            default_title = task_first[:72] if (task_first.isascii() and re.search(r"[A-Za-z]", task_first)) \
+                else "Update repository files"
             title = entry.get("commit_title") or default_title
-            if "\n" in title or "\r" in title:
-                title = "update service"
+            if "\n" in title or "\r" in title or not title.isascii():
+                title = default_title
+            shown_branch = entry.get("expected_branch") or repo_branch_name(repo_abs) or "current"
             pre_dirty_included = sorted(set(meta.get("pre_dirty_paths") or []) & set(inner_changed))
-            plan_repos.append({"repo": repo_rel, "service": repo_rel, "branch": entry["expected_branch"],
+            plan_repos.append({"repo": repo_rel, "service": repo_rel, "branch": shown_branch,
                                "from_branch": entry["base_branch"], "commit_title": title,
                                "files": inner_changed, "pre_dirty_included": pre_dirty_included})
-            handover_rows.append({"service": repo_rel, "branch": entry["expected_branch"],
+            handover_rows.append({"service": repo_rel, "branch": shown_branch,
                                   "from_branch": entry["base_branch"], "commit_title": title})
-            script_lines.append(f"# {repo_rel}: branch {entry['expected_branch']}")
+            script_lines.append(f"# {repo_rel}: branch {shown_branch}")
             script_lines.append(f"git -C {shlex.quote(repo_abs)} add -- " + " ".join(shlex.quote(p) for p in inner_changed))
             script_lines.append(f"git -C {shlex.quote(repo_abs)} commit -m {shlex.quote(title)}")
             script_lines.append("")
@@ -11255,7 +11746,8 @@ def schema2_migration_candidate(source):
 
 
 def budget_analysis(contract):
-    chain = ([("controller", "", contract["controller"], 2)] if contract.get("controller") is not None else []) + [
+    chain = ([("controller", "", contract["controller"], 2)] if contract.get("controller") is not None else []) \
+        + ([("discovery", "", contract["discovery"], 1)] if contract.get("discovery") is not None else []) + [
              ("executor", "", contract["executor"], 1)]
     chain += [("reviewer", reviewer["id"], reviewer, 1) for reviewer in contract["reviewers"]]
     roles = []
@@ -11301,7 +11793,8 @@ def budget_analysis(contract):
                         "validation does not reject, admission uses actual usage when deciding")
     return {"enforcement": "admission_only", "single_call_may_exceed_cap": True,
             "usage_semantics": "raw provider tokens; cached input counts in input and total",
-            "minimum_required_chain": "2 controller + 1 executor + each configured reviewer",
+            "minimum_required_chain": " + ".join(
+                f"{req} {kind}" + (f" {name}" if kind == "reviewer" else "") for kind, name, _s, req in chain),
             "minimum_estimated_total_tokens": minimum_estimated_total,
             "historical_forecast_total_tokens": historical_forecast_total,
             "projected_total_tokens": projected_total,
@@ -11447,7 +11940,7 @@ def validate_dry_run(contract_path, state_dir):
     if os.path.lexists(canonical_state):
         if os.path.islink(canonical_state) or not os.path.isdir(canonical_state):
             raise ContractError("state directory must be a real directory")
-        existing = set(os.listdir(canonical_state)) - {"run.lock", "executor.lock"}
+        existing = set(os.listdir(canonical_state)) - allowed_initial_state_names(contract)
         if existing:
             raise ContractError("validate for a new run needs an empty dedicated state directory")
     parent = canonical_state
@@ -11483,7 +11976,7 @@ def validate_dry_run(contract_path, state_dir):
         planned.append({"kind": "check", "name": check["id"],
                         "max_calls": min(check.get("max_calls", 1000), contract["budgets"]["check_invocations"]),
                         "external_call": check.get("external_call", True),
-                        "action": canonical_action("check", check["id"], check["command"])})
+                        "action": canonical_check_action(check)})
     validator = object.__new__(Delivery)
     validator.source_repository = contract["repository"]
     validator.state_dir = canonical_state
@@ -11493,8 +11986,8 @@ def validate_dry_run(contract_path, state_dir):
         if spec.get("external_call", True):
             validator.guard_cross_run_intent(kind, name, spec["command"], spec)
     for check in contract["definition_of_done"]["checks"]:
-        if check.get("external_call", True):
-            validator.guard_cross_run_intent("check", check["id"], check["command"])
+        if check.get("external_call", True) or check.get("env"):
+            validator.guard_cross_run_intent("check", check["id"], check["command"], check)
     summary = owner_confirmation_summary(contract)
     summary["build"] = build_identity()
     summary.update({"state_dir": canonical_state, "git_status": copy.deepcopy(status)})
@@ -11771,7 +12264,8 @@ def amend_budgets(contract_path, state_dir, confirmed_sha256):
                   if item.get("status") in ("intended", "started", "reconciliation_required")]
     if unresolved:
         raise DeliveryError("budget amendment requires reconciliation of unresolved external intents first")
-    old_contract = validate_contract(json.loads(old_contract_bytes.decode("utf-8")), canonical_state,
+    old_contract = validate_contract(json.loads(old_contract_bytes.decode("utf-8")),
+                                     original_contract_base_dir(state, canonical_state),
                                      enforce_reviewer_floor=False)
     changes = compare_amended_budgets(old_contract, new_contract)
 
@@ -12332,8 +12826,8 @@ def doctor_report(state_dir):
     contract_path = os.path.join(canonical_state, "contract.json")
     if os.path.isfile(contract_path):
         contract = load_json(contract_path)
-        for kind, name, spec in [("controller", "", contract["controller"]),
-                                 ("executor", "", contract["executor"])] + [
+        controller_rows = [("controller", "", contract["controller"])] if contract.get("controller") else []
+        for kind, name, spec in controller_rows + [("executor", "", contract["executor"])] + [
                                     ("reviewer", reviewer["id"], reviewer)
                                     for reviewer in contract["reviewers"]]:
             roles.append({"kind": kind, "name": name, "model": spec["model"],
@@ -12409,13 +12903,26 @@ def print_status(state_dir, as_json=False):
         print(f"REPORT={os.path.join(os.path.dirname(state_path), 'report.md')}")
 
 
-def _scope_eligible(state, expansion):
+def _expansion_request_id(action):
+    req_id = (action or {}).get("request_id")
+    if isinstance(req_id, str) and req_id.strip():
+        return req_id.strip()
+    return "exp-" + canonical_digest({"candidates": (action or {}).get("candidates") or [],
+                                      "scope_version": (action or {}).get("scope_version")})[:16]
+
+
+def _scope_eligible(state, expansion, rebaseline=False):
     if not expansion:
         if state.get("phase") == "awaiting_scope":
             return True
         action = state.get("pending_owner_action") or {}
-        return state.get("phase") == "awaiting_owner" and action.get("kind") in ("scope_approval", "discovery_blocked")
-    return bool(state.get("scope")) and state.get("status") in ("awaiting_owner", "blocked_budget")
+        if state.get("phase") == "awaiting_owner" and action.get("kind") in ("scope_approval", "discovery_blocked"):
+            return True
+        return bool(rebaseline and state.get("status") == "awaiting_owner"
+                    and action.get("kind") in ("head_drift", "branch_required"))
+    action = state.get("pending_owner_action") or {}
+    return bool(state.get("scope")) and state.get("status") == "awaiting_owner" \
+        and action.get("kind") == "scope_expansion"
 
 
 def _scope_summary(built, expansion, applied):
@@ -12428,19 +12935,24 @@ def _scope_summary(built, expansion, applied):
             "spec_gaps_count": len((built.get("scope") or {}).get("spec_gaps") or [])}
 
 
-def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expansion=False):
+def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expansion=False,
+                 request_id=None, confirm_request_sha256=None):
     canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
     state_path = os.path.join(canonical_state, "state.json")
     if not os.path.isfile(state_path):
         raise ContractError(f"state.json is missing in {canonical_state}")
+    if not scope_file:
+        raise ContractError("scope_file or delta_file is required")
     saved_contract = load_json(os.path.join(canonical_state, "contract.json"))
-    contract = validate_contract(saved_contract, os.path.dirname(os.path.join(canonical_state, "contract.json")),
-                                 enforce_reviewer_floor=False)
+    contract = validate_contract(
+        saved_contract, original_contract_base_dir(load_json(state_path), canonical_state),
+        enforce_reviewer_floor=False)
     ws_root = contract["workspace_root"]
     ws_cfg = contract["workspace_config"]
     check_ids = {c["id"] for c in contract["definition_of_done"]["checks"]}
     scope_file_real = os.path.realpath(os.path.abspath(os.path.expanduser(scope_file)))
     scope_doc = load_json(scope_file_real)
+    rebaseline_req = bool(scope_doc.get("rebaseline", False))
 
     def build_for(current_state):
         inventory = scan_workspace_inventory(ws_root, ws_cfg["repo_scan_depth"], ws_cfg)
@@ -12448,23 +12960,45 @@ def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expa
         built = build_normalized_scope(scope_doc, state_view, inventory, ws_cfg, check_ids, expansion=expansion)
         return built, inventory
 
+    def request_info_for(current_state, built_sha):
+        pend = current_state.get("pending_owner_action") or {}
+        rid = _expansion_request_id(pend)
+        return rid, canonical_digest({"request_id": rid, "scope_sha256": built_sha})
+
+    def check_eligibility(st):
+        if expansion and request_id is not None:
+            pend = st.get("pending_owner_action") or {}
+            if pend.get("kind") == "scope_expansion" and _expansion_request_id(pend) != request_id:
+                raise ContractError("request_id does not match the pending scope_expansion request")
+        return _scope_eligible(st, expansion, rebaseline=rebaseline_req)
+
     initial_state = load_json(state_path)
-    if not _scope_eligible(initial_state, expansion):
+    if not check_eligibility(initial_state):
         raise ContractError(f"approve-scope cannot run in phase={initial_state.get('phase')} "
                             f"status={initial_state.get('status')} (expansion={expansion})")
 
-    if confirm_sha256 is None or dry_run:
+    has_confirm = confirm_sha256 is not None or (expansion and confirm_request_sha256 is not None)
+    if not has_confirm or dry_run:
         built, _inventory = build_for(initial_state)
         result = _scope_summary(built, expansion, applied=False)
         result.update({"scope": built["scope"], "scope_version": built["scope_version"]})
+        if expansion:
+            rid, req_sha = request_info_for(initial_state, built["scope_sha256"])
+            result.update({"request_id": rid, "request_sha256": req_sha})
         return result
 
     with FileLock(os.path.join(canonical_state, "run.lock")):
         state = load_json(state_path)
-        if not _scope_eligible(state, expansion):
+        if not check_eligibility(state):
             raise ContractError("run state changed before scope approval; re-run dry-run")
         built, inventory = build_for(state)
-        if confirm_sha256 != built["scope_sha256"]:
+        if expansion:
+            _rid, req_sha = request_info_for(state, built["scope_sha256"])
+            if confirm_request_sha256 is not None and confirm_request_sha256 != req_sha:
+                raise ContractError("request sha256 mismatch; re-run approve-scope-expansion dry-run")
+            if confirm_sha256 is not None and confirm_sha256 != built["scope_sha256"]:
+                raise ContractError("scope sha256 does not match --confirm-scope-sha256; re-run dry-run")
+        elif confirm_sha256 != built["scope_sha256"]:
             raise ContractError("scope sha256 does not match --confirm-scope-sha256; re-run approve-scope dry-run")
         was_expansion = expansion and bool(state.get("scope_ever_approved"))
         state["scope"] = built["scope"]
@@ -12489,6 +13023,9 @@ def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expa
     result = _scope_summary(built, expansion, applied=True)
     result["phase"] = "preflight_scope"
     result["scope_version"] = state["scope_version"]
+    if expansion:
+        result["request_id"] = _rid
+        result["request_sha256"] = req_sha
     return result
 
 
@@ -12508,7 +13045,7 @@ def validate_workspace_dry_run(contract, contract_bytes, canonical_state, contra
     if os.path.lexists(canonical_state):
         if os.path.islink(canonical_state) or not os.path.isdir(canonical_state):
             raise ContractError("state directory must be a real directory")
-        existing = set(os.listdir(canonical_state)) - {"run.lock", "executor.lock"}
+        existing = set(os.listdir(canonical_state)) - allowed_initial_state_names(contract)
         if existing:
             raise ContractError("validate for a new run needs an empty dedicated state directory")
     parent = canonical_state
@@ -12533,6 +13070,24 @@ def validate_workspace_dry_run(contract, contract_bytes, canonical_state, contra
                 entry_total += size
                 if size > entry["max_file_bytes"] or entry_total > entry["max_total_bytes"]:
                     raise ContractError(f"local_files source exceeds configured byte limits: {declared}")
+        elif entry["kind"] == "mcp_bridge":
+            expanded_in = os.path.expanduser(entry["input_file"])
+            candidate = expanded_in if os.path.isabs(expanded_in) else os.path.join(canonical_state, expanded_in)
+            if os.path.islink(candidate):
+                raise ContractError(f"mcp_bridge source input must not be a symlink: {entry['input_file']}")
+            absolute_in = os.path.realpath(os.path.abspath(candidate))
+            if not os.path.isabs(expanded_in):
+                ensure_inside(absolute_in, canonical_state, "mcp_bridge input_file")
+            if secret_file_path(absolute_in) or secret_file_path(entry["input_file"]):
+                raise ContractError(f"mcp_bridge source input is a secret path: {entry['input_file']}")
+            if not os.path.isfile(absolute_in) or os.path.getsize(absolute_in) > entry["max_output_bytes"]:
+                raise ContractError(f"mcp_bridge source input is missing or oversized: {entry['input_file']}")
+            with open(absolute_in, "rb") as stream:
+                raw_bridge = stream.read(entry["max_output_bytes"] + 1)
+            if entry.get("expected_sha256") and hashlib.sha256(raw_bridge).hexdigest() != entry["expected_sha256"]:
+                raise ContractError(f"mcp_bridge expected_sha256 mismatch for source {entry['id']}")
+            _decode_source_bytes(raw_bridge, f"mcp_bridge source {entry['id']}", entry["max_output_bytes"],
+                                 require_nonempty=True)
         elif entry["kind"] == "command" and executable_path(entry["command"]) is None:
             raise ContractError(f"source fetch executable is unavailable: {entry['id']}")
     inventory = scan_workspace_inventory(ws_root, ws_cfg["repo_scan_depth"], ws_cfg)
@@ -12597,7 +13152,8 @@ def record_coverage_notes(state_dir, notes_file, confirm_sha256=None, dry_run=Fa
     if not os.path.isfile(state_path):
         raise ContractError(f"state.json is missing in {canonical_state}")
     saved_contract_path = os.path.join(canonical_state, "contract.json")
-    contract = validate_contract(load_json(saved_contract_path), os.path.dirname(saved_contract_path),
+    contract = validate_contract(load_json(saved_contract_path),
+                                 original_contract_base_dir(load_json(state_path), canonical_state),
                                  enforce_reviewer_floor=False)
     if not contract.get("workspace_root"):
         raise ContractError("record-coverage-notes is only for workspace_root runs")
@@ -12677,19 +13233,17 @@ def refresh_sources_action(state_dir, confirm_sha256=None, dry_run=False):
     if not os.path.isfile(state_path):
         raise ContractError(f"state.json is missing in {canonical_state}")
     saved_contract_path = os.path.join(canonical_state, "contract.json")
-    contract = validate_contract(load_json(saved_contract_path), os.path.dirname(saved_contract_path),
-                                 enforce_reviewer_floor=False)
-    if not contract.get("workspace_root"):
-        raise ContractError("refresh-sources is only for workspace_root runs")
-    ws_root = contract["workspace_root"]
-    base_dir = os.path.dirname(saved_contract_path)
+    initial = load_json(state_path)
+    base_dir = original_contract_base_dir(initial, os.path.dirname(saved_contract_path))
+    contract = validate_contract(load_json(saved_contract_path), base_dir, enforce_reviewer_floor=False)
+    is_ws = bool(contract.get("workspace_root"))
+    ws_root = contract.get("workspace_root")
 
     def compute_digest(state):
         return canonical_digest({"state_updated_at": state.get("updated_at"),
                                  "spec_version_next": int(state.get("spec_version") or 1) + 1,
                                  "contract_sha256": state.get("contract_sha256")})
 
-    initial = load_json(state_path)
     if initial.get("status") in ("completed", "failed"):
         raise ContractError("cannot refresh sources on a completed or failed run")
     if confirm_sha256 is None or dry_run:
@@ -12702,66 +13256,88 @@ def refresh_sources_action(state_dir, confirm_sha256=None, dry_run=False):
             raise ContractError("cannot refresh sources on a completed or failed run")
         if compute_digest(state) != confirm_sha256:
             raise ContractError("refresh sha256 does not match current state; re-run refresh-sources dry-run")
-        probe = object.__new__(WorkspaceDelivery)
-        probe.state = state
-        probe.workspace_root = ws_root
-        probe.state_dir = canonical_state
-        probe._repo_exclusions_cache = {}
-        probe.baseline = load_json(os.path.join(canonical_state, "baseline.json")) \
-            if os.path.isfile(os.path.join(canonical_state, "baseline.json")) else {}
-        for repo_rel in list((state.get("repo_baselines_meta") or {}).keys()):
-            base_snap = probe._baseline_snapshot_for(repo_rel)
-            cur_snap = probe._repo_snapshot(repo_rel)
-            changed = [p for p in changed_paths(base_snap, cur_snap)
-                       if (cur_snap.get(p) or base_snap.get(p) or {}).get("type") != "dir"]
-            if changed:
-                raise ContractError(f"cannot refresh sources: repository {repo_rel} already has workspace changes "
-                                    f"since run baseline ({len(changed)} files); owner edits must be protected")
+        if is_ws:
+            probe = object.__new__(WorkspaceDelivery)
+            probe.state = state
+            probe.workspace_root = ws_root
+            probe.state_dir = canonical_state
+            probe._repo_exclusions_cache = {}
+            probe.baseline = load_json(os.path.join(canonical_state, "baseline.json")) \
+                if os.path.isfile(os.path.join(canonical_state, "baseline.json")) else {}
+            for repo_rel in list((state.get("repo_baselines_meta") or {}).keys()):
+                base_snap = probe._baseline_snapshot_for(repo_rel)
+                cur_snap = probe._repo_snapshot(repo_rel)
+                changed = [p for p in changed_paths(base_snap, cur_snap)
+                           if (cur_snap.get(p) or base_snap.get(p) or {}).get("type") != "dir"]
+                if changed:
+                    raise ContractError(f"cannot refresh sources: repository {repo_rel} already has workspace changes "
+                                        f"since run baseline ({len(changed)} files); owner edits must be protected")
 
         adapter_specs, adapter_records = ingest_sources(
             contract.get("sources") or [], base_dir, canonical_state,
             contract["authorized_external_actions"])
         legacy_specs = load_spec_sources(contract.get("spec_paths") or [], base_dir)
-        rule_sources = ingest_rule_sources(contract["workspace_config"]["rule_files"], ws_root)
-        old_map_path = os.path.join(canonical_state, "impact-map.json")
-        if os.path.isfile(old_map_path):
-            history_dir = os.path.join(canonical_state, "impact-history")
-            os.makedirs(history_dir, mode=0o700, exist_ok=True)
-            atomic_json(os.path.join(history_dir, f"impact-map-spec-{state.get('spec_version')}.json"),
-                        load_json(old_map_path))
         state["spec_sources"] = legacy_specs + adapter_specs
-        state["spec_source_records"] = adapter_records
-        state["rule_sources"] = rule_sources
-        state["spec_version"] = int(state.get("spec_version") or 1) + 1
-        state["inventory"] = scan_workspace_inventory(ws_root, contract["workspace_config"]["repo_scan_depth"],
-                                                      contract["workspace_config"])
-        for key in ("scope", "assumptions", "spec_gaps", "spec_item_coverage", "impact_map", "contract_matrix",
-                    "repo_baselines_meta", "repo_git_baselines", "repo_secret_ledgers", "repo_secret_paths",
-                    "repo_progress", "repo_executor_sessions", "repo_executor_started",
-                    "repo_clean_executor_tree", "active_attempt", "check_results_latest",
-                    "coverage_table", "handover_table", "last_executor_lanes"):
-            state[key] = [] if key in ("contract_matrix", "coverage_table", "spec_item_coverage") else \
-                (None if key in ("scope", "active_attempt", "impact_map") else {})
-        state["coverage_notes"] = {}
-        state["coverage_ok"] = False
-        state["assumptions"] = []
-        state["spec_gaps"] = []
-        state["secret_ledger_sha256"] = {}
-        state["scope_version"] = 0
-        state["scope_ever_approved"] = False
-        state["rebaseline_requested"] = False
-        state["checkpoints"] = []
-        state["current_checkpoint"] = 0
-        state["current_evidence"] = None
-        state["pending_correction"] = None
-        state["correction_repos"] = None
-        state["pending_instruction"] = None
-        state["discovery_protocol_failures"] = 0
-        state["discovery_correction"] = None
-        atomic_json(os.path.join(canonical_state, "baseline.json"), {})
-        state["pending_owner_action"] = None
-        state["phase"] = "discover"
-        state["status"] = "ready"
+        state["spec_source_records"] = legacy_spec_records(legacy_specs) + adapter_records
+        prev_spec_version = int(state.get("spec_version") or 1)
+        state["spec_version"] = prev_spec_version + 1
+        if is_ws:
+            rule_sources = ingest_rule_sources(contract["workspace_config"]["rule_files"], ws_root)
+            old_map_path = os.path.join(canonical_state, "impact-map.json")
+            if os.path.isfile(old_map_path):
+                history_dir = os.path.join(canonical_state, "impact-history")
+                os.makedirs(history_dir, mode=0o700, exist_ok=True)
+                atomic_json(os.path.join(history_dir, f"impact-map-spec-{prev_spec_version}.json"),
+                            load_json(old_map_path))
+            state["rule_sources"] = rule_sources
+            state["inventory"] = scan_workspace_inventory(ws_root, contract["workspace_config"]["repo_scan_depth"],
+                                                          contract["workspace_config"])
+            for key in ("scope", "assumptions", "spec_gaps", "spec_item_coverage", "impact_map", "contract_matrix",
+                        "repo_baselines_meta", "repo_git_baselines", "repo_secret_ledgers", "repo_secret_paths",
+                        "repo_progress", "repo_executor_sessions", "repo_executor_started",
+                        "repo_clean_executor_tree", "active_attempt", "check_results_latest",
+                        "coverage_table", "handover_table", "last_executor_lanes"):
+                state[key] = [] if key in ("contract_matrix", "coverage_table", "spec_item_coverage") else \
+                    (None if key in ("scope", "active_attempt", "impact_map") else {})
+            state["coverage_notes"] = {}
+            state["coverage_ok"] = False
+            state["assumptions"] = []
+            state["spec_gaps"] = []
+            state["secret_ledger_sha256"] = {}
+            state["scope_version"] = 0
+            state["scope_ever_approved"] = False
+            state["rebaseline_requested"] = False
+            state["checkpoints"] = []
+            state["current_checkpoint"] = 0
+            state["current_evidence"] = None
+            state["pending_correction"] = None
+            state["correction_repos"] = None
+            state["pending_instruction"] = None
+            state["discovery_protocol_failures"] = 0
+            state["discovery_correction"] = None
+            atomic_json(os.path.join(canonical_state, "baseline.json"), {})
+            state["pending_owner_action"] = None
+            state["phase"] = "discover"
+            state["status"] = "ready"
+        else:
+            work_copy = os.path.join(canonical_state, "workspace")
+            baseline_path = os.path.join(canonical_state, "baseline.json")
+            if os.path.isdir(work_copy) and os.path.isfile(baseline_path):
+                legacy_probe = object.__new__(Delivery)
+                legacy_probe.state_dir = canonical_state
+                legacy_probe.contract = contract
+                legacy_probe.state = state
+                legacy_probe._exclusions_cache = None
+                legacy_probe._tracked_paths_cache = None
+                legacy_probe._baseline_paths_cache = None
+                legacy_probe._ignore_decisions_cache = None
+                base_snap = load_json(baseline_path)
+                cur_snap = legacy_probe.snapshot_for(work_copy)
+                edited = [p for p in changed_paths(base_snap, cur_snap)
+                          if (cur_snap.get(p) or base_snap.get(p) or {}).get("type") != "dir"]
+                if edited:
+                    raise ContractError(f"cannot refresh sources: workspace copy already has {len(edited)} changed files")
+            state["legacy_sources_ingested"] = True
         state["updated_at"] = utcnow()
         atomic_json(state_path, state)
         append_json(os.path.join(canonical_state, "events.jsonl"),
@@ -12827,8 +13403,11 @@ def main(argv=None):
     expand_parser = subparsers.add_parser("approve-scope-expansion",
                                          help="dry-run or confirm approved scope expansion delta")
     expand_parser.add_argument("--state-dir", required=True)
-    expand_parser.add_argument("--scope-file", required=True)
+    expand_parser.add_argument("--scope-file", required=False)
+    expand_parser.add_argument("--delta-file", required=False)
+    expand_parser.add_argument("--request-id", required=False)
     expand_parser.add_argument("--confirm-scope-sha256", required=False)
+    expand_parser.add_argument("--confirm-request-sha256", required=False)
     expand_parser.add_argument("--dry-run", action="store_true")
     expand_parser.add_argument("--json", action="store_true")
     notes_parser = subparsers.add_parser("record-coverage-notes",
@@ -12927,12 +13506,18 @@ def main(argv=None):
                     print("MIGRATION_REQUIRED=true")
             return 0 if result["valid"] else 2
         if args.command in ("approve-scope", "approve-scope-expansion"):
-            result = scope_action(args.state_dir, args.scope_file, args.confirm_scope_sha256,
-                                  args.dry_run, expansion=(args.command == "approve-scope-expansion"))
+            scope_file_arg = getattr(args, "delta_file", None) or args.scope_file
+            result = scope_action(args.state_dir, scope_file_arg, args.confirm_scope_sha256,
+                                  args.dry_run, expansion=(args.command == "approve-scope-expansion"),
+                                  request_id=getattr(args, "request_id", None),
+                                  confirm_request_sha256=getattr(args, "confirm_request_sha256", None))
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             else:
                 print(f"SCOPE_SHA256={result['scope_sha256']}")
+                if result.get("request_id"):
+                    print(f"REQUEST_ID={result['request_id']}")
+                    print(f"REQUEST_SHA256={result['request_sha256']}")
                 print(f"APPLIED={str(result['applied']).lower()}")
                 print(f"STATUS={result.get('phase') or 'dry-run'}")
             return 0

@@ -420,7 +420,7 @@ class UniversalitySourceScanTest(unittest.TestCase):
         forbidden = ["opencode", "atlassian", "bitbucket", "node_modules", "/Users/", "/home/"]
         for token in forbidden:
             self.assertNotIn(token, src, f"engine source must not hardcode {token!r}")
-        self.assertEqual(delivery.VERSION, "0.10.0")
+        self.assertEqual(delivery.VERSION, "0.10.1")
 
 
 if __name__ == "__main__":

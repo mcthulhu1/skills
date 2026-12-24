@@ -208,11 +208,11 @@ class PatchMatrixAndHygieneAndVersionTest(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["/toolcache/py313", "/usr/bin/python3"])
 
     def test_version_bumped_everywhere(self):
-        self.assertEqual(delivery.VERSION, "0.10.0")
+        self.assertEqual(delivery.VERSION, "0.10.1")
         plugin_json = json.loads((PLUGIN.parent.parent / ".claude-plugin" / "plugin.json").read_text())
-        self.assertEqual(plugin_json["version"], "0.10.0")
+        self.assertEqual(plugin_json["version"], "0.10.1")
         skill_text = (PLUGIN / "SKILL.md").read_text()
-        self.assertIn('  version: "0.10.0"', skill_text)
+        self.assertIn('  version: "0.10.1"', skill_text)
         changelog = (PLUGIN.parent.parent / "CHANGELOG.md").read_text()
         self.assertRegex(changelog, r"(?m)^## \[0\.10\.0\] - \d{4}-\d{2}-\d{2}$")
         identity = delivery.build_identity()

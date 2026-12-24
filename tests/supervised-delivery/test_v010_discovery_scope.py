@@ -134,6 +134,9 @@ class WorkspaceFixture:
             if s["kind"] == "command":
                 norm = delivery.validate_sources([s])[0]
                 auth.append(delivery.canonical_source_action(norm))
+        for c in self.contract["definition_of_done"]["checks"]:
+            if c.get("external_call") or c.get("env"):
+                auth.append(delivery.canonical_check_action(c))
         self.contract["authorized_external_actions"] = auth
 
     def write_contract(self):

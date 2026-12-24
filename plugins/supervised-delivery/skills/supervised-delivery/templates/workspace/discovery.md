@@ -4,19 +4,19 @@ Read the task and verbatim specification, inspect repositories under `{{workspac
 
 Output rules:
 - Return ONE JSON object (a fenced ```json block is accepted). No prose outside the JSON object.
-- Top-level keys: `summary` (non-empty string), `repos` (array of row objects), optional `spec_gaps` (array of `{question}` or `{id, question}` strings), optional `spec_item_coverage` (array of `{item, disposition, reason, repos?}`), optional `contract_matrix` (array of objects with keys `id, spec_ref, field_case, input_units_null, formula_guard, expected, test_spec`).
+- Top-level keys: optional `summary` (non-empty string), `repos` (array of row objects), optional `checks` (array of check IDs from DECLARED CHECKS used as default row checks when a change row omits `checks`), optional `spec_gaps` (array of `{question}` or `{id, question}` objects), optional `spec_item_coverage` (array of `{item, disposition, reason, repos?}`), optional `contract_matrix` (array of objects with keys `id, spec_ref, field_case, input_units_null, formula_guard, expected, test_spec`).
 - Each `repos` row MUST have:
   - `repo`: repository path relative to workspace root (see INVENTORY below).
   - `disposition`: `"change"` or `"not_required"`.
   - `reason`: non-empty explanation with evidence references.
-  - `evidence`: non-empty array of `{path, line?, symbol?, repo?}` objects. `path` is relative to the row repo (or workspace root); optional `repo` names another repository relative to workspace root when evidence lives in a different repo. `line` is a 1-based line number and `symbol` must be a substring present on that line (or anywhere in the file when `line` omitted). The launcher verifies every path, line and symbol on disk and rejects hallucinated evidence.
+  - `evidence`: non-empty array of `{path, line?, symbol?, repo?}` objects. `path` is relative to the row repo (or workspace root); optional `repo` names another non-excluded inventoried repository relative to workspace root when evidence lives in a different repo. `line` is a 1-based line number and `symbol` must be a substring present on that line (or anywhere in the file when `line` omitted). The launcher verifies every path and every provided line/symbol on disk inside non-excluded repositories and rejects hallucinated evidence or evidence pointing into excluded repos.
 - A `"change"` row additionally requires:
   - `allowed_writes`: non-empty array of safe repository-relative glob patterns with a literal first path segment (no `..`, no `.git`, no leading wildcard in segment 1, no secret files). Narrow these to the exact directories/files this change is allowed to touch.
-  - `expected_branch`: non-empty branch name the owner must have checked out before editing (the launcher never creates branches).
-  - `base_branch`: non-empty base branch name (if omitted, configured default base branch is used).
-  - `checks`: non-empty array of check IDs from DECLARED CHECKS below that verify this repository.
-  - optional `depends_on`: array of other changed repository relative paths that must complete before this repository.
-  - optional `notes` or `instruction`: concrete implementation instructions for this repo; optional `commit_title`: single-line English commit title; optional `no_changes_reason` (usually omit for change rows).
+  - optional `expected_branch`: non-empty branch name the owner must have checked out before editing (if omitted, the repository's current branch at scope build/preflight is used; detached HEAD is rejected). The launcher never creates branches.
+  - optional `base_branch`: non-empty base branch name (if omitted, configured default base branch or `main` is used).
+  - optional `checks`: non-empty array of check IDs from DECLARED CHECKS that verify this repository (defaults to top-level `checks` when present, otherwise the first declared check).
+  - optional `depends_on`: array of other repository relative paths that must complete before this repository. In `suggested-scope.json` dependencies are projected onto `change` rows so the suggested scope DAG is closed.
+  - optional `notes` or `instruction`: concrete implementation instructions for this repo; optional `commit_title`: single-line English ASCII commit title; optional `no_changes_reason` (usually omit for change rows).
 - A `"not_required"` row must have a non-empty `reason` and at least one verified `evidence` file. NEVER mark an excluded/dead repository as `"change"`.
 - Coverage is mandatory: every entry in `required_coverage_repos` from WORKSPACE CONFIG must appear in `repos` (as either `change` or `not_required`), and every entry in `required_coverage_spec_items` must appear in `spec_item_coverage` (`disposition` is `"covered"` or `"not_applicable"`, with non-empty `reason`; for `"covered"` list scope repo paths in `repos` or omit to mean all scope repos).
 - If the specification has contradictions or ambiguous rules, record them in `spec_gaps` (short unique `id` plus `question`) instead of silently inventing rules.

@@ -315,7 +315,8 @@ class DirectWorkspaceCase(unittest.TestCase):
         self.run_phase1_and_approve(doc, required_coverage=["svc-a", "svc-b", "svc-c"])
         self.make_branch(f.repo_a, "feature/DEMO-1")
         marker_item = [{"repo": "svc-c", "expected_branch": "feature/DEMO-1", "base_branch": "main",
-                        "evidence_file": "src/base.txt", "reason": "Consumer in svc-c also needs update"}]
+                        "evidence_file": "src/base.txt", "line": 1,
+                        "reason": "Consumer in svc-c also needs update"}]
         extra_lines = "SCOPE_EXPANSION_REQUEST: " + json.dumps(marker_item)
         script1 = {"svc-a": {"turns": [{"write": {"src/a.txt": "A\n"}}]}}
         run1 = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script1), FAKE_EXECUTOR_FINAL_EXTRA_LINES=extra_lines)
