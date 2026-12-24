@@ -1311,7 +1311,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         for spec in specs:
             spec["access_mode"] = "subscription"
         with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
-            validated = delivery.validate_contract(contract)
+            validated = delivery.validate_contract(contract, enforce_reviewer_floor=False)
         validated_specs = [validated["controller"], validated["executor"]] + validated["reviewers"]
         self.assertTrue(all(spec["access_mode"] == "subscription" for spec in validated_specs))
         self.assertTrue(all("provider_spend_limit" not in spec for spec in validated_specs))
@@ -1324,7 +1324,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         for spec in specs:
             spec["access_mode"] = "metered_api"
         with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
-            validated = delivery.validate_contract(explicit)
+            validated = delivery.validate_contract(explicit, enforce_reviewer_floor=False)
         self.assertTrue(all(spec["access_mode"] == "metered_api" for spec in
                             [validated["controller"], validated["executor"]] + validated["reviewers"]))
 
@@ -1334,7 +1334,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 "provider": spec.get("service_vendor", spec["provider"]), "cap": "1.00",
                 "currency": "USD", "confirmed_at": "2026-12-15T00:00:00Z"}
         with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
-            validated = delivery.validate_contract(legacy)
+            validated = delivery.validate_contract(legacy, enforce_reviewer_floor=False)
         self.assertTrue(all(spec["access_mode"] == "metered_api" for spec in
                             [validated["controller"], validated["executor"]] + validated["reviewers"]))
 

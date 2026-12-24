@@ -2,6 +2,24 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.8.0] - 2026-12-24
+
+### Fixed
+
+- Aggregate reviewer-reject correction now caps each line to 1200 UTF-8 bytes via `utf8_byte_prefix` and total to 32000 UTF-8 bytes (no mid-codepoint split on Cyrillic findings); `build_deterministic_correction` places failing-check and missing-artifact lines before per-line 2000-byte-capped `required_change`/`deterministic_review`/fallback failure strings so long detail text cannot push short failing check IDs out of the 32000-byte budget.
+- Resumed controller turns with `phase == "plan"` render the full `controller.md` (`templates/v2/controller.md` on v2 runs) instead of evaluate-only `controller-resume.md`; non-plan resumed turns keep `controller-resume.md`.
+- `templates/v2/reviewer.md` and `templates/v2/reviewer-one-shot.md` bottom rules now explicitly state `reject` requires empty `missing_evidence`, matching `normalize_v2_verdict`.
+
+### Added
+
+- `task_size` contract field (`"S"`, `"M"`, `"L"`; missing key defaults to `"M"` and is materialized into the validated contract). Surfaced in `owner_summary`, controller `role_contract`, run `state["task_size"]`, `session_summary` and `runs-history.json` rows.
+- Per-reviewer outcome statistics in `session_summary()["reviewers"]` (top-level `"reviewers"` in `session-summary.json` and `status --json`), a `### Reviewer findings` table in `report.md`, `REVIEWER_STATS=` lines in plain `status`, and `"reviewers"`/`"task_size"` fields on each `runs-history.json` row for cross-run model comparison. Per reviewer: model/provider/effort/cli/command, verdict counts (`pass`/`reject`/`needs_evidence`/`invalid`), `findings_by_severity` and `findings_total`, non-repeat `new_findings_by_severity`/`new_findings_total` (excluding `prior_open`), `prior_open_repeats`, `notes_total` and `total_tokens`. Computed purely from compact `review_summary` records persisted on decided attempts at decision time (derived from the already-verified in-memory evidence) plus frozen `state["reviewer_specs"]` — `session_summary`/`report`/`status` perform zero evidence `load_json` reloads and `status` stays read-only. Pre-v0.8 attempts without `review_summary` contribute zero.
+
+### Changed
+
+- `max_parallel_executors` now allows `1`, `2` or `3` (default stays `2`). Parallel plan validation, `parallel_executor_turn` (2..`max_parallel_executors` stages, thread pool sized to the wave's lane count), lane `base_ok` (2..`max_parallel_executors` verified lanes), `templates/v2/controller.md` and docs support 3-stage parallel waves with pairwise disjoint `writes` and one check/review/apply cycle per wave. Root `templates/controller.md` stays byte-identical to v0.7.
+- Real contracts (`not offline_fake_enabled()`) now have a hard reviewer floor in `validate_contract`: Kimi `k3.2-flash` `effort: max` plus `pi-muse` (`muse-ember-1.1` `effort: max`), plus for `task_size: "L"` a plain `pi` (not `pi-muse`) `deepseek-v4.1-flash` `effort: max` reviewer (default `provider: "opencode-go"`, `home: "~/.pi/agent"`). Extra reviewers remain allowed; every configured reviewer is still required to `pass`. `validate` and fresh `run` enforce the floor (`ContractError`, exit 2); resume of an existing `state.json`, offline fake tests, `amend-budgets` and schema 1 migration bypass it. `contract.example.json` now carries the two base reviewers and their exact `authorized_external_actions`.
+
 ## [0.7.1] - 2026-12-24
 
 ### Fixed

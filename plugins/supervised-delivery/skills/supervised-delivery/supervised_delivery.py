@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -369,6 +369,32 @@ def _pi_bare_model(spec):
     return model
 
 
+def required_reviewer_gaps(reviewers, task_size):
+    gaps = []
+    found_kimi = found_pi_muse = found_pi_deepseek = False
+    for spec in reviewers or []:
+        if not isinstance(spec, dict):
+            continue
+        try:
+            cli = role_cli(spec, "reviewer")
+        except DeliveryError:
+            continue
+        model = _pi_bare_model(spec) if cli == "pi" else spec.get("model")
+        if cli == "kimi" and model == "k3.2-flash" and spec.get("effort") == "max":
+            found_kimi = True
+        elif cli == "pi" and is_pi_muse(spec) and model == "muse-ember-1.1" and spec.get("effort") == "max":
+            found_pi_muse = True
+        elif cli == "pi" and not is_pi_muse(spec) and model == "deepseek-v4.1-flash" and spec.get("effort") == "max":
+            found_pi_deepseek = True
+    if not found_kimi:
+        gaps.append("kimi k3.2-flash effort max")
+    if not found_pi_muse:
+        gaps.append("pi-muse muse-ember-1.1 effort max")
+    if task_size == "L" and not found_pi_deepseek:
+        gaps.append("plain pi deepseek-v4.1-flash effort max (required for task_size L)")
+    return gaps
+
+
 def _pi_common_flags(spec):
     flags = ["--mode", "json", "--print"]
     if not is_pi_muse(spec):
@@ -596,7 +622,7 @@ def load_spec_sources(spec_paths, base_dir=None):
     return sources
 
 
-def validate_contract(source, base_dir=None):
+def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
     if not isinstance(source, dict) or source.get("schema_version") != SCHEMA_VERSION:
         raise ContractError(f"schema_version must be {SCHEMA_VERSION}")
     check_no_secrets(source)
@@ -698,9 +724,13 @@ def validate_contract(source, base_dir=None):
                                or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 40
                                       for tag in contract["tags"])):
         raise ContractError("tags must be up to 8 non-empty strings of at most 40 characters")
+    task_size = contract.get("task_size", "M")
+    if not isinstance(task_size, str) or task_size not in ("S", "M", "L"):
+        raise ContractError("task_size must be S, M or L")
+    contract["task_size"] = task_size
     max_parallel = contract.get("max_parallel_executors", 2)
-    if type(max_parallel) is not int or max_parallel not in (1, 2):
-        raise ContractError("max_parallel_executors must be 1 or 2")
+    if type(max_parallel) is not int or max_parallel not in (1, 2, 3):
+        raise ContractError("max_parallel_executors must be 1, 2 or 3")
     contract["max_parallel_executors"] = max_parallel
     executor_context = contract.get("executor_context", {})
     if not isinstance(executor_context, dict) \
@@ -894,6 +924,12 @@ def validate_contract(source, base_dir=None):
             raise ContractError(f"external call is not explicitly authorized; add exact action: {action}")
         if kind != "check" and not offline_fake_enabled():
             validate_provider_access(spec, f"{kind} {name}".strip())
+    if enforce_reviewer_floor is None:
+        enforce_reviewer_floor = not offline_fake_enabled()
+    if enforce_reviewer_floor:
+        gaps = required_reviewer_gaps(reviewers, task_size)
+        if gaps:
+            raise ContractError("missing mandatory reviewers for real contracts: " + "; ".join(gaps))
     return contract
 
 
@@ -1073,8 +1109,106 @@ def usage_summary(state):
             "semantics": "raw provider usage; cached input is included in input and total tokens"}
 
 
-def session_summary(state, task=None):
+def reviewer_identity_specs(reviewers):
+    specs = {}
+    for item in reviewers or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+            command = copy.deepcopy(item.get("command")) if isinstance(item.get("command"), list) else None
+            cli = item.get("cli")
+            if cli is None and command and isinstance(command[0], str):
+                cli = _cli_from_executable(os.path.basename(command[0]).lower())
+            specs[item["id"]] = {"model": item.get("model"), "provider": item.get("provider"),
+                                 "effort": item.get("effort"), "cli": cli, "command": command}
+    return specs
+
+
+def attempt_review_summary(evidence):
+    summary = []
+    reviews = (evidence or {}).get("reviews") if isinstance(evidence, dict) else None
+    for review in reviews or []:
+        if not isinstance(review, dict) or not isinstance(review.get("id"), str) or not review["id"]:
+            continue
+        verdict = review.get("verdict") if isinstance(review.get("verdict"), dict) else None
+        name = verdict.get("verdict") if verdict is not None and not review.get("verdict_error") else None
+        if name not in ("pass", "reject", "needs_evidence"):
+            summary.append({"id": review["id"], "verdict": "invalid", "findings": [], "notes": 0})
+            continue
+        findings = []
+        if name in ("pass", "reject"):
+            for finding in verdict.get("findings") or []:
+                severity = finding.get("severity") if isinstance(finding, dict) else None
+                if not isinstance(severity, str) or not severity:
+                    severity = "unspecified"
+                prior = isinstance(finding, dict) and finding.get("kind") == "prior_open"
+                findings.append({"severity": severity, "prior_open": prior})
+        notes = verdict.get("notes")
+        summary.append({"id": review["id"], "verdict": name, "findings": findings,
+                        "notes": len(notes) if isinstance(notes, list) else 0})
+    return summary
+
+
+def reviewer_stats_summary(state, contract=None, by_role=None):
+    specs = state.get("reviewer_specs") if isinstance(state.get("reviewer_specs"), dict) else {}
+    if not specs and contract:
+        specs = reviewer_identity_specs(contract.get("reviewers"))
+    ordered_ids = list(specs)
+    for rid in (state.get("reviewer_usage") or {}):
+        if rid not in ordered_ids:
+            ordered_ids.append(rid)
+    by_role = by_role or {}
+    entries = {}
+
+    def ensure_entry(rid):
+        if rid not in entries:
+            spec = specs.get(rid) or {}
+            bucket = by_role.get(f"reviewer:{rid}") or {}
+            entries[rid] = {
+                "model": spec.get("model"), "provider": spec.get("provider"),
+                "effort": spec.get("effort"), "cli": spec.get("cli"),
+                "command": copy.deepcopy(spec.get("command")) if isinstance(spec.get("command"), list) else None,
+                "verdicts": {"pass": 0, "reject": 0, "needs_evidence": 0, "invalid": 0},
+                "findings_total": 0, "findings_by_severity": {"P0": 0, "P1": 0},
+                "new_findings_total": 0, "new_findings_by_severity": {"P0": 0, "P1": 0},
+                "prior_open_repeats": 0, "notes_total": 0,
+                "total_tokens": bucket.get("total_tokens") if bucket else None,
+            }
+        return entries[rid]
+
+    for rid in ordered_ids:
+        ensure_entry(rid)
+    for checkpoint in state.get("checkpoints") or []:
+        for attempt in checkpoint.get("attempts") or []:
+            for review in attempt.get("review_summary") or []:
+                if not isinstance(review, dict) or not isinstance(review.get("id"), str) or not review["id"]:
+                    continue
+                entry = ensure_entry(review["id"])
+                name = review.get("verdict")
+                if name not in ("pass", "reject", "needs_evidence"):
+                    entry["verdicts"]["invalid"] += 1
+                    continue
+                entry["verdicts"][name] += 1
+                notes = review.get("notes")
+                if type(notes) is int and notes > 0:
+                    entry["notes_total"] += notes
+                for finding in review.get("findings") or []:
+                    if not isinstance(finding, dict):
+                        continue
+                    severity = finding.get("severity") if isinstance(finding.get("severity"), str) else "unspecified"
+                    entry["findings_total"] += 1
+                    entry["findings_by_severity"][severity] = entry["findings_by_severity"].get(severity, 0) + 1
+                    if finding.get("prior_open"):
+                        entry["prior_open_repeats"] += 1
+                    else:
+                        entry["new_findings_total"] += 1
+                        new_by_sev = entry["new_findings_by_severity"]
+                        new_by_sev[severity] = new_by_sev.get(severity, 0) + 1
+    return entries
+
+
+def session_summary(state, task=None, contract=None):
     usage = usage_summary(state)
+    reviewers_stats = reviewer_stats_summary(state, contract=contract, by_role=usage["by_role"])
+    task_size = (state.get("task_size") or (contract or {}).get("task_size") or "M")
     totals = usage["actual_totals"]
     accepted = rejected = 0
     corrections = []
@@ -1116,6 +1250,7 @@ def session_summary(state, task=None):
         "wall_seconds": wall_seconds,
         "wall_time_note": "wall_seconds is elapsed wall time including owner waits",
         "stack_tag": state.get("stack_tag", "generic"),
+        "task_size": task_size,
         "tokens": {
             "total": totals["total_tokens"], "input": totals["input_tokens"],
             "cached_input": totals["cached_input_tokens"], "uncached_input": totals["uncached_input_tokens"],
@@ -1135,6 +1270,7 @@ def session_summary(state, task=None):
             "reviewer_calls_total": state.get("reviewer_calls", 0),
             "corrections": corrections,
         },
+        "reviewers": reviewers_stats,
         "lessons_injected": list(state.get("lessons_injected", [])),
         "scope_note": "tokens cover launcher-paid role intents only; outer operator session tokens are measured "
                       "separately (e.g. kimi-tokens) and never summed here",
@@ -1301,6 +1437,8 @@ def record_run_history(summary, source_repository):
             "attempt_rejection_rate": quality["attempt_rejection_rate"],
             "first_pass_accept_rate": quality.get("first_pass_accept_rate"),
             "checkpoints_total": quality["checkpoints_total"], "stack_tag": summary.get("stack_tag"),
+            "task_size": summary.get("task_size"),
+            "reviewers": copy.deepcopy(summary.get("reviewers") or {}),
             "lessons_injected": list(summary.get("lessons_injected", [])),
         })
         atomic_json(path, {"version": 1, "runs": runs[-RUN_HISTORY_LIMIT:]})
@@ -3540,9 +3678,12 @@ class Delivery:
         if type(requested_wall) is not int or requested_wall <= 0:
             requested_wall = 14400
         WALL_DEADLINE = time.monotonic() + requested_wall
-        self.contract = validate_contract(source, os.path.dirname(self.contract_path))
+        resolved_state_dir = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+        floor = None if not os.path.exists(os.path.join(resolved_state_dir, "state.json")) else False
+        self.contract = validate_contract(source, os.path.dirname(self.contract_path),
+                                          enforce_reviewer_floor=floor)
         self.source_repository = self.contract["repository"]
-        self.state_dir = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+        self.state_dir = resolved_state_dir
         if same_or_inside(self.state_dir, self.source_repository):
             raise ContractError("state directory must be outside the target repository")
         if os.path.isdir(self.state_dir) and not os.path.exists(os.path.join(self.state_dir, "state.json")):
@@ -3616,6 +3757,7 @@ class Delivery:
         if kind == "controller":
             contract["budgets"] = copy.deepcopy(self.contract["budgets"])
             contract["max_parallel_executors"] = self.contract.get("max_parallel_executors", 2)
+            contract["task_size"] = self.contract.get("task_size", "M")
             contract["executor_check_policy"] = self.policy("executor_check_policy")
             contract["reviewers"] = [{"id": item["id"], "requirements": item["requirements"],
                                       "required": item.get("required", True)}
@@ -3736,7 +3878,7 @@ class Delivery:
             calls = f"; model_calls={metrics['model_calls']}; tool_calls={metrics['tool_calls']}" if metrics else ""
             lines.append(f"- Intent {item['intent_id']} {item['kind']} {item['name']}: "
                          f"estimated={estimated}; actual={actual}; status={item['status']}{calls}")
-        summary_doc = session_summary(state, self.contract.get("task"))
+        summary_doc = session_summary(state, self.contract.get("task"), contract=self.contract)
         by_role = summary_doc["tokens"]["by_role"]
         if by_role:
             lines.extend(["", "## Session summary (tokens by role and executor)", "",
@@ -3754,12 +3896,32 @@ class Delivery:
                 for exec_key, bucket in sorted(by_executor.items()):
                     lines.append(f"| `{exec_key}` | {bucket['total_tokens']} | {bucket['input_tokens']} | "
                                  f"{bucket['output_tokens']} | {bucket['intents']} | {bucket['unknown_actual']} |")
-            quality = summary_doc["quality"]
+        quality = summary_doc["quality"]
+        if by_role or summary_doc.get("reviewers"):
             lines.extend(["", f"- Attempts: accepted={quality['accepted_attempts']}, "
                           f"rejected={quality['rejected_attempts']}, "
                           f"attempt_rejection_rate={quality['attempt_rejection_rate']}, "
-                          f"first_pass_accept_rate={quality.get('first_pass_accept_rate')}",
-                          "", "### Corrections and rework notes", ""])
+                          f"first_pass_accept_rate={quality.get('first_pass_accept_rate')}"])
+        if summary_doc.get("reviewers"):
+            lines.extend(["", "### Reviewer findings", "",
+                          "`found` counts every finding in valid verdicts; `new` excludes re-reported `prior_open` items. "
+                          "P2 findings are auto-demoted to notes (counted in notes, not blocking findings). "
+                          "Findings come from hash-verified evidence of decided attempts only.", "",
+                          "| Reviewer | Model | Command | Effort | Pass | Reject | needs_evidence | Invalid | P0 found | P1 found | P0 new | P1 new | Prior-open repeats | Notes | Total tokens |",
+                          "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+            for reviewer_id in sorted(summary_doc["reviewers"]):
+                entry = summary_doc["reviewers"][reviewer_id]
+                verdicts = entry["verdicts"]
+                fbs = entry["findings_by_severity"]
+                nbs = entry["new_findings_by_severity"]
+                command_text = " ".join(entry.get("command") or []) or "-"
+                tokens_text = str(entry["total_tokens"]) if entry["total_tokens"] is not None else "-"
+                lines.append(f"| `{reviewer_id}` | `{entry.get('model') or '-'}` | `{command_text}` | {entry.get('effort') or '-'} | "
+                             f"{verdicts['pass']} | {verdicts['reject']} | {verdicts['needs_evidence']} | {verdicts['invalid']} | "
+                             f"{fbs.get('P0', 0)} | {fbs.get('P1', 0)} | {nbs.get('P0', 0)} | {nbs.get('P1', 0)} | "
+                             f"{entry['prior_open_repeats']} | {entry['notes_total']} | {tokens_text} |")
+        if by_role or summary_doc.get("reviewers"):
+            lines.extend(["", "### Corrections and rework notes", ""])
             if quality["corrections"]:
                 for entry in quality["corrections"]:
                     lines.append(f"- Checkpoint {entry['checkpoint']} attempt {entry['attempt']} "
@@ -3892,7 +4054,8 @@ class Delivery:
                     backfilled = True
             for state_key, default_value in (("spec_sources", []), ("lessons_snapshot", []),
                                              ("contract_matrix", []),
-                                             ("stack_tag", detect_stack_tag(self.source_repository))):
+                                             ("stack_tag", detect_stack_tag(self.source_repository)),
+                                             ("reviewer_specs", reviewer_identity_specs(self.contract["reviewers"]))):
                 if state_key not in self.state:
                     self.state[state_key] = copy.deepcopy(default_value)
                     backfilled = True
@@ -3948,6 +4111,8 @@ class Delivery:
             "secret_ledger_sha256": {}, "policies": policies, "spec_sources": spec_sources,
             "contract_matrix": [], "lessons_snapshot": self.lessons_snapshot(),
             "stack_tag": (self.contract.get("tags") or [detect_stack_tag(self.source_repository)])[0],
+            "task_size": self.contract.get("task_size", "M"),
+            "reviewer_specs": reviewer_identity_specs(self.contract["reviewers"]),
         }
         self.save()
         atomic_write(os.path.join(self.state_dir, "contract.json"), self.contract_bytes.decode("utf-8"))
@@ -4859,7 +5024,7 @@ class Delivery:
                 if not isinstance(raw_stages, list) or not raw_stages:
                     raise DeliveryError("execute response needs a non-empty stages list")
                 max_parallel = self.contract.get("max_parallel_executors", 1)
-                if type(max_parallel) is not int or max_parallel not in (1, 2):
+                if type(max_parallel) is not int or max_parallel not in (1, 2, 3):
                     max_parallel = 1
                 if len(raw_stages) > max_parallel:
                     raise DeliveryError(f"parallel stages exceed max_parallel_executors: {len(raw_stages)} > {max_parallel}")
@@ -5031,7 +5196,7 @@ class Delivery:
             prompt = render(self.template("controller-acceptance.md"), {
                 "contract": prompt_json_text(self.role_contract("controller")), "state_dir": self.state_dir,
                 "phase": phase, "context": prompt_json_text(details)})
-        elif resumed:
+        elif resumed and phase != "plan":
             prompt = render(self.template("controller-resume.md"), {
                 "contract_sha256": self.contract_sha256, "state_dir": self.state_dir,
                 "phase": phase, "context": prompt_json_text(details)})
@@ -5683,8 +5848,9 @@ class Delivery:
             self._recover_parallel_executor_turn(checkpoint)
             return
         stages = checkpoint.get("stages") or []
-        if len(stages) != 2:
-            raise DeliveryError("parallel executor turn requires exactly two stages")
+        max_parallel = self.contract.get("max_parallel_executors", 2)
+        if type(max_parallel) is not int or max_parallel not in (2, 3) or not 2 <= len(stages) <= max_parallel:
+            raise DeliveryError("parallel executor turn requires 2..max_parallel_executors stages (2 or 3)")
         executor = self.contract["executor"]
         cli = role_cli(executor, "executor")
         if cli == "kimi":
@@ -5816,7 +5982,7 @@ class Delivery:
 
         results = [None] * len(lanes)
         with FileLock(os.path.join(self.state_dir, "executor.lock")):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes)) as pool:
                 futures = [pool.submit(run_lane, index) for index in range(len(lanes))]
                 for index, future in enumerate(futures):
                     results[index] = future.result()
@@ -6029,10 +6195,11 @@ class Delivery:
         self.record_product_rejection(checkpoint, active["evidence_sha256"], correction, "deterministic_checks")
 
     def base_ok(self, active):
+        parallel_lanes = active.get("lanes") or []
         parallel_ok = not active.get("parallel") or (
-            len(active.get("lanes") or []) == 2
+            2 <= len(parallel_lanes) <= self.contract.get("max_parallel_executors", 2)
             and all((lane.get("rollout_identity") or {}).get("status") == "verified"
-                    for lane in active.get("lanes") or []))
+                    for lane in parallel_lanes))
         return isinstance(active.get("executor_process"), dict) and not active["executor_failure"] \
             and (active["executor_process"].get("rollout_identity") or {}).get("status") == "verified" \
             and parallel_ok \
@@ -7143,17 +7310,6 @@ class Delivery:
             if lane_status != "verified" or lane.get("executor_failure"):
                 lines.append(f"- parallel lane {lane.get('lane_index', lane.get('index'))} failure: "
                              f"{lane.get('executor_failure') or 'rollout status ' + str(lane_status)}")
-        for failure in active.get("required_change_failures") or []:
-            lines.append(f"- required_change failure: {failure}")
-        if not active.get("required_change_failures"):
-            for item in evidence.get("required_changes") or []:
-                if not item.get("pass"):
-                    lines.append(f"- required_change failure: {item.get('path')}: {item.get('reason')}")
-        violations = active.get("deterministic_review_violations")
-        if violations is None:
-            violations = (evidence.get("deterministic_review") or {}).get("violations") or []
-        for violation in violations:
-            lines.append(f"- deterministic_review violation: {violation}")
         excerpts = []
         for item in active.get("checks") or []:
             if item.get("exit_code") != 0:
@@ -7165,9 +7321,20 @@ class Delivery:
         for item in active.get("artifacts") or []:
             if not item.get("exists"):
                 lines.append(f"- missing required artifact: {item.get('path')}")
+        for failure in active.get("required_change_failures") or []:
+            lines.append(utf8_byte_prefix(f"- required_change failure: {failure}", 2000))
+        if not active.get("required_change_failures"):
+            for item in evidence.get("required_changes") or []:
+                if not item.get("pass"):
+                    lines.append(utf8_byte_prefix(f"- required_change failure: {item.get('path')}: {item.get('reason')}", 2000))
+        violations = active.get("deterministic_review_violations")
+        if violations is None:
+            violations = (evidence.get("deterministic_review") or {}).get("violations") or []
+        for violation in violations:
+            lines.append(utf8_byte_prefix(f"- deterministic_review violation: {violation}", 2000))
         if len(lines) == 1 and not excerpts:
             for failure in evidence.get("failures") or []:
-                lines.append(f"- {failure}")
+                lines.append(utf8_byte_prefix(f"- {failure}", 2000))
         if len(lines) == 1 and not excerpts:
             lines.append("- base_ok is false; inspect published evidence and logs.")
         budget = 32000
@@ -7201,6 +7368,7 @@ class Delivery:
         attempt = {"number": active["number"], "decision": "rejected",
                    "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
                    "tree_sha256": evidence.get("tree_sha256") or active.get("evidence_tree_sha256"),
+                   "review_summary": attempt_review_summary(evidence),
                    "correction": correction, "decision_source": decision_source}
         next_state = copy.deepcopy(self.state)
         next_state["checkpoints"][-1]["attempts"].append(attempt)
@@ -7227,6 +7395,7 @@ class Delivery:
                 detail += "; unmet required_changes: " + "; ".join(item["path"] + ": " + item["reason"] for item in unmet)
             attempt = {"number": active["number"], "decision": "failed", "evidence": self.state["current_evidence"],
                        "evidence_sha256": active["evidence_sha256"], "tree_sha256": evidence["tree_sha256"],
+                       "review_summary": attempt_review_summary(evidence),
                        "correction": detail, "unmet_items": unmet}
             self.state["checkpoints"][-1]["attempts"].append(attempt)
             self.state.update({"pending_controller_decision": None, "pending_correction": None,
@@ -7246,7 +7415,7 @@ class Delivery:
             self.state["status"] = "completed"
             self.state["phase"] = "completed"
             self.state["completed_at"] = utcnow()
-            summary_doc = session_summary(self.state, self.contract.get("task"))
+            summary_doc = session_summary(self.state, self.contract.get("task"), contract=self.contract)
             atomic_json(os.path.join(self.state_dir, "session-summary.json"), summary_doc)
             try:
                 record_run_history(summary_doc, self.source_repository)
@@ -7455,6 +7624,7 @@ class Delivery:
                         attempt = {"number": active["number"], "decision": "accepted",
                                    "evidence": self.state["current_evidence"],
                                    "evidence_sha256": evidence_sha256, "tree_sha256": evidence["tree_sha256"],
+                                   "review_summary": attempt_review_summary(evidence),
                                    "decision_source": "gate_aggregate"}
                         next_state = copy.deepcopy(self.state)
                         next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
@@ -7487,7 +7657,8 @@ class Delivery:
                         lines.extend((evidence.get("deterministic_review") or {}).get("violations") or [])
                     if not lines:
                         lines.append(self.correction_for(evidence, {}))
-                    correction = "\n".join(lines)[:30000]
+                    bounded_lines = [utf8_byte_prefix(str(line), 1200) for line in lines]
+                    correction = utf8_byte_prefix("\n".join(bounded_lines), 32000)
                     self.record_product_rejection(checkpoint, evidence_sha256, correction,
                                                   "reviewer_reject_aggregate")
                     continue
@@ -7520,7 +7691,8 @@ class Delivery:
                 self.state["pending_controller_decision"] = None
                 attempt = {"number": active["number"], "decision": "accepted" if accepted else "rejected",
                            "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
-                           "tree_sha256": evidence["tree_sha256"]}
+                           "tree_sha256": evidence["tree_sha256"],
+                           "review_summary": attempt_review_summary(evidence)}
                 if accepted:
                     next_state = copy.deepcopy(self.state)
                     next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
@@ -7852,6 +8024,7 @@ def owner_confirmation_summary(contract):
             "artifacts": copy.deepcopy(contract["definition_of_done"]["artifacts"]),
             "checks": checks, "roles": roles, "budgets": summary_budgets,
             "max_parallel_executors": contract.get("max_parallel_executors", 2),
+            "task_size": contract.get("task_size", "M"),
             "executor_check_policy": contract.get("executor_check_policy", "launcher_only"),
             "executor_context": copy.deepcopy(contract["executor_context"]),
             "review_context": copy.deepcopy(contract["review_context"]),
@@ -8181,7 +8354,7 @@ def amend_budgets(contract_path, state_dir, confirmed_sha256):
         source = json.loads(new_contract_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ContractError("amended contract must be valid UTF-8 JSON") from exc
-    new_contract = validate_contract(source, os.path.dirname(contract_path))
+    new_contract = validate_contract(source, os.path.dirname(contract_path), enforce_reviewer_floor=False)
     canonical_state = os.path.realpath(os.path.abspath(state_dir))
     recovered = recover_budget_amendment_journal(contract_path, canonical_state, new_contract_bytes, new_digest)
     if recovered is not None:
@@ -8211,7 +8384,8 @@ def amend_budgets(contract_path, state_dir, confirmed_sha256):
                   if item.get("status") in ("intended", "started", "reconciliation_required")]
     if unresolved:
         raise DeliveryError("budget amendment requires reconciliation of unresolved external intents first")
-    old_contract = validate_contract(json.loads(old_contract_bytes.decode("utf-8")), canonical_state)
+    old_contract = validate_contract(json.loads(old_contract_bytes.decode("utf-8")), canonical_state,
+                                     enforce_reviewer_floor=False)
     changes = compare_amended_budgets(old_contract, new_contract)
 
     instance = Delivery(contract_path, canonical_state, confirmed_sha256)
@@ -8307,7 +8481,7 @@ def migrate_state(contract_path, state_dir, confirmed_sha256):
         source = json.loads(contract_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ContractError("migration contract must be valid UTF-8 JSON") from exc
-    contract = validate_contract(source, os.path.dirname(contract_path))
+    contract = validate_contract(source, os.path.dirname(contract_path), enforce_reviewer_floor=False)
     canonical_state = os.path.realpath(os.path.abspath(state_dir))
     state_path = os.path.join(canonical_state, "state.json")
     old_contract_path = os.path.join(canonical_state, "contract.json")
@@ -8799,15 +8973,19 @@ def print_status(state_dir, as_json=False):
     if not valid:
         raise DeliveryError("saved state has an invalid structure")
     task = None
+    saved_contract = None
     contract_path = os.path.join(os.path.dirname(state_path), "contract.json")
     if os.path.isfile(contract_path):
         try:
             saved_contract = load_json(contract_path)
-            if isinstance(saved_contract, dict) and isinstance(saved_contract.get("task"), str):
+            if not isinstance(saved_contract, dict):
+                saved_contract = None
+            elif isinstance(saved_contract.get("task"), str):
                 task = saved_contract["task"]
         except (DeliveryError, OSError):
+            saved_contract = None
             task = None
-    summary_doc = session_summary(state, task)
+    summary_doc = session_summary(state, task, contract=saved_contract)
     if as_json:
         state = copy.deepcopy(state)
         state["usage_summary"] = usage_summary(state)
@@ -8824,6 +9002,15 @@ def print_status(state_dir, as_json=False):
         print(f"EXECUTOR_SESSION={state['executor_session_id'] or '-'}")
         print(f"UNRESOLVED_INTENTS={sum(item.get('status') in ('intended', 'started', 'reconciliation_required') for item in state.get('intents', []))}")
         print(f"ACTUAL_TOTAL_TOKENS={summary_doc['tokens']['total']}")
+        for reviewer_id in sorted(summary_doc.get("reviewers") or {}):
+            rstats = summary_doc["reviewers"][reviewer_id]
+            rv = rstats["verdicts"]
+            fbs = rstats["findings_by_severity"]
+            nbs = rstats["new_findings_by_severity"]
+            print(f"REVIEWER_STATS={reviewer_id} model={rstats.get('model')} effort={rstats.get('effort')} "
+                  f"pass={rv['pass']} reject={rv['reject']} invalid={rv['invalid']} "
+                  f"P0={fbs.get('P0', 0)} P1={fbs.get('P1', 0)} new_P0={nbs.get('P0', 0)} new_P1={nbs.get('P1', 0)} "
+                  f"prior_open_repeats={rstats['prior_open_repeats']} total_tokens={rstats['total_tokens']}")
         summary_path = os.path.join(os.path.dirname(state_path), "session-summary.json")
         if os.path.isfile(summary_path):
             print(f"SESSION_SUMMARY={summary_path}")

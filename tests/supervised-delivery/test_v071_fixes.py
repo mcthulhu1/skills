@@ -1,6 +1,7 @@
 """Regression tests for v0.7.1 review fixes (P1/P2 from SD-Review)."""
 import builtins
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -206,16 +207,157 @@ class PatchMatrixAndHygieneAndVersionTest(unittest.TestCase):
         self.assertEqual(parsed, {"thinking": {"effort": "max"}})
         self.assertEqual([c[0] for c in calls], ["/toolcache/py313", "/usr/bin/python3"])
 
-    def test_version_bumped_to_0_7_1_everywhere(self):
-        self.assertEqual(delivery.VERSION, "0.7.1")
+    def test_version_bumped_everywhere(self):
+        self.assertEqual(delivery.VERSION, "0.8.0")
         plugin_json = json.loads((PLUGIN.parent.parent / ".claude-plugin" / "plugin.json").read_text())
-        self.assertEqual(plugin_json["version"], "0.7.1")
+        self.assertEqual(plugin_json["version"], "0.8.0")
         skill_text = (PLUGIN / "SKILL.md").read_text()
-        self.assertIn('  version: "0.7.1"', skill_text)
+        self.assertIn('  version: "0.8.0"', skill_text)
         changelog = (PLUGIN.parent.parent / "CHANGELOG.md").read_text()
-        self.assertRegex(changelog, r"(?m)^## \[0\.7\.1\] - \d{4}-\d{2}-\d{2}$")
+        self.assertRegex(changelog, r"(?m)^## \[0\.8\.0\] - \d{4}-\d{2}-\d{2}$")
         identity = delivery.build_identity()
         self.assertTrue(identity["manifest_matches"], identity)
+
+
+class _StopPolishLoop(Exception):
+    pass
+
+
+class PostV071P2PolishTest(unittest.TestCase):
+    def setUp(self):
+        fake_mode = unittest.mock.patch.dict(os.environ, {"SUPERVISED_DELIVERY_OFFLINE_FAKE": "1"})
+        fake_mode.start()
+        self.addCleanup(fake_mode.stop)
+
+    def _initialized_instance(self):
+        fixture = Fixture()
+        self.addCleanup(fixture.close)
+        fixture.write_contract()
+        digest = hashlib.sha256(fixture.contract_path.read_bytes()).hexdigest()
+        with unittest.mock.patch.dict(os.environ, fixture.environment()):
+            instance = delivery.Delivery(str(fixture.contract_path), str(fixture.state), digest)
+            instance.initialize()
+        return fixture, instance
+
+    def test_aggregate_correction_multibyte_utf8_bound_keeps_later_ids(self):
+        fixture, instance = self._initialized_instance()
+        reviews = []
+        for index in range(25):
+            rid = f"rev-{index:02d}"
+            reviews.append({
+                "id": rid, "exit_code": 0, "verdict_error": None,
+                "verdict": {"verdict": "reject", "summary": "formula mismatch", "findings": [{
+                    "id": f"F{index:02d}", "severity": "P1", "spec_ref": "M1", "file": "result.txt:1",
+                    "scenario": "input", "expected": "ожидаемое значение", "actual": "фактическое значение",
+                    "minimal_fix": "ф" * 2500,
+                }], "notes": [], "missing_evidence": [], "observations": []},
+            })
+        rel_evidence = "checkpoints/0001/attempt-01/evidence-01.json"
+        evidence_abs = os.path.join(instance.state_dir, rel_evidence)
+        os.makedirs(os.path.dirname(evidence_abs), exist_ok=True)
+        tree_hash = hashlib.sha256(delivery.json_text(
+            delivery.snapshot_tree(instance.repository)).encode("utf-8")).hexdigest()
+        evidence_doc = {
+            "checkpoint": 1, "attempt": 1, "reviews": reviews, "tree_sha256": tree_hash,
+            "deterministic_ok": False, "rollout_identity": {"status": "verified"},
+            "failures": [], "deterministic_review": {"violations": []},
+        }
+        raw = json.dumps(evidence_doc, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        with open(evidence_abs, "wb") as stream:
+            stream.write(raw)
+        checkpoint = {"number": 1, "name": "cp", "instruction": "do", "final": True,
+                      "checks": ["content"], "artifacts": [], "attempts": [], "matrix_rows": []}
+        instance.state["checkpoints"] = [checkpoint]
+        instance.state.update({
+            "current_checkpoint": 1, "phase": "evaluate", "status": "running",
+            "current_evidence": rel_evidence, "intents": [], "read_only_turn": None,
+            "active_attempt": {
+                "number": 1, "evidence": rel_evidence, "evidence_sha256": hashlib.sha256(raw).hexdigest(),
+                "evidence_tree_sha256": tree_hash, "reviews": reviews,
+            },
+        })
+        instance.verify_evidence_logs = lambda evidence: None
+        captured = {}
+
+        def stop_at_rejection(_checkpoint, _evidence_sha256, correction, source):
+            captured["correction"] = correction
+            captured["source"] = source
+            raise _StopPolishLoop()
+
+        with unittest.mock.patch.dict(os.environ, fixture.environment()), \
+                unittest.mock.patch.object(instance, "record_product_rejection", side_effect=stop_at_rejection):
+            with self.assertRaises(_StopPolishLoop):
+                instance.run_state_machine()
+
+        correction = captured["correction"]
+        self.assertEqual(captured["source"], "reviewer_reject_aggregate")
+        encoded = correction.encode("utf-8")
+        self.assertLessEqual(len(encoded), 32000)
+        self.assertNotIn(b"\xef\xbf\xbd", encoded)
+        for index in (0, 10, 20, 24):
+            self.assertIn(f"[F{index:02d}]", correction)
+        self.assertTrue(all(len(line.encode("utf-8")) <= 1200 or line.startswith("Reviewer ")
+                            for line in correction.splitlines()))
+
+    def test_deterministic_correction_prioritizes_short_check_and_artifact_lines(self):
+        import tempfile
+        instance = object.__new__(delivery.Delivery)
+        with tempfile.TemporaryDirectory(prefix="sd-p2-det-corr-") as td:
+            instance.state_dir = td
+            active = {
+                "number": 1, "executor_failure": None, "lanes": [],
+                "required_change_failures": ["expected string missing " + "д" * 4000],
+                "deterministic_review_violations": [f"v{idx} " + "я" * 4000 for idx in range(30)],
+                "checks": [
+                    {"id": "unit-alpha", "exit_code": 1},
+                    {"id": "unit-beta", "exit_code": 2},
+                    {"id": "lint-gamma", "exit_code": 3},
+                    {"id": "schema-delta", "exit_code": 4},
+                ],
+                "artifacts": [{"path": "out/result.txt", "exists": False}],
+            }
+            evidence = {"rollout_identity": {"status": "verified"}, "required_changes": [],
+                        "failures": [], "deterministic_review": {"violations": active["deterministic_review_violations"]}}
+            out = instance.build_deterministic_correction(active, evidence)
+
+        self.assertLessEqual(len(out.encode("utf-8")), 32000)
+        self.assertNotIn("\ufffd", out)
+        for line in ("- check unit-alpha exited 1 (expected 0)", "- check unit-beta exited 2 (expected 0)",
+                     "- check lint-gamma exited 3 (expected 0)", "- check schema-delta exited 4 (expected 0)",
+                     "- missing required artifact: out/result.txt"):
+            self.assertIn(line, out)
+
+    def test_resumed_plan_uses_full_controller_template_and_evaluate_keeps_resume(self):
+        fixture, instance = self._initialized_instance()
+        instance.state["controller_session_id"] = "existing-controller-session"
+
+        def render_turn(phase):
+            kwargs = {}
+            if phase == "evaluate":
+                instance.state["current_evidence"] = "checkpoints/0001/attempt-01/evidence-01.json"
+                kwargs = {"evidence": {"path": instance.state["current_evidence"]},
+                          "evidence_sha256": "f" * 64}
+            with unittest.mock.patch.dict(os.environ, fixture.environment()), \
+                    unittest.mock.patch.object(instance, "admit_call", side_effect=_StopPolishLoop()):
+                with self.assertRaises(_StopPolishLoop):
+                    instance.controller_turn(phase, **kwargs)
+            prompts = sorted((fixture.state / "turns").glob("controller-*/prompt.txt"))
+            return prompts[-1].read_text(encoding="utf-8")
+
+        plan_prompt = render_turn("plan")
+        self.assertIn("## Plan phase", plan_prompt)
+        self.assertIn("Author Pre-Flight contract matrix", plan_prompt)
+        self.assertNotIn("You are the same read-only controller resumed in its assigned session.", plan_prompt)
+
+        evaluate_prompt = render_turn("evaluate")
+        self.assertIn("You are the same read-only controller resumed in its assigned session.", evaluate_prompt)
+
+    def test_v2_reviewer_template_footers_state_empty_missing_evidence_for_reject(self):
+        v2 = PLUGIN / "templates" / "v2"
+        interactive = (v2 / "reviewer.md").read_text(encoding="utf-8")
+        one_shot = (v2 / "reviewer-one-shot.md").read_text(encoding="utf-8")
+        self.assertIn("reject requires >=1 P0/P1 finding and empty missing_evidence;", interactive)
+        self.assertIn("reject needs >=1 P0/P1 finding and empty missing_evidence;", one_shot)
 
 
 if __name__ == "__main__":
