@@ -113,12 +113,29 @@
       "external_call": true,
       "timeout_seconds": 900,
       "max_calls": 10
+    },
+    {
+      "id": "pi-deepseek",
+      "cli": "pi",
+      "review_mode": "interactive",
+      "command": ["pi"],
+      "model": "deepseek-v4.1-flash",
+      "provider": "opencode-go",
+      "effort": "max",
+      "home": "~/.pi/agent",
+      "estimated_tokens": 15000,
+      "access_mode": "subscription",
+      "requirements": "Report ALL confirmed blocking P0/P1 defects in one pass (no count cap): reachable violation of verbatim spec, Contract Matrix row, or scope on a reachable path, with file:line, scenario, expected vs actual and minimal_fix. Flag missing tests ONLY for an explicit Contract Matrix row or spec acceptance criterion (cite row ID); never hypothetical edge cases, style nits or speculative hardening (use non-blocking notes strings; P2 items in findings auto-demote to notes). Observations must copy observation.reference verbatim from ALLOWED OBSERVATION REFERENCES. On delta repair review keep exact open_findings item id for still-unfixed prior findings and report only fix-introduced P0/P1 regressions with kind fix_regression and caused_by diff hunk.",
+      "required": true,
+      "external_call": true,
+      "timeout_seconds": 900,
+      "max_calls": 10
     }
   ],
   "budgets": {
     "controller_turns": 80,
     "executor_turns": 80,
-    "reviewer_calls": 40,
+    "reviewer_calls": 60,
     "check_invocations": 400,
     "wall_seconds": 14400,
     "max_attempts_per_checkpoint": 3
@@ -127,6 +144,7 @@
     "controller:{\"command\":[\"kimi\"],\"model\":\"k3.2-flash\",\"provider\":\"openai\",\"effort\":\"high\",\"service_type\":\"kimi\",\"service_vendor\":\"moonshot\",\"service_endpoint\":\"https://api.kimi.ai/coding/v1\",\"model_alias\":\"kimi-code/k3.2-flash\"}",
     "executor:{\"command\":[\"pi-muse\"],\"model\":\"muse-ember-1.1\",\"provider\":\"opencode-go\",\"effort\":\"max\"}",
     "reviewer:kimi:{\"command\":[\"kimi\"],\"model\":\"k3.2-flash\",\"provider\":\"openai\",\"effort\":\"max\",\"service_type\":\"kimi\",\"service_vendor\":\"moonshot\",\"service_endpoint\":\"https://api.kimi.ai/coding/v1\",\"model_alias\":\"kimi-code/k3.2-flash\"}",
-    "reviewer:pi-muse:{\"command\":[\"pi-muse\"],\"model\":\"muse-ember-1.1\",\"provider\":\"opencode-go\",\"effort\":\"max\"}"
+    "reviewer:pi-muse:{\"command\":[\"pi-muse\"],\"model\":\"muse-ember-1.1\",\"provider\":\"opencode-go\",\"effort\":\"max\"}",
+    "reviewer:pi-deepseek:{\"command\":[\"pi\"],\"model\":\"deepseek-v4.1-flash\",\"provider\":\"opencode-go\",\"effort\":\"max\"}"
   ]
 }

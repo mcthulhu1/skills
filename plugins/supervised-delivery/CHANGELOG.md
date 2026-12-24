@@ -2,6 +2,13 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.10.2] - 2026-12-24
+
+### Changed
+
+- Mandatory reviewer floor now requires all three reviewers for **every** `task_size` (`S`, `M` and `L`): Kimi `k3.2-flash` `effort: max`, `pi-muse` `muse-ember-1.1` `effort: max`, and plain `pi` `deepseek-v4.1-flash` `effort: max` (previously the plain-`pi` DeepSeek reviewer was required only for `task_size: "L"`). Fresh real contracts omitting DeepSeek now fail `validate`/`run` with exit 2 `ContractError`; resume of an existing `state.json`, `amend-budgets`, `migrate` and offline fake runs still bypass the floor unchanged.
+- `contract.example.json` now includes the `pi-deepseek` reviewer (`command: ["pi"]`, `provider: "opencode-go"`, `home: "~/.pi/agent"`, `review_mode: "interactive"`, `required: true`) and its exact `reviewer:pi-deepseek:...` canonical action in `authorized_external_actions`, and raises example `budgets.reviewer_calls` from 40 to 60 for three mandatory reviewers. README and `SKILL.md` updated accordingly. Plugin version `0.10.2`.
+
 ## [0.10.1] - 2026-12-24
 
 ### Fixed

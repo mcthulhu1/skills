@@ -30,7 +30,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -412,8 +412,8 @@ def required_reviewer_gaps(reviewers, task_size):
         gaps.append("kimi k3.2-flash effort max")
     if not found_pi_muse:
         gaps.append("pi-muse muse-ember-1.1 effort max")
-    if task_size == "L" and not found_pi_deepseek:
-        gaps.append("plain pi deepseek-v4.1-flash effort max (required for task_size L)")
+    if not found_pi_deepseek:
+        gaps.append("plain pi deepseek-v4.1-flash effort max (required for all task sizes S, M and L)")
     return gaps
 
 
