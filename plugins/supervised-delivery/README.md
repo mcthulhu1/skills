@@ -209,7 +209,7 @@ Validation does not create the validation state directory. The migration state d
 
 ## Development and tests
 
-From the repository root (parallel stdlib runner — default `min(8, cpu_count)` workers, one test per atomic claim, verifies exact discovery count):
+From the repository root (parallel stdlib runner — default `min(8, cpu_count)` workers, one test per atomic claim, verifies exact result/discovery counts; platform-conditional skips count in `testsRun` and are allowed, while missing or duplicate results fail):
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 tests/supervised-delivery/run_parallel.py

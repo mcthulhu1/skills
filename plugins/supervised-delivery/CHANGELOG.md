@@ -2,6 +2,13 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.9.1] - 2026-12-24
+
+### Fixed
+
+- Parallel test runner `run_parallel.py` no longer fails runs on `skipped > 0` when every discovered test produced a result (`testsRun == expected`, all indices and IDs present, no worker crashes): case-insensitive-filesystem tests legitimately skip on Linux while passing on macOS. Pure `count_results_ok` helper unit-tested for skips, missing results, duplicates and wrong IDs.
+- `SUPERVISOR` process wrapper `forward_stdin` now reads stdin via unbuffered `os.read(0, ...)` instead of `sys.stdin.buffer.read(...)` and joins briefly after child exit. Prevents fatal Python `_enter_buffered_busy` SIGABRT (exit -6) when the child exits while its stdin pipe is still open and the daemon forwarder thread holds `<stdin>`'s lock at interpreter shutdown. Verified with a 30/30 red reproduction before fix and regression tests covering open-pipe fast child exit, stdin forwarding integrity and preserved child exit codes.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added

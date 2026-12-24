@@ -7,7 +7,7 @@ description: >-
   and accepted-only application. Use for controller/executor delivery, supervised implementation, checkpoint
   delegation or recovery. Exact authorization is required for every external action.
 metadata:
-  version: "0.9.0"
+  version: "0.9.1"
 ---
 
 # Supervised delivery

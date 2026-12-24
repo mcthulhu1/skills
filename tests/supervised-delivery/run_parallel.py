@@ -149,6 +149,14 @@ def run_worker(work_dir, total):
     os._exit(0)
 
 
+def count_results_ok(results, expected, all_ids):
+    # unittest counts skipped tests in testsRun; platform-conditional skips are valid results.
+    tests_run = sum(r["testsRun"] for r in results)
+    seen_ids = sorted(r["id"] for r in results)
+    return (tests_run == expected and seen_ids == sorted(all_ids)
+            and len(results) == expected and len({r["index"] for r in results}) == expected)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -305,8 +313,7 @@ def main(argv=None):
     for text in unexpected:
         print(f"\n=== WORKER EXCEPTION ===\n{text}", file=sys.stderr)
 
-    count_ok = (tests_run == expected and seen_ids == sorted(all_ids)
-                and len(set(r["index"] for r in results)) == expected and not skipped)
+    count_ok = count_results_ok(results, expected, all_ids)
     if not count_ok:
         print(f"\nParallel run verification mismatch: expected={expected}, testsRun={tests_run}, "
               f"results={len(results)}, skipped={skipped}", file=sys.stderr)

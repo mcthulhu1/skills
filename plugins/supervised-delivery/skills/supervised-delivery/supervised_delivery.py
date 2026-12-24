@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -2284,21 +2284,25 @@ if start_marker != '-':
 started.write(b'S')
 started.close()
 def forward_stdin():
+    # Unbuffered os.read(0) never holds <stdin>'s BufferedReader lock at interpreter shutdown.
     try:
         while True:
-            data = sys.stdin.buffer.read(1024 * 1024)
+            data = os.read(0, 1024 * 1024)
             if not data:
                 break
             child.stdin.write(data)
             child.stdin.flush()
-    except (BrokenPipeError, OSError):
+    except OSError:
         pass
     try:
         child.stdin.close()
     except OSError:
         pass
-threading.Thread(target=forward_stdin, daemon=True).start()
-raise SystemExit(child.wait())
+forwarder = threading.Thread(target=forward_stdin, daemon=True)
+forwarder.start()
+code = child.wait()
+forwarder.join(timeout=1.0)
+raise SystemExit(code)
 """
 
 
