@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -3409,6 +3409,23 @@ def normalize_v2_verdict(candidate, checkpoint, attempt, evidence_digest, allowe
     return normalized
 
 
+def merge_contract_matrix(existing, incoming):
+    merged = copy.deepcopy(existing or [])
+    known = {row["id"] for row in merged if isinstance(row, dict) and "id" in row}
+    for row in incoming or []:
+        if row["id"] not in known:
+            merged.append(copy.deepcopy(row))
+            known.add(row["id"])
+    return merged
+
+
+def utf8_byte_prefix(text, max_bytes):
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", "ignore")
+
+
 def prompt_argument(prompt, path, role):
     if len(prompt.encode("utf-8")) <= 32768:
         return prompt
@@ -4782,7 +4799,9 @@ class Delivery:
                     raise DeliveryError("parallel stage writes must be unique")
                 return list(raw_writes)
 
-            matrix_ids = None
+            state_matrix = (getattr(self, "state", None) or {}).get("contract_matrix") or []
+            state_matrix_ids = {row["id"] for row in state_matrix if isinstance(row, dict) and "id" in row}
+            matrix_ids = state_matrix_ids
             if "contract_matrix" in response:
                 matrix = response["contract_matrix"]
                 if not isinstance(matrix, list) or not matrix or len(matrix) > CONTRACT_MATRIX_MAX_ROWS:
@@ -4801,10 +4820,7 @@ class Delivery:
                 if len(prompt_json_text(normalized_matrix).encode("utf-8")) > CONTRACT_MATRIX_MAX_BYTES:
                     raise DeliveryError("contract_matrix exceeds its byte size cap")
                 response["contract_matrix"] = normalized_matrix
-                matrix_ids = seen_matrix_ids
-            else:
-                state_matrix = (getattr(self, "state", None) or {}).get("contract_matrix") or []
-                matrix_ids = {row["id"] for row in state_matrix if isinstance(row, dict) and "id" in row}
+                matrix_ids = seen_matrix_ids | state_matrix_ids
 
             def validate_matrix_rows(raw, label):
                 if raw is None:
@@ -6516,10 +6532,11 @@ class Delivery:
         return sorted(refs)
 
     def validate_reviewer_verdict(self, candidate, current_evidence, checkpoint, attempt, evidence_digest,
-                                  mode="interactive"):
+                                  mode="interactive", allowed_refs=None):
         if int(self.policy("verdict_format")) == 2:
-            return normalize_v2_verdict(candidate, checkpoint["number"], attempt, evidence_digest,
-                                        self.observation_reference_set(current_evidence, mode))
+            if allowed_refs is None:
+                allowed_refs = self.observation_reference_set(current_evidence, mode)
+            return normalize_v2_verdict(candidate, checkpoint["number"], attempt, evidence_digest, allowed_refs)
         if type(candidate.get("checkpoint")) is not int or type(candidate.get("attempt")) is not int \
                 or candidate.get("checkpoint") != checkpoint["number"] or candidate.get("attempt") != attempt \
                 or candidate.get("evidence_sha256") != evidence_digest:
@@ -6556,10 +6573,11 @@ class Delivery:
             if isinstance(decoded, str):
                 plain = decoded.strip()
         if int(self.policy("verdict_format")) == 2 and plain.startswith("insufficient_evidence:"):
-            return {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest,
-                    "verdict": "needs_evidence", "summary": plain, "findings": [],
-                    "missing_evidence": [{"path": "unspecified-in-message (see summary)", "reason": plain}],
-                    "notes": [], "observations": []}
+            return redact_value({"checkpoint": checkpoint["number"], "attempt": attempt,
+                                "evidence_sha256": evidence_digest,
+                                "verdict": "needs_evidence", "summary": plain, "findings": [],
+                                "missing_evidence": [{"path": "unspecified-in-message (see summary)", "reason": plain}],
+                                "notes": [], "observations": []})
         return redact_value(parse_json_document(text, label))
 
     def verify_saved_reviewer_identity(self, result, reviewer):
@@ -6599,7 +6617,7 @@ class Delivery:
         return identity
 
     def _reviewer_kimi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest,
-                               mode="interactive"):
+                               mode="interactive", allowed_refs=None):
         session_id = None
         stage = "verdict"
         try:
@@ -6622,7 +6640,8 @@ class Delivery:
             stage = "verdict"
             candidate = self.parse_reviewer_candidate_text(candidate_text, f"reviewer {reviewer_id}",
                                                           checkpoint, attempt, evidence_digest)
-            candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest, mode)
+            candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest,
+                                                      mode, allowed_refs=allowed_refs)
             stage = "identity"
             try:
                 accepted_identity, _accepted_usage = verify_kimi_session(session_id, reviewer)
@@ -6658,7 +6677,7 @@ class Delivery:
             return None, str(exc)
 
     def _reviewer_pi_verdict(self, reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, session_dir, expected_session_id,
-                             mode="interactive"):
+                             mode="interactive", allowed_refs=None):
         session_id = None
         stage = "verdict"
         try:
@@ -6687,7 +6706,8 @@ class Delivery:
             stage = "verdict"
             candidate = self.parse_reviewer_candidate_text(final_text, f"reviewer {reviewer_id}",
                                                           checkpoint, attempt, evidence_digest)
-            candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest, mode)
+            candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest,
+                                                      mode, allowed_refs=allowed_refs)
             stage = "identity"
             try:
                 accepted_identity = verify_pi_session(session_id, reviewer, session_dir, self.repository)
@@ -6725,6 +6745,8 @@ class Delivery:
             raise DeliveryError("published evidence changed before reviewer input was prepared")
         evidence = json.loads(evidence_bytes.decode("utf-8"))
         self.verify_evidence_logs(evidence)
+        allowed_refs = self.observation_reference_set(evidence, mode) \
+            if int(self.policy("verdict_format")) == 2 else None
         base_text = json_text(self.reviewer_evidence(evidence))
         base_hash = hashlib.sha256(base_text.encode("utf-8")).hexdigest()
         for previous in self.state["active_attempt"]["reviews"]:
@@ -6754,7 +6776,8 @@ class Delivery:
                             validation_copy = {key: value for key, value in verdict.items()
                                                if key not in ("thread_id", "identity_sha256")}
                             normalized = self.validate_reviewer_verdict(
-                                validation_copy, json.loads(base_text), checkpoint, attempt, expected_hash, mode)
+                                validation_copy, json.loads(base_text), checkpoint, attempt, expected_hash, mode,
+                                allowed_refs=allowed_refs)
                             if "thread_id" in verdict:
                                 normalized["thread_id"] = verdict["thread_id"]
                             if "identity_sha256" in verdict:
@@ -6819,8 +6842,7 @@ class Delivery:
                 for source in spec_sources)
             prompt += ("\n\nVERBATIM SPEC SOURCES (exact frozen specification text; authoritative over paraphrase):\n"
                        + spec_block)
-        if int(self.policy("verdict_format")) == 2:
-            allowed_refs = self.observation_reference_set(current_evidence, mode)
+        if allowed_refs is not None:
             prompt += ("\n\nALLOWED OBSERVATION REFERENCES (copy observation.reference verbatim from this JSON array):\n"
                        + json.dumps(allowed_refs, ensure_ascii=False))
             if retry_feedback:
@@ -6867,8 +6889,8 @@ class Delivery:
                 command += ["--no-tools", "--no-mcp"]
             else:
                 command += ["--tools", "read,grep,find,ls", "--no-mcp"]
-            command += ["--session-dir", reviewer_pi_session_dir, "--session-id", reviewer_pi_session_id,
-                        "--", prompt_argument(prompt, prompt_path, f"reviewer {reviewer_id}")]
+            command += ["--session-dir", reviewer_pi_session_dir, "--session-id", reviewer_pi_session_id]
+            stdin_text = prompt
         binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
         intent = self.admit_call("reviewer", reviewer_id, directory, command, binding,
                                  protocol_retry=bool(force_new))
@@ -6928,7 +6950,7 @@ class Delivery:
                 candidate = self.parse_reviewer_candidate_text(aux_text, f"reviewer {reviewer_id}",
                                                               checkpoint, attempt, evidence_digest)
                 candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt,
-                                                          evidence_digest, mode)
+                                                          evidence_digest, mode, allowed_refs=allowed_refs)
                 stage = "identity"
                 try:
                     accepted_identity = verify_codex_rollout(thread_id, reviewer, self.repository)
@@ -6957,11 +6979,12 @@ class Delivery:
                         pass
         elif reviewer_cli == "kimi":
             verdict, verdict_error = self._reviewer_kimi_verdict(
-                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, mode)
+                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, mode,
+                allowed_refs=allowed_refs)
         else:
             verdict, verdict_error = self._reviewer_pi_verdict(
                 reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest,
-                reviewer_pi_session_dir, reviewer_pi_session_id, mode)
+                reviewer_pi_session_dir, reviewer_pi_session_id, mode, allowed_refs=allowed_refs)
         result.update({"id": reviewer_id, "argv": command, "cwd": self.repository,
                        "stdout": relative_path(directory, self.state_dir) + "/stdout.log",
                        "stderr": relative_path(directory, self.state_dir) + "/stderr.log",
@@ -7131,22 +7154,35 @@ class Delivery:
             violations = (evidence.get("deterministic_review") or {}).get("violations") or []
         for violation in violations:
             lines.append(f"- deterministic_review violation: {violation}")
+        excerpts = []
         for item in active.get("checks") or []:
             if item.get("exit_code") != 0:
                 lines.append(f"- check {item.get('id')} exited {item.get('exit_code')} (expected 0)")
                 for stream_name in ("stdout", "stderr"):
                     excerpt = log_excerpt(item.get(stream_name))
                     if excerpt:
-                        lines.append(f"  {stream_name} tail:\n{excerpt}")
+                        excerpts.append(f"  {stream_name} tail ({item.get('id')}):\n{excerpt}")
         for item in active.get("artifacts") or []:
             if not item.get("exists"):
                 lines.append(f"- missing required artifact: {item.get('path')}")
-        if len(lines) == 1:
+        if len(lines) == 1 and not excerpts:
             for failure in evidence.get("failures") or []:
                 lines.append(f"- {failure}")
-        if len(lines) == 1:
+        if len(lines) == 1 and not excerpts:
             lines.append("- base_ok is false; inspect published evidence and logs.")
-        return "\n".join(lines)[:30000]
+        budget = 32000
+        selected = [utf8_byte_prefix("\n".join(lines), budget)]
+        used = len(selected[0].encode("utf-8"))
+        for excerpt in excerpts:
+            remaining = budget - used - 1
+            if remaining <= 0:
+                break
+            piece = utf8_byte_prefix(excerpt, min(remaining, 6000))
+            if not piece or used + len(piece.encode("utf-8")) + 1 > budget:
+                continue
+            selected.append(piece)
+            used += len(piece.encode("utf-8")) + 1
+        return "\n".join(selected)
 
     def record_product_rejection(self, checkpoint, evidence_sha256, correction, decision_source):
         unresolved = next((item for item in self.state.get("intents", [])
@@ -7340,10 +7376,8 @@ class Delivery:
                     checkpoint["parallel"] = True
                     checkpoint["required_changes"] = copy.deepcopy(decision.get("required_changes", []))
                 next_state = copy.deepcopy(self.state)
-                if "contract_matrix" in decision and decision["contract_matrix"] is not None:
-                    next_state["contract_matrix"] = copy.deepcopy(decision["contract_matrix"])
-                else:
-                    next_state.setdefault("contract_matrix", copy.deepcopy(self.state.get("contract_matrix") or []))
+                next_state["contract_matrix"] = merge_contract_matrix(
+                    self.state.get("contract_matrix"), decision.get("contract_matrix"))
                 next_state["checkpoints"].append(checkpoint)
                 next_state.update({"current_checkpoint": number, "pending_instruction": decision["instruction"],
                                    "pending_correction": None, "phase": "executor"})
@@ -8516,9 +8550,25 @@ def validate_reconciled_process(instance, intent, process):
         input_path = os.path.join(directory, "evidence-input.json")
         if sha256_file(input_path) != intent["binding"]["evidence_sha256"]:
             raise DeliveryError("reconciled reviewer evidence input differs")
-        instance.validate_reviewer_verdict(verdict, load_json(input_path),
-                                           {"number": intent["binding"]["checkpoint"]}, intent["binding"]["attempt"],
-                                           intent["binding"]["evidence_sha256"])
+        if int(instance.policy("verdict_format")) == 2:
+            intent_argv = intent.get("argv") or []
+            reviewer_mode = "one_shot" if ("--no-tools" in intent_argv or "--output-schema" in intent_argv) \
+                else "interactive"
+            active = instance.state.get("active_attempt") or {}
+            full_evidence = instance.state.get("current_evidence_document")
+            if not isinstance(full_evidence, dict) and active.get("evidence"):
+                full_evidence = load_json(os.path.join(instance.state_dir, active["evidence"]))
+            if not isinstance(full_evidence, dict) or not (full_evidence.get("review_bundle") or {}).get("path"):
+                full_evidence = load_json(input_path)
+            instance.validate_reviewer_verdict(
+                verdict, load_json(input_path),
+                {"number": intent["binding"]["checkpoint"]}, intent["binding"]["attempt"],
+                intent["binding"]["evidence_sha256"], reviewer_mode,
+                allowed_refs=instance.observation_reference_set(full_evidence, reviewer_mode))
+        else:
+            instance.validate_reviewer_verdict(verdict, load_json(input_path),
+                                               {"number": intent["binding"]["checkpoint"]}, intent["binding"]["attempt"],
+                                               intent["binding"]["evidence_sha256"])
         if reviewer_cli == "codex":
             if response.get("usage") != process.get("usage") or not response["completed"] or response["is_error"]:
                 raise DeliveryError("reconciled reviewer Codex response is invalid")
@@ -8685,9 +8735,10 @@ def resolve_review_block(state_dir):
         with FileLock(os.path.join(canonical_state, "run.lock")) as run_lock:
             instance.run_lock = run_lock
             state = load_json(os.path.join(canonical_state, "state.json"))
-            pending = state.get("pending_owner_action") or {}
-            if state.get("phase") != "awaiting_owner" or pending.get("kind") not in (
-                    "reviewer_protocol_failed", "reviewer_evidence_blocked"):
+            pending = state.get("pending_owner_action")
+            if state.get("phase") != "awaiting_owner" or not isinstance(pending, dict) \
+                    or pending.get("kind") not in (
+                        "reviewer_protocol_failed", "reviewer_evidence_blocked"):
                 raise ContractError("no reviewer protocol or evidence block awaits owner resolution")
             reviewer_id = pending.get("reviewer_id")
             active = state.get("active_attempt") or {}

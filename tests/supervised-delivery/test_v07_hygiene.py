@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -33,15 +34,32 @@ max_context_size = 1048576
 '''
 
 
+TOML_PARSE_SCRIPT = "import json,sys,tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))"
+
+
 def parse_toml_checked(text):
     try:
         import tomllib  # type: ignore
     except ImportError:
-        completed = subprocess.run(
-            ["/opt/homebrew/bin/python3.13", "-c",
-             "import json,sys,tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))"],
-            input=text.encode("utf-8"), capture_output=True, timeout=20, check=True)
-        return json.loads(completed.stdout.decode("utf-8"))
+        candidates = []
+        for name in ("python3.13", "python3.12", "python3.11", "python3"):
+            candidate = shutil.which(name)
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+        for extra in ("/usr/bin/python3", os.path.join(os.sep, "opt", "homebrew", "bin", "python3")):
+            if extra not in candidates:
+                candidates.append(extra)
+        payload = text.encode("utf-8")
+        for candidate in candidates:
+            try:
+                completed = subprocess.run(
+                    [candidate, "-c", TOML_PARSE_SCRIPT],
+                    input=payload, capture_output=True, timeout=20, check=True)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            raw = completed.stdout
+            return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        raise AssertionError("no Python >=3.11 with tomllib interpreter found for TOML parse check")
     return tomllib.loads(text)
 
 

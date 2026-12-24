@@ -2,6 +2,18 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.7.1] - 2026-12-24
+
+### Fixed
+
+- Redact the synthesized v2 `needs_evidence` candidate from plain/JSON-string `insufficient_evidence:` text before persistence so raw markers cannot reach `process.json`, `state.json` or `report.md` on the Codex reviewer path (and other adapters).
+- Deliver Pi reviewer prompts (including `one_shot` with `--no-tools`) in full via stdin instead of `prompt_argument` file-reference stubs, so large inline packets/spec sources are actually readable by tools-disabled Pi processes and avoid per-argument OS argv limits.
+- Compute one-shot `ALLOWED OBSERVATION REFERENCES` from full evidence retaining `review_bundle.path` and pass the identical `allowed_refs` set to initial, adapter, replay and reconciliation verdict validation, restoring `file:` refs for included bundle `context_sources`/`required_artifacts`.
+- Make deterministic correction `<32 KB` bound a true UTF-8 byte bound (`<=32000` bytes, never splitting UTF-8 sequences), fitting all cause summary lines before bounded log excerpts.
+- Allow `matrix_rows` to reference the union of supplied and stored `contract_matrix` IDs and merge later `contract_matrix` additions without overwriting immutable stored row IDs.
+- Reject non-dict `pending_owner_action` cleanly (`ContractError`, exit 2) in `resolve-review-block` instead of crashing with `AttributeError` on authorization-wait states.
+- Remove hardcoded `/opt/homebrew/bin/python3.13` from TOML hygiene test helper: probe `tomllib`-capable Python >=3.11 candidates portably so Ubuntu Python 3.9/3.10 CI legs pass.
+
 ## [0.7.0] - 2026-12-23
 
 ### Changed

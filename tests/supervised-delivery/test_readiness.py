@@ -705,8 +705,8 @@ class ReadinessFixtureTest(unittest.TestCase):
         real_validate = delivery.Delivery.validate_reviewer_verdict
         changed = [False]
 
-        def mutate_identity(instance, candidate, *args):
-            validated = real_validate(instance, candidate, *args)
+        def mutate_identity(instance, candidate, *args, **kwargs):
+            validated = real_validate(instance, candidate, *args, **kwargs)
             if not changed[0]:
                 changed[0] = True
                 rollout = next(pathlib.Path(self.fixture.contract["reviewers"][0]["home"]).rglob("rollout-*.jsonl"))
