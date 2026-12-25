@@ -78,11 +78,7 @@ def validate_check_env(env, label):
     return normalized
 
 
-def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
-    if not isinstance(source, dict) or source.get("schema_version") != _m_runtime.SCHEMA_VERSION:
-        raise _m_errors.ContractError(f"schema_version must be {_m_runtime.SCHEMA_VERSION}")
-    _m_secret_guard.check_no_secrets(source)
-    contract = copy.deepcopy(source)
+def _validate_contract_repo_and_writes(contract, base_dir):
     has_repo = "repository" in contract and contract.get("repository") is not None
     has_ws = "workspace_root" in contract and contract.get("workspace_root") is not None
     if has_repo and has_ws:
@@ -146,7 +142,10 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
         _m_runtime.require_list(contract, key)
         if not all(isinstance(x, str) and x.strip() for x in contract[key]):
             raise _m_errors.ContractError(f"{key} entries must be non-empty strings")
+    return is_workspace, repository
 
+
+def _validate_contract_dod_and_policies(contract, is_workspace, base_dir):
     done = contract.get("definition_of_done")
     if not isinstance(done, dict):
         raise _m_errors.ContractError("definition_of_done must be an object")
@@ -217,6 +216,10 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
                                or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 40
                                       for tag in contract["tags"])):
         raise _m_errors.ContractError("tags must be up to 8 non-empty strings of at most 40 characters")
+    return checks, ids
+
+
+def _validate_contract_executor_context(contract, repository):
     task_size = contract.get("task_size", "M")
     if not isinstance(task_size, str) or task_size not in ("S", "M", "L"):
         raise _m_errors.ContractError("task_size must be S, M or L")
@@ -273,6 +276,8 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
     contract["executor_context"] = {"paths": list(context_paths), "max_file_bytes": max_file_bytes,
                                       "max_total_bytes": max_total_bytes}
 
+
+def _validate_contract_review_context(contract, repository):
     review_context = contract.get("review_context", {})
     if not isinstance(review_context, dict) \
             or set(review_context) - {"paths", "max_file_bytes", "max_total_bytes"}:
@@ -317,6 +322,8 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
         raise _m_errors.ContractError("declared_evidence_gaps must be an array of non-empty strings")
     contract["declared_evidence_gaps"] = list(declared_gaps)
 
+
+def _validate_contract_deterministic_review(contract):
     deterministic = contract.get("deterministic_review", {})
     if not isinstance(deterministic, dict) \
             or set(deterministic) - {"required_strings", "forbidden_strings", "tsv", "links", "documents"}:
@@ -395,6 +402,8 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
 
     contract["deterministic_review"] = deterministic
 
+
+def _validate_contract_roles(contract, is_workspace, enforce_reviewer_floor):
     labeled_roles = []
     ws_chief_optional = is_workspace and enforce_reviewer_floor is False
     role_names = (("executor", False), ("controller", ws_chief_optional)) if is_workspace \
@@ -456,7 +465,10 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
         raise _m_errors.ContractError("\n".join(default_home_probs))
     non_pi_homes = [spec["home"] for label, spec in labeled_roles if _m_adapters_common.role_cli(spec, label) != "pi"]
     _m_adapters_common.validate_distinct_homes(non_pi_homes)
+    return labeled_roles, reviewers
 
+
+def _validate_contract_budgets(contract, is_workspace):
     budgets = contract.get("budgets")
     if not isinstance(budgets, dict):
         raise _m_errors.ContractError("budgets must be an object")
@@ -484,6 +496,9 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
         if not _m_runtime.offline_fake_enabled():
             raise _m_errors.ContractError("cost ceilings are unsupported by the real CLI usage records; use provider-side limits")
 
+
+def _validate_contract_authorizations_and_floor(contract, checks, labeled_roles, reviewers, task_size,
+                                               enforce_reviewer_floor):
     authorizations = contract.get("authorized_external_actions", [])
     if not isinstance(authorizations, list) or not all(isinstance(x, str) for x in authorizations):
         raise _m_errors.ContractError("authorized_external_actions must be an array of exact action strings")
@@ -514,6 +529,22 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
             gaps.extend(sd_operator_profile.role_floor_gaps(contract, profile_for_floor))
         if gaps:
             raise _m_errors.ContractError("missing mandatory reviewers or profile floor: " + "; ".join(gaps))
+
+
+def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
+    if not isinstance(source, dict) or source.get("schema_version") != _m_runtime.SCHEMA_VERSION:
+        raise _m_errors.ContractError(f"schema_version must be {_m_runtime.SCHEMA_VERSION}")
+    _m_secret_guard.check_no_secrets(source)
+    contract = copy.deepcopy(source)
+    is_workspace, repository = _m_contract._validate_contract_repo_and_writes(contract, base_dir)
+    checks, ids = _m_contract._validate_contract_dod_and_policies(contract, is_workspace, base_dir)
+    _m_contract._validate_contract_executor_context(contract, repository)
+    _m_contract._validate_contract_review_context(contract, repository)
+    _m_contract._validate_contract_deterministic_review(contract)
+    labeled_roles, reviewers = _m_contract._validate_contract_roles(contract, is_workspace, enforce_reviewer_floor)
+    _m_contract._validate_contract_budgets(contract, is_workspace)
+    _m_contract._validate_contract_authorizations_and_floor(
+        contract, checks, labeled_roles, reviewers, contract["task_size"], enforce_reviewer_floor)
     return contract
 
 

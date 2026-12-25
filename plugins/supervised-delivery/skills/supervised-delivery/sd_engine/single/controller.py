@@ -20,6 +20,239 @@ from sd_engine import verdicts as _m_verdicts
 
 
 
+def _controller_validate_manifest(allowed_writes, baseline, supplied):
+    manifest = []
+    if supplied is not None:
+        if not isinstance(supplied, list) or not supplied:
+            raise _m_errors.DeliveryError("required_changes, when supplied, must be a non-empty list")
+        paths = set()
+        for item in supplied:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise _m_errors.DeliveryError("each required_changes item needs a path")
+            path = item["path"]
+            try:
+                _m_snapshots.validate_repository_path(path, "required_changes path")
+            except _m_errors.ContractError as exc:
+                raise _m_errors.DeliveryError(f"required_changes path is invalid: {path}") from exc
+            if _m_secret_guard.secret_file_path(path) or not _m_snapshots.allowed(path, allowed_writes):
+                raise _m_errors.DeliveryError(f"required_changes path is secret or outside allowed_writes: {path}")
+            if path in paths or baseline.get(path, {}).get("type") in ("dir", "dirlink", "link"):
+                raise _m_errors.DeliveryError(f"required_changes path is duplicated or not a regular-file path: {path}")
+            paths.add(path)
+            must_change = item.get("must_change", True)
+            required_strings = item.get("required_strings", [])
+            forbidden_strings = item.get("forbidden_strings", [])
+            if type(must_change) is not bool or not isinstance(required_strings, list) \
+                    or not isinstance(forbidden_strings, list) \
+                    or any(not isinstance(value, str) or not value for value in required_strings + forbidden_strings) \
+                    or ("required_strings" in item and not required_strings) \
+                    or set(required_strings) & set(forbidden_strings) \
+                    or (not must_change and not required_strings and not forbidden_strings):
+                raise _m_errors.DeliveryError(f"required_changes item is empty or contradictory: {path}")
+            manifest.append({"path": path, "must_change": must_change,
+                             "required_strings": required_strings, "forbidden_strings": forbidden_strings})
+    return manifest
+
+
+def _controller_literal_prefix_parts(pattern):
+    parts = []
+    for part in pattern.split("/"):
+        if any(character in part for character in "*?["):
+            break
+        parts.append(part)
+    return parts
+
+
+def _controller_writes_overlap(first, second):
+    first_parts = _controller_literal_prefix_parts(first)
+    second_parts = _controller_literal_prefix_parts(second)
+    shared = min(len(first_parts), len(second_parts))
+    return first_parts[:shared] == second_parts[:shared]
+
+
+def _controller_writes_inside_allowed(allowed_writes, pattern):
+    for allowed_pattern in allowed_writes:
+        if pattern == allowed_pattern or _m_snapshots.allowed(pattern, [allowed_pattern]):
+            return True
+        if allowed_pattern.endswith("/**") and pattern == allowed_pattern[:-3]:
+            return True
+    return False
+
+
+def _controller_validate_writes(allowed_writes, raw_writes, require_nonempty):
+    if raw_writes is None:
+        if require_nonempty:
+            raise _m_errors.DeliveryError("parallel stages require a non-empty writes list")
+        return None
+    if not isinstance(raw_writes, list) or not raw_writes \
+            or not all(isinstance(item, str) and item for item in raw_writes):
+        raise _m_errors.DeliveryError("parallel stage writes must be a non-empty list of globs")
+    for pattern in raw_writes:
+        try:
+            _m_snapshots.validate_repository_path(pattern, "parallel stage writes", glob=True)
+        except _m_errors.ContractError as exc:
+            raise _m_errors.DeliveryError(f"parallel stage writes are invalid: {pattern}") from exc
+        first_segment = pattern.split("/", 1)[0]
+        if any(character in first_segment for character in "*?["):
+            raise _m_errors.DeliveryError("parallel stage writes must use a literal first path segment")
+        if _m_secret_guard.secret_file_path(pattern) or not _controller_writes_inside_allowed(allowed_writes, pattern):
+            raise _m_errors.DeliveryError(f"parallel stage writes are secret or outside allowed_writes: {pattern}")
+    if len(set(raw_writes)) != len(raw_writes):
+        raise _m_errors.DeliveryError("parallel stage writes must be unique")
+    return list(raw_writes)
+
+
+def _controller_validate_matrix_rows(matrix_ids, raw, label):
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(item, str) or not item for item in raw):
+        raise _m_errors.DeliveryError(f"{label} must be an array of non-empty row ID strings")
+    if not set(raw) <= matrix_ids:
+        raise _m_errors.DeliveryError(f"{label} references unknown contract_matrix IDs")
+    return list(dict.fromkeys(raw))
+
+
+def _controller_validate_response_matrix(response, state_matrix_ids):
+    matrix_ids = state_matrix_ids
+    if "contract_matrix" in response:
+        matrix = response["contract_matrix"]
+        if not isinstance(matrix, list) or not matrix or len(matrix) > _m_matrix.CONTRACT_MATRIX_MAX_ROWS:
+            raise _m_errors.DeliveryError(f"contract_matrix must be a 1..{_m_matrix.CONTRACT_MATRIX_MAX_ROWS} row array")
+        normalized_matrix = []
+        seen_matrix_ids = set()
+        for row in matrix:
+            if not isinstance(row, dict) or not set(_m_matrix.CONTRACT_MATRIX_ROW_KEYS) <= set(row) \
+                    or any(not isinstance(row[key], str) or not row[key].strip()
+                           for key in _m_matrix.CONTRACT_MATRIX_ROW_KEYS):
+                raise _m_errors.DeliveryError("each contract_matrix row requires 7 non-empty string fields")
+            if row["id"] in seen_matrix_ids:
+                raise _m_errors.DeliveryError(f"duplicate contract_matrix row id: {row['id']}")
+            seen_matrix_ids.add(row["id"])
+            normalized_matrix.append({key: row[key] for key in _m_matrix.CONTRACT_MATRIX_ROW_KEYS})
+        if len(_m_runtime.prompt_json_text(normalized_matrix).encode("utf-8")) > _m_matrix.CONTRACT_MATRIX_MAX_BYTES:
+            raise _m_errors.DeliveryError("contract_matrix exceeds its byte size cap")
+        response["contract_matrix"] = normalized_matrix
+        matrix_ids = seen_matrix_ids | state_matrix_ids
+    return matrix_ids
+
+
+def _controller_validate_stage_item(item, check_ids, artifacts, allowed_writes, baseline, matrix_ids):
+    if not isinstance(item, dict):
+        raise _m_errors.DeliveryError("each parallel stage must be an object")
+    if not isinstance(item.get("checkpoint"), str) or not item["checkpoint"].strip() \
+            or not isinstance(item.get("instruction"), str) or not item["instruction"].strip():
+        raise _m_errors.DeliveryError("each parallel stage needs non-empty checkpoint and instruction")
+    if not isinstance(item.get("checks"), list) or not item["checks"] \
+            or not isinstance(item.get("artifacts"), list) \
+            or not all(isinstance(value, str) for value in item["checks"] + item["artifacts"]):
+        raise _m_errors.DeliveryError("each parallel stage needs a non-empty checks list and an artifacts list")
+    if len(set(item["checks"])) != len(item["checks"]) or not set(item["checks"]) <= check_ids \
+            or not set(item["artifacts"]) <= artifacts:
+        raise _m_errors.DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
+    return {"checkpoint": item["checkpoint"], "instruction": item["instruction"],
+            "checks": list(item["checks"]), "artifacts": list(item["artifacts"]),
+            "required_changes": _controller_validate_manifest(allowed_writes, baseline, item.get("required_changes")),
+            "writes": item.get("writes"),
+            "matrix_rows": _controller_validate_matrix_rows(matrix_ids, item.get("matrix_rows"), "stage matrix_rows")}
+
+
+def _controller_check_stage_overlap(stages):
+    for first_index, first_stage in enumerate(stages):
+        for second_stage in stages[first_index + 1:]:
+            for first_write in first_stage["writes"]:
+                for second_write in second_stage["writes"]:
+                    if _controller_writes_overlap(first_write, second_write):
+                        raise _m_errors.DeliveryError(
+                            f"parallel stage writes overlap: {first_write} and {second_write}")
+            for item in first_stage["required_changes"]:
+                if _m_snapshots.allowed(item["path"], second_stage["writes"]):
+                    raise _m_errors.DeliveryError(
+                        f"parallel stage writes overlap: required_changes path {item['path']} "
+                                f"is inside the other stage writes")
+            for item in second_stage["required_changes"]:
+                if _m_snapshots.allowed(item["path"], first_stage["writes"]):
+                    raise _m_errors.DeliveryError(
+                        f"parallel stage writes overlap: required_changes path {item['path']} "
+                                f"is inside the other stage writes")
+    for stage in stages:
+        for item in stage["required_changes"]:
+            if not _m_snapshots.allowed(item["path"], stage["writes"]):
+                raise _m_errors.DeliveryError(
+                    f"required_changes path is outside its parallel stage writes: {item['path']}")
+
+
+def _controller_validate_stages(response, state, check_ids, artifacts, contract, allowed_writes, baseline,
+                                matrix_ids):
+    raw_stages = response["stages"]
+    if not isinstance(raw_stages, list) or not raw_stages:
+        raise _m_errors.DeliveryError("execute response needs a non-empty stages list")
+    max_parallel = contract.get("max_parallel_executors", 1)
+    if type(max_parallel) is not int or max_parallel not in (1, 2, 3):
+        max_parallel = 1
+    if len(raw_stages) > max_parallel:
+        raise _m_errors.DeliveryError(f"parallel stages exceed max_parallel_executors: {len(raw_stages)} > {max_parallel}")
+    stages = [_controller_validate_stage_item(item, check_ids, artifacts, allowed_writes, baseline, matrix_ids)
+              for item in raw_stages]
+    multi_stage = len(stages) > 1
+    for stage in stages:
+        stage["writes"] = _controller_validate_writes(allowed_writes, stage["writes"], require_nonempty=multi_stage)
+    if len({stage["checkpoint"] for stage in stages}) != len(stages):
+        raise _m_errors.DeliveryError("parallel stage checkpoint names must be unique")
+    if not isinstance(response.get("final"), bool):
+        raise _m_errors.DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
+    wave_checks = []
+    wave_artifacts = []
+    for stage in stages:
+        for value in stage["checks"]:
+            if value not in wave_checks:
+                wave_checks.append(value)
+        for value in stage["artifacts"]:
+            if value not in wave_artifacts:
+                wave_artifacts.append(value)
+    if response["final"] and (set(wave_checks) != check_ids or set(wave_artifacts) != artifacts):
+        raise _m_errors.DeliveryError("a final stage must select every definition-of-done check and artifact")
+    if multi_stage:
+        _controller_check_stage_overlap(stages)
+    combined_manifest = [item for stage in stages for item in stage["required_changes"]]
+    response["stages"] = stages
+    response["checkpoint"] = stages[0]["checkpoint"]
+    response["instruction"] = stages[0]["instruction"] if len(stages) == 1 else \
+        "\n\n".join(stage["instruction"] for stage in stages)
+    response["final"] = response["final"]
+    response["checks"] = wave_checks
+    response["artifacts"] = wave_artifacts
+    response["required_changes"] = combined_manifest
+    state["planned_required_changes"] = combined_manifest
+
+
+def _controller_validate_single_stage(response, state, check_ids, artifacts, allowed_writes, baseline,
+                                      matrix_ids, top_matrix_rows):
+    if not isinstance(response.get("checkpoint"), str) or not response["checkpoint"].strip() \
+            or not isinstance(response.get("instruction"), str) or not response["instruction"].strip():
+        raise _m_errors.DeliveryError("execute response needs non-empty checkpoint and instruction")
+    if not isinstance(response.get("final"), bool) \
+            or not isinstance(response.get("checks"), list) or not response["checks"] \
+            or not isinstance(response.get("artifacts"), list):
+        raise _m_errors.DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
+    if not all(isinstance(item, str) for item in response["checks"] + response["artifacts"]):
+        raise _m_errors.DeliveryError("stage checks/artifacts must contain strings")
+    if len(set(response["checks"])) != len(response["checks"]) or not set(response["checks"]) <= check_ids \
+            or not set(response["artifacts"]) <= artifacts:
+        raise _m_errors.DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
+    if response["final"] and (set(response["checks"]) != check_ids or set(response["artifacts"]) != artifacts):
+        raise _m_errors.DeliveryError("a final stage must select every definition-of-done check and artifact")
+    supplied = response.get("required_changes")
+    manifest = _controller_validate_manifest(allowed_writes, baseline, supplied)
+    if supplied is not None:
+        response["required_changes"] = manifest
+    state["planned_required_changes"] = manifest
+    writes = _controller_validate_writes(allowed_writes, response.get("writes"), require_nonempty=False) if "writes" in response else None
+    response["stages"] = [{"checkpoint": response["checkpoint"], "instruction": response["instruction"],
+                            "checks": list(response["checks"]), "artifacts": list(response["artifacts"]),
+                            "required_changes": manifest, "writes": writes,
+                            "matrix_rows": list(top_matrix_rows)}]
+
+
 class SingleControllerMixin:
     def architect_turn(self, prompt):
         spec = self.contract.get("architect")
@@ -138,225 +371,19 @@ class SingleControllerMixin:
         if action == "execute":
             check_ids = {check["id"] for check in self.effective_checks()}
             artifacts = set(self.contract["definition_of_done"].get("artifacts", []))
-
-            def validate_manifest(supplied):
-                manifest = []
-                if supplied is not None:
-                    if not isinstance(supplied, list) or not supplied:
-                        raise _m_errors.DeliveryError("required_changes, when supplied, must be a non-empty list")
-                    paths = set()
-                    for item in supplied:
-                        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                            raise _m_errors.DeliveryError("each required_changes item needs a path")
-                        path = item["path"]
-                        try:
-                            _m_snapshots.validate_repository_path(path, "required_changes path")
-                        except _m_errors.ContractError as exc:
-                            raise _m_errors.DeliveryError(f"required_changes path is invalid: {path}") from exc
-                        if _m_secret_guard.secret_file_path(path) or not _m_snapshots.allowed(path, self.contract["allowed_writes"]):
-                            raise _m_errors.DeliveryError(f"required_changes path is secret or outside allowed_writes: {path}")
-                        if path in paths or self.baseline.get(path, {}).get("type") in ("dir", "dirlink", "link"):
-                            raise _m_errors.DeliveryError(f"required_changes path is duplicated or not a regular-file path: {path}")
-                        paths.add(path)
-                        must_change = item.get("must_change", True)
-                        required_strings = item.get("required_strings", [])
-                        forbidden_strings = item.get("forbidden_strings", [])
-                        if type(must_change) is not bool or not isinstance(required_strings, list) \
-                                or not isinstance(forbidden_strings, list) \
-                                or any(not isinstance(value, str) or not value for value in required_strings + forbidden_strings) \
-                                or ("required_strings" in item and not required_strings) \
-                                or set(required_strings) & set(forbidden_strings) \
-                                or (not must_change and not required_strings and not forbidden_strings):
-                            raise _m_errors.DeliveryError(f"required_changes item is empty or contradictory: {path}")
-                        manifest.append({"path": path, "must_change": must_change,
-                                         "required_strings": required_strings, "forbidden_strings": forbidden_strings})
-                return manifest
-
-            def literal_prefix_parts(pattern):
-                parts = []
-                for part in pattern.split("/"):
-                    if any(character in part for character in "*?["):
-                        break
-                    parts.append(part)
-                return parts
-
-            def writes_overlap(first, second):
-                first_parts = literal_prefix_parts(first)
-                second_parts = literal_prefix_parts(second)
-                shared = min(len(first_parts), len(second_parts))
-                return first_parts[:shared] == second_parts[:shared]
-
-            def writes_inside_allowed(pattern):
-                for allowed_pattern in self.contract["allowed_writes"]:
-                    if pattern == allowed_pattern or _m_snapshots.allowed(pattern, [allowed_pattern]):
-                        return True
-                    if allowed_pattern.endswith("/**") and pattern == allowed_pattern[:-3]:
-                        return True
-                return False
-
-            def validate_writes(raw_writes, require_nonempty):
-                if raw_writes is None:
-                    if require_nonempty:
-                        raise _m_errors.DeliveryError("parallel stages require a non-empty writes list")
-                    return None
-                if not isinstance(raw_writes, list) or not raw_writes \
-                        or not all(isinstance(item, str) and item for item in raw_writes):
-                    raise _m_errors.DeliveryError("parallel stage writes must be a non-empty list of globs")
-                for pattern in raw_writes:
-                    try:
-                        _m_snapshots.validate_repository_path(pattern, "parallel stage writes", glob=True)
-                    except _m_errors.ContractError as exc:
-                        raise _m_errors.DeliveryError(f"parallel stage writes are invalid: {pattern}") from exc
-                    first_segment = pattern.split("/", 1)[0]
-                    if any(character in first_segment for character in "*?["):
-                        raise _m_errors.DeliveryError("parallel stage writes must use a literal first path segment")
-                    if _m_secret_guard.secret_file_path(pattern) or not writes_inside_allowed(pattern):
-                        raise _m_errors.DeliveryError(f"parallel stage writes are secret or outside allowed_writes: {pattern}")
-                if len(set(raw_writes)) != len(raw_writes):
-                    raise _m_errors.DeliveryError("parallel stage writes must be unique")
-                return list(raw_writes)
-
+            allowed_writes = self.contract["allowed_writes"]
             state_matrix = (getattr(self, "state", None) or {}).get("contract_matrix") or []
             state_matrix_ids = {row["id"] for row in state_matrix if isinstance(row, dict) and "id" in row}
-            matrix_ids = state_matrix_ids
-            if "contract_matrix" in response:
-                matrix = response["contract_matrix"]
-                if not isinstance(matrix, list) or not matrix or len(matrix) > _m_matrix.CONTRACT_MATRIX_MAX_ROWS:
-                    raise _m_errors.DeliveryError(f"contract_matrix must be a 1..{_m_matrix.CONTRACT_MATRIX_MAX_ROWS} row array")
-                normalized_matrix = []
-                seen_matrix_ids = set()
-                for row in matrix:
-                    if not isinstance(row, dict) or not set(_m_matrix.CONTRACT_MATRIX_ROW_KEYS) <= set(row) \
-                            or any(not isinstance(row[key], str) or not row[key].strip()
-                                   for key in _m_matrix.CONTRACT_MATRIX_ROW_KEYS):
-                        raise _m_errors.DeliveryError("each contract_matrix row requires 7 non-empty string fields")
-                    if row["id"] in seen_matrix_ids:
-                        raise _m_errors.DeliveryError(f"duplicate contract_matrix row id: {row['id']}")
-                    seen_matrix_ids.add(row["id"])
-                    normalized_matrix.append({key: row[key] for key in _m_matrix.CONTRACT_MATRIX_ROW_KEYS})
-                if len(_m_runtime.prompt_json_text(normalized_matrix).encode("utf-8")) > _m_matrix.CONTRACT_MATRIX_MAX_BYTES:
-                    raise _m_errors.DeliveryError("contract_matrix exceeds its byte size cap")
-                response["contract_matrix"] = normalized_matrix
-                matrix_ids = seen_matrix_ids | state_matrix_ids
-
-            def validate_matrix_rows(raw, label):
-                if raw is None:
-                    return []
-                if not isinstance(raw, list) or any(not isinstance(item, str) or not item for item in raw):
-                    raise _m_errors.DeliveryError(f"{label} must be an array of non-empty row ID strings")
-                if not set(raw) <= matrix_ids:
-                    raise _m_errors.DeliveryError(f"{label} references unknown contract_matrix IDs")
-                return list(dict.fromkeys(raw))
-
-            top_matrix_rows = validate_matrix_rows(response.get("matrix_rows"), "matrix_rows")
+            matrix_ids = _controller_validate_response_matrix(response, state_matrix_ids)
+            top_matrix_rows = _controller_validate_matrix_rows(matrix_ids, response.get("matrix_rows"), "matrix_rows")
             if "matrix_rows" in response:
                 response["matrix_rows"] = top_matrix_rows
-
-            def validate_stage_item(item):
-                if not isinstance(item, dict):
-                    raise _m_errors.DeliveryError("each parallel stage must be an object")
-                if not isinstance(item.get("checkpoint"), str) or not item["checkpoint"].strip() \
-                        or not isinstance(item.get("instruction"), str) or not item["instruction"].strip():
-                    raise _m_errors.DeliveryError("each parallel stage needs non-empty checkpoint and instruction")
-                if not isinstance(item.get("checks"), list) or not item["checks"] \
-                        or not isinstance(item.get("artifacts"), list) \
-                        or not all(isinstance(value, str) for value in item["checks"] + item["artifacts"]):
-                    raise _m_errors.DeliveryError("each parallel stage needs a non-empty checks list and an artifacts list")
-                if len(set(item["checks"])) != len(item["checks"]) or not set(item["checks"]) <= check_ids \
-                        or not set(item["artifacts"]) <= artifacts:
-                    raise _m_errors.DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
-                return {"checkpoint": item["checkpoint"], "instruction": item["instruction"],
-                        "checks": list(item["checks"]), "artifacts": list(item["artifacts"]),
-                        "required_changes": validate_manifest(item.get("required_changes")),
-                        "writes": item.get("writes"),
-                        "matrix_rows": validate_matrix_rows(item.get("matrix_rows"), "stage matrix_rows")}
-
             if "stages" in response:
-                raw_stages = response["stages"]
-                if not isinstance(raw_stages, list) or not raw_stages:
-                    raise _m_errors.DeliveryError("execute response needs a non-empty stages list")
-                max_parallel = self.contract.get("max_parallel_executors", 1)
-                if type(max_parallel) is not int or max_parallel not in (1, 2, 3):
-                    max_parallel = 1
-                if len(raw_stages) > max_parallel:
-                    raise _m_errors.DeliveryError(f"parallel stages exceed max_parallel_executors: {len(raw_stages)} > {max_parallel}")
-                stages = [validate_stage_item(item) for item in raw_stages]
-                multi_stage = len(stages) > 1
-                for stage in stages:
-                    stage["writes"] = validate_writes(stage["writes"], require_nonempty=multi_stage)
-                if len({stage["checkpoint"] for stage in stages}) != len(stages):
-                    raise _m_errors.DeliveryError("parallel stage checkpoint names must be unique")
-                if not isinstance(response.get("final"), bool):
-                    raise _m_errors.DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
-                wave_checks = []
-                wave_artifacts = []
-                for stage in stages:
-                    for value in stage["checks"]:
-                        if value not in wave_checks:
-                            wave_checks.append(value)
-                    for value in stage["artifacts"]:
-                        if value not in wave_artifacts:
-                            wave_artifacts.append(value)
-                if response["final"] and (set(wave_checks) != check_ids or set(wave_artifacts) != artifacts):
-                    raise _m_errors.DeliveryError("a final stage must select every definition-of-done check and artifact")
-                if multi_stage:
-                    for first_index, first_stage in enumerate(stages):
-                        for second_stage in stages[first_index + 1:]:
-                            for first_write in first_stage["writes"]:
-                                for second_write in second_stage["writes"]:
-                                    if writes_overlap(first_write, second_write):
-                                        raise _m_errors.DeliveryError(
-                                            f"parallel stage writes overlap: {first_write} and {second_write}")
-                            for item in first_stage["required_changes"]:
-                                if _m_snapshots.allowed(item["path"], second_stage["writes"]):
-                                    raise _m_errors.DeliveryError(
-                                        f"parallel stage writes overlap: required_changes path {item['path']} "
-                                                f"is inside the other stage writes")
-                            for item in second_stage["required_changes"]:
-                                if _m_snapshots.allowed(item["path"], first_stage["writes"]):
-                                    raise _m_errors.DeliveryError(
-                                        f"parallel stage writes overlap: required_changes path {item['path']} "
-                                                f"is inside the other stage writes")
-                    for stage in stages:
-                        for item in stage["required_changes"]:
-                            if not _m_snapshots.allowed(item["path"], stage["writes"]):
-                                raise _m_errors.DeliveryError(
-                                    f"required_changes path is outside its parallel stage writes: {item['path']}")
-                combined_manifest = [item for stage in stages for item in stage["required_changes"]]
-                response["stages"] = stages
-                response["checkpoint"] = stages[0]["checkpoint"]
-                response["instruction"] = stages[0]["instruction"] if len(stages) == 1 else \
-                    "\n\n".join(stage["instruction"] for stage in stages)
-                response["final"] = response["final"]
-                response["checks"] = wave_checks
-                response["artifacts"] = wave_artifacts
-                response["required_changes"] = combined_manifest
-                self.state["planned_required_changes"] = combined_manifest
+                _controller_validate_stages(response, self.state, check_ids, artifacts, self.contract,
+                                           allowed_writes, self.baseline, matrix_ids)
             else:
-                if not isinstance(response.get("checkpoint"), str) or not response["checkpoint"].strip() \
-                        or not isinstance(response.get("instruction"), str) or not response["instruction"].strip():
-                    raise _m_errors.DeliveryError("execute response needs non-empty checkpoint and instruction")
-                if not isinstance(response.get("final"), bool) \
-                        or not isinstance(response.get("checks"), list) or not response["checks"] \
-                        or not isinstance(response.get("artifacts"), list):
-                    raise _m_errors.DeliveryError("execute response needs final, a non-empty checks list and an artifacts list")
-                if not all(isinstance(item, str) for item in response["checks"] + response["artifacts"]):
-                    raise _m_errors.DeliveryError("stage checks/artifacts must contain strings")
-                if len(set(response["checks"])) != len(response["checks"]) or not set(response["checks"]) <= check_ids \
-                        or not set(response["artifacts"]) <= artifacts:
-                    raise _m_errors.DeliveryError("stage checks/artifacts must be unique declared definition-of-done IDs")
-                if response["final"] and (set(response["checks"]) != check_ids or set(response["artifacts"]) != artifacts):
-                    raise _m_errors.DeliveryError("a final stage must select every definition-of-done check and artifact")
-                supplied = response.get("required_changes")
-                manifest = validate_manifest(supplied)
-                if supplied is not None:
-                    response["required_changes"] = manifest
-                self.state["planned_required_changes"] = manifest
-                writes = validate_writes(response.get("writes"), require_nonempty=False) if "writes" in response else None
-                response["stages"] = [{"checkpoint": response["checkpoint"], "instruction": response["instruction"],
-                                        "checks": list(response["checks"]), "artifacts": list(response["artifacts"]),
-                                        "required_changes": manifest, "writes": writes,
-                                        "matrix_rows": list(top_matrix_rows)}]
+                _controller_validate_single_stage(response, self.state, check_ids, artifacts, allowed_writes,
+                                                  self.baseline, matrix_ids, top_matrix_rows)
         if action == "reject" and (not isinstance(response.get("correction"), str) or not response["correction"].strip()):
             raise _m_errors.DeliveryError("reject response needs a precise non-empty correction")
         if action == "fail" and (not isinstance(response.get("reason"), str) or not response["reason"].strip()):

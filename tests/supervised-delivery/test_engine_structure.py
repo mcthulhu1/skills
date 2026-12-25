@@ -25,16 +25,9 @@ EXPECTED_OVERRIDES = {
 }
 
 ALLOWED_OVER_200 = {
-    "cli:main": "longer than 200 lines, to be shortened",
     "commands/phase0:resolve_findings_action": "longer than 200 lines, to be shortened",
-    "contract:validate_contract": "longer than 200 lines, to be shortened",
-    "matrix:validate_impact_map": "longer than 200 lines, to be shortened",
-    "phase0/lanes:validate_analyst_lane_output": "longer than 200 lines, to be shortened",
-    "phase0/lanes:merge_analyst_lane_results": "longer than 200 lines, to be shortened",
     "phase0/ws_chief:Phase0WsChiefMixin.phase_discover_phase0": "longer than 200 lines, to be shortened",
-    "scope:build_normalized_scope": "longer than 200 lines, to be shortened",
     "single/apply:SingleApplyMixin.apply_path": "longer than 200 lines, to be shortened",
-    "single/controller:SingleControllerMixin.validate_controller_response": "longer than 200 lines, to be shortened",
     "single/review:SingleReviewMixin.review_turn": "longer than 200 lines, to be shortened",
     "single/run:SingleRunMixin.run_state_machine": "longer than 200 lines, to be shortened",
     "workspace/executor:WorkspaceExecutorMixin.phase_executor_run": "longer than 200 lines, to be shortened",

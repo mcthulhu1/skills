@@ -126,153 +126,126 @@ def _analyst_row_matches_share(rel, share):
     return rel in share
 
 
-def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inventory, workspace_config,
-                                 check_ids, spec_blocks, internal_ids=None, declared_checks=None,
-                                 check_templates=None):
-    errors = []
+def _apply_analyst_lane_row_optional_fields(row, lane_id, rel, norm, check_ids, gen_acc, top_known_ids,
+                                            declared_checks):
+    for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
+        if optional_key in row:
+            value = row[optional_key]
+            if not isinstance(value, str) or not value.strip():
+                raise _m_errors.ContractError(f"{lane_id} {optional_key} must be non-empty for {rel}")
+            if optional_key == "commit_title" and ("\n" in value or not value.isascii()
+                                                 or not re.search(r"[A-Za-z]", value)):
+                raise _m_errors.ContractError(f"{lane_id} commit_title must be single-line English ASCII for {rel}")
+            if optional_key == "commit_title" and _m_contract.commit_title_trace_violations(value.strip(), rel):
+                raise _m_errors.ContractError(f"{lane_id} commit_title for {rel} contains forbidden process trace "
+                                    f"values: {value.strip()!r}")
+            norm[optional_key] = value.strip()
+    if "publish_after" in row:
+        if type(row["publish_after"]) is not bool:
+            raise _m_errors.ContractError(f"{lane_id} publish_after must be boolean for {rel}")
+        if row["publish_after"]:
+            norm["publish_after"] = True
+    if "baseline_may_fail" in row:
+        bmf = row["baseline_may_fail"]
+        allowed_bmf = set(check_ids) | set(gen_acc) | top_known_ids if declared_checks is not None \
+            else set(check_ids)
+        if not isinstance(bmf, list) or any(c not in allowed_bmf for c in bmf):
+            raise _m_errors.ContractError(f"{lane_id} baseline_may_fail must list declared check IDs for {rel}")
+        norm["baseline_may_fail"] = sorted(set(bmf))
+    if "spec_items" in row:
+        if not isinstance(row["spec_items"], list) or any(not isinstance(s, str) or not s.strip()
+                                                         for s in row["spec_items"]):
+            raise _m_errors.ContractError(f"{lane_id} spec_items must be non-empty strings for {rel}")
+        norm["spec_items"] = list(dict.fromkeys(s.strip() for s in row["spec_items"]))
+    if "document_paths" in row:
+        if not isinstance(row["document_paths"], list) or not row["document_paths"] \
+                or any(not isinstance(p, str) or not p.strip() for p in row["document_paths"]):
+            raise _m_errors.ContractError(f"{lane_id} document_paths must be non-empty strings for {rel}")
+        norm["document_paths"] = sorted(set(p.strip() for p in row["document_paths"]))
 
-    def fail(msg):
-        errors.append(str(msg))
 
-    block_ids = {b["id"] for b in spec_blocks}
-    share_set = set(share)
-    if not isinstance(candidate, dict):
-        raise _m_errors.ContractError(f"analyst lane {lane_id} output must be a JSON object")
-    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks",
-                   "spec_block_dispositions", "examples", "cross_lane_notes"}
-    if set(candidate) - allowed_top:
-        fail(f"{lane_id} output has unsupported keys: {sorted(set(candidate) - allowed_top)}")
-    summary_raw = candidate.get("summary")
-    if summary_raw is not None and (not isinstance(summary_raw, str) or not summary_raw.strip()):
-        fail(f"{lane_id} summary must be a non-empty string when present")
-    gen_acc = {}
-    unmatched_repos = set()
-    top_known_ids = set(check_ids) | {c["id"] for c in (declared_checks or []) if isinstance(c, dict) and c.get("id")}
-    top_checks = candidate.get("checks")
-    if top_checks is not None and (not isinstance(top_checks, list)
-                                   or any(c not in top_known_ids for c in top_checks)):
-        fail(f"{lane_id} top-level checks must list declared check IDs")
-        top_checks = None
-    raw_rows = candidate.get("repos")
-    if not isinstance(raw_rows, list):
-        fail(f"{lane_id} repos must be an array")
-        raw_rows = []
+def _normalize_analyst_lane_row(row, lane_id, share_set, workspace_root, inventory, workspace_config,
+                                check_ids, top_checks, declared_checks, gen_acc, unmatched_repos,
+                                top_known_ids, check_templates, seen_repos):
     allowed_row_keys = {"repo", "disposition", "reason", "evidence", "allowed_writes", "expected_branch",
                         "base_branch", "depends_on", "checks", "notes", "instruction", "commit_title",
                         "no_changes_reason", "spec_items", "publish_after", "baseline_may_fail", "document_paths",
                         "check_template", "check_params"}
-    normalized_rows = []
-    seen_repos = set()
-    for row in raw_rows:
-        try:
-            if not isinstance(row, dict) or set(row) - allowed_row_keys:
-                raise _m_errors.ContractError(f"{lane_id} impact row keys invalid: "
-                                    f"{sorted(set(row) - allowed_row_keys) if isinstance(row, dict) else row}")
-            rel = _m_runtime.resolve_repo_name(row.get("repo"), inventory)
-            if rel is None:
-                raise _m_errors.ContractError(f"{lane_id} row repo is not an inventoried repository: {row.get('repo')!r}")
-            if not _m_phase0_lanes._analyst_row_matches_share(rel, share_set):
-                raise _m_errors.ContractError(f"{lane_id} owns rows only for its share: {rel} is outside lane share {sorted(share_set)}")
-            if rel in seen_repos:
-                raise _m_errors.ContractError(f"{lane_id} lists repository twice: {rel}")
-            seen_repos.add(rel)
-            disposition = row.get("disposition")
-            if disposition not in ("change", "not_required"):
-                raise _m_errors.ContractError(f"{lane_id} disposition must be change or not_required for {rel}")
-            reason = row.get("reason")
-            if not isinstance(reason, str) or not reason.strip():
-                raise _m_errors.ContractError(f"{lane_id} reason must be non-empty for {rel}")
-            raw_ev = row.get("evidence")
-            if not isinstance(raw_ev, list) or not raw_ev:
-                raise _m_errors.ContractError(f"{lane_id} evidence must be a non-empty array for {rel}")
-            evidence = [_m_evidence.verify_evidence_item(ev, workspace_root, inventory, rel,
-                                             label=f"{lane_id}.evidence[{rel}]", workspace_config=workspace_config)
-                        for ev in raw_ev]
-            if disposition == "not_required":
-                item = {"repo": rel, "disposition": "not_required", "reason": reason.strip(), "evidence": evidence}
-                if isinstance(row.get("no_changes_reason"), str) and row["no_changes_reason"].strip():
-                    item["no_changes_reason"] = row["no_changes_reason"].strip()
-                normalized_rows.append(item)
-                continue
-            if _m_runtime.excluded_repo_rel(rel, workspace_config) \
-                    or next(e for e in inventory if e["path"] == rel).get("excluded"):
-                raise _m_errors.ContractError(f"{lane_id} excluded repository cannot be marked change: {rel}")
-            patterns = _m_snapshots.validate_allowed_write_patterns(row.get("allowed_writes"), f"{lane_id}.allowed_writes[{rel}]")
-            branch = row.get("expected_branch")
-            if branch is not None and (not isinstance(branch, str) or not branch.strip()):
-                raise _m_errors.ContractError(f"{lane_id} expected_branch must be non-empty when set for {rel}")
-            base_branch = row.get("base_branch") or workspace_config.get("default_base_branch")
-            if declared_checks is None:
-                row_checks = row.get("checks")
-                if row_checks is None:
-                    row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
-                if not isinstance(row_checks, list) or not row_checks \
-                        or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
-                    raise _m_errors.ContractError(f"{lane_id} checks must be declared check IDs for {rel}")
-            else:
-                pool = list(declared_checks) + list(gen_acc.values())
-                row_checks, new_gen, unmatched_row = _m_contract.resolve_repo_row_checks(
-                    rel, row.get("checks"), top_checks, check_ids, pool, workspace_root, inventory,
-                    templates=check_templates, check_template=row.get("check_template"),
-                    check_params=row.get("check_params"))
-                for gcheck in new_gen:
-                    gen_acc[gcheck["id"]] = gcheck
-                if unmatched_row:
-                    unmatched_repos.add(rel)
-                    row_checks = []
-            depends = row.get("depends_on") or []
-            if not isinstance(depends, list) or any(not isinstance(d, str) or not d.strip() for d in depends):
-                raise _m_errors.ContractError(f"{lane_id} depends_on must be repo strings for {rel}")
-            resolved_deps = []
-            for dep in depends:
-                dep_rel = _m_runtime.resolve_repo_name(dep, inventory)
-                if dep_rel is None:
-                    raise _m_errors.ContractError(f"{lane_id} depends_on entry does not resolve to a repo: {dep!r}")
-                if dep_rel not in resolved_deps:
-                    resolved_deps.append(dep_rel)
-            norm = {"repo": rel, "disposition": "change", "reason": reason.strip(), "evidence": evidence,
-                    "allowed_writes": patterns, "expected_branch": branch.strip() if branch else None,
-                    "checks": sorted(set(row_checks)), "depends_on": sorted(resolved_deps)}
-            if base_branch:
-                norm["base_branch"] = str(base_branch).strip()
-            for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
-                if optional_key in row:
-                    value = row[optional_key]
-                    if not isinstance(value, str) or not value.strip():
-                        raise _m_errors.ContractError(f"{lane_id} {optional_key} must be non-empty for {rel}")
-                    if optional_key == "commit_title" and ("\n" in value or not value.isascii()
-                                                         or not re.search(r"[A-Za-z]", value)):
-                        raise _m_errors.ContractError(f"{lane_id} commit_title must be single-line English ASCII for {rel}")
-                    if optional_key == "commit_title" and _m_contract.commit_title_trace_violations(value.strip(), rel):
-                        raise _m_errors.ContractError(f"{lane_id} commit_title for {rel} contains forbidden process trace "
-                                            f"values: {value.strip()!r}")
-                    norm[optional_key] = value.strip()
-            if "publish_after" in row:
-                if type(row["publish_after"]) is not bool:
-                    raise _m_errors.ContractError(f"{lane_id} publish_after must be boolean for {rel}")
-                if row["publish_after"]:
-                    norm["publish_after"] = True
-            if "baseline_may_fail" in row:
-                bmf = row["baseline_may_fail"]
-                allowed_bmf = set(check_ids) | set(gen_acc) | top_known_ids if declared_checks is not None \
-                    else set(check_ids)
-                if not isinstance(bmf, list) or any(c not in allowed_bmf for c in bmf):
-                    raise _m_errors.ContractError(f"{lane_id} baseline_may_fail must list declared check IDs for {rel}")
-                norm["baseline_may_fail"] = sorted(set(bmf))
-            if "spec_items" in row:
-                if not isinstance(row["spec_items"], list) or any(not isinstance(s, str) or not s.strip()
-                                                                 for s in row["spec_items"]):
-                    raise _m_errors.ContractError(f"{lane_id} spec_items must be non-empty strings for {rel}")
-                norm["spec_items"] = list(dict.fromkeys(s.strip() for s in row["spec_items"]))
-            if "document_paths" in row:
-                if not isinstance(row["document_paths"], list) or not row["document_paths"] \
-                        or any(not isinstance(p, str) or not p.strip() for p in row["document_paths"]):
-                    raise _m_errors.ContractError(f"{lane_id} document_paths must be non-empty strings for {rel}")
-                norm["document_paths"] = sorted(set(p.strip() for p in row["document_paths"]))
-            normalized_rows.append(norm)
-        except _m_errors.ContractError as exc:
-            fail(str(exc))
+    if not isinstance(row, dict) or set(row) - allowed_row_keys:
+        raise _m_errors.ContractError(f"{lane_id} impact row keys invalid: "
+                            f"{sorted(set(row) - allowed_row_keys) if isinstance(row, dict) else row}")
+    rel = _m_runtime.resolve_repo_name(row.get("repo"), inventory)
+    if rel is None:
+        raise _m_errors.ContractError(f"{lane_id} row repo is not an inventoried repository: {row.get('repo')!r}")
+    if not _m_phase0_lanes._analyst_row_matches_share(rel, share_set):
+        raise _m_errors.ContractError(f"{lane_id} owns rows only for its share: {rel} is outside lane share {sorted(share_set)}")
+    if rel in seen_repos:
+        raise _m_errors.ContractError(f"{lane_id} lists repository twice: {rel}")
+    seen_repos.add(rel)
+    disposition = row.get("disposition")
+    if disposition not in ("change", "not_required"):
+        raise _m_errors.ContractError(f"{lane_id} disposition must be change or not_required for {rel}")
+    reason = row.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise _m_errors.ContractError(f"{lane_id} reason must be non-empty for {rel}")
+    raw_ev = row.get("evidence")
+    if not isinstance(raw_ev, list) or not raw_ev:
+        raise _m_errors.ContractError(f"{lane_id} evidence must be a non-empty array for {rel}")
+    evidence = [_m_evidence.verify_evidence_item(ev, workspace_root, inventory, rel,
+                                     label=f"{lane_id}.evidence[{rel}]", workspace_config=workspace_config)
+                for ev in raw_ev]
+    if disposition == "not_required":
+        item = {"repo": rel, "disposition": "not_required", "reason": reason.strip(), "evidence": evidence}
+        if isinstance(row.get("no_changes_reason"), str) and row["no_changes_reason"].strip():
+            item["no_changes_reason"] = row["no_changes_reason"].strip()
+        return item
+    if _m_runtime.excluded_repo_rel(rel, workspace_config) \
+            or next(e for e in inventory if e["path"] == rel).get("excluded"):
+        raise _m_errors.ContractError(f"{lane_id} excluded repository cannot be marked change: {rel}")
+    patterns = _m_snapshots.validate_allowed_write_patterns(row.get("allowed_writes"), f"{lane_id}.allowed_writes[{rel}]")
+    branch = row.get("expected_branch")
+    if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+        raise _m_errors.ContractError(f"{lane_id} expected_branch must be non-empty when set for {rel}")
+    base_branch = row.get("base_branch") or workspace_config.get("default_base_branch")
+    if declared_checks is None:
+        row_checks = row.get("checks")
+        if row_checks is None:
+            row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
+        if not isinstance(row_checks, list) or not row_checks \
+                or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
+            raise _m_errors.ContractError(f"{lane_id} checks must be declared check IDs for {rel}")
+    else:
+        pool = list(declared_checks) + list(gen_acc.values())
+        row_checks, new_gen, unmatched_row = _m_contract.resolve_repo_row_checks(
+            rel, row.get("checks"), top_checks, check_ids, pool, workspace_root, inventory,
+            templates=check_templates, check_template=row.get("check_template"),
+            check_params=row.get("check_params"))
+        for gcheck in new_gen:
+            gen_acc[gcheck["id"]] = gcheck
+        if unmatched_row:
+            unmatched_repos.add(rel)
+            row_checks = []
+    depends = row.get("depends_on") or []
+    if not isinstance(depends, list) or any(not isinstance(d, str) or not d.strip() for d in depends):
+        raise _m_errors.ContractError(f"{lane_id} depends_on must be repo strings for {rel}")
+    resolved_deps = []
+    for dep in depends:
+        dep_rel = _m_runtime.resolve_repo_name(dep, inventory)
+        if dep_rel is None:
+            raise _m_errors.ContractError(f"{lane_id} depends_on entry does not resolve to a repo: {dep!r}")
+        if dep_rel not in resolved_deps:
+            resolved_deps.append(dep_rel)
+    norm = {"repo": rel, "disposition": "change", "reason": reason.strip(), "evidence": evidence,
+            "allowed_writes": patterns, "expected_branch": branch.strip() if branch else None,
+            "checks": sorted(set(row_checks)), "depends_on": sorted(resolved_deps)}
+    if base_branch:
+        norm["base_branch"] = str(base_branch).strip()
+    _m_phase0_lanes._apply_analyst_lane_row_optional_fields(
+        row, lane_id, rel, norm, check_ids, gen_acc, top_known_ids, declared_checks)
+    return norm
 
+
+def _validate_analyst_lane_gaps(candidate, lane_id, block_ids, internal_ids, fail):
     raw_gaps = candidate.get("spec_gaps") or []
     if not isinstance(raw_gaps, list):
         fail(f"{lane_id} spec_gaps must be an array")
@@ -337,7 +310,10 @@ def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inve
             gaps.append(norm_gap)
         except _m_errors.ContractError as exc:
             fail(str(exc))
+    return gaps, gap_ids
 
+
+def _validate_analyst_lane_matrix(candidate, lane_id, inventory, block_ids, share_set, fail):
     spec_items = []
     try:
         spec_items = _m_matrix.normalize_spec_item_coverage(candidate.get("spec_item_coverage") or [], [], inventory)
@@ -371,7 +347,10 @@ def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inve
             matrix_rows.append(row)
         except _m_errors.ContractError as exc:
             fail(str(exc))
+    return spec_items, matrix_rows, local_row_ids
 
+
+def _validate_analyst_lane_dispositions(candidate, lane_id, block_ids, local_row_ids, gap_ids, fail):
     raw_disp = candidate.get("spec_block_dispositions") or []
     if not isinstance(raw_disp, list):
         fail(f"{lane_id} spec_block_dispositions must be an array")
@@ -414,7 +393,10 @@ def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inve
         if bid not in disp_block_ids:
             fail(f"{lane_id}: spec block {bid} has no disposition from lane {lane_id}; every lane must give a "
                  "disposition for every spec block with respect to its own share")
+    return dispositions
 
+
+def _validate_analyst_lane_examples(candidate, lane_id, block_ids, local_row_ids, fail):
     raw_examples = candidate.get("examples") or []
     if not isinstance(raw_examples, list):
         fail(f"{lane_id} examples must be an array")
@@ -451,6 +433,58 @@ def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inve
                              "reasoning": reasoning, "spec_block": spec_block, "matrix_row": mrow})
         except _m_errors.ContractError as exc:
             fail(str(exc))
+    return examples
+
+
+def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inventory, workspace_config,
+                                 check_ids, spec_blocks, internal_ids=None, declared_checks=None,
+                                 check_templates=None):
+    errors = []
+
+    def fail(msg):
+        errors.append(str(msg))
+
+    block_ids = {b["id"] for b in spec_blocks}
+    share_set = set(share)
+    if not isinstance(candidate, dict):
+        raise _m_errors.ContractError(f"analyst lane {lane_id} output must be a JSON object")
+    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks",
+                   "spec_block_dispositions", "examples", "cross_lane_notes"}
+    if set(candidate) - allowed_top:
+        fail(f"{lane_id} output has unsupported keys: {sorted(set(candidate) - allowed_top)}")
+    summary_raw = candidate.get("summary")
+    if summary_raw is not None and (not isinstance(summary_raw, str) or not summary_raw.strip()):
+        fail(f"{lane_id} summary must be a non-empty string when present")
+    gen_acc = {}
+    unmatched_repos = set()
+    top_known_ids = set(check_ids) | {c["id"] for c in (declared_checks or []) if isinstance(c, dict) and c.get("id")}
+    top_checks = candidate.get("checks")
+    if top_checks is not None and (not isinstance(top_checks, list)
+                                   or any(c not in top_known_ids for c in top_checks)):
+        fail(f"{lane_id} top-level checks must list declared check IDs")
+        top_checks = None
+    raw_rows = candidate.get("repos")
+    if not isinstance(raw_rows, list):
+        fail(f"{lane_id} repos must be an array")
+        raw_rows = []
+    normalized_rows = []
+    seen_repos = set()
+    for row in raw_rows:
+        try:
+            normalized_rows.append(_m_phase0_lanes._normalize_analyst_lane_row(
+                row, lane_id, share_set, workspace_root, inventory, workspace_config, check_ids, top_checks,
+                declared_checks, gen_acc, unmatched_repos, top_known_ids, check_templates, seen_repos))
+        except _m_errors.ContractError as exc:
+            fail(str(exc))
+
+    gaps, gap_ids = _m_phase0_lanes._validate_analyst_lane_gaps(
+        candidate, lane_id, block_ids, internal_ids, fail)
+    spec_items, matrix_rows, local_row_ids = _m_phase0_lanes._validate_analyst_lane_matrix(
+        candidate, lane_id, inventory, block_ids, share_set, fail)
+    dispositions = _m_phase0_lanes._validate_analyst_lane_dispositions(
+        candidate, lane_id, block_ids, local_row_ids, gap_ids, fail)
+    examples = _m_phase0_lanes._validate_analyst_lane_examples(
+        candidate, lane_id, block_ids, local_row_ids, fail)
 
     cross_notes = candidate.get("cross_lane_notes") or []
     if not isinstance(cross_notes, list) or any(not isinstance(n, (str, dict)) for n in cross_notes):
@@ -468,8 +502,7 @@ def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inve
             "cross_lane_notes": copy.deepcopy(cross_notes)}
 
 
-def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inventory, workspace_config,
-                               task_size="M"):
+def _merge_lane_matrix_rows(lane_results, lane_ids):
     matrix_rows = []
     row_maps = {}
     for lane_id in lane_ids:
@@ -482,7 +515,10 @@ def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inve
             rmap[row["id"]] = pref
             matrix_rows.append(new_row)
         row_maps[lane_id] = rmap
+    return matrix_rows, row_maps
 
+
+def _merge_lane_gaps(lane_results, lane_ids, row_maps):
     merged_gaps_detail = []
     gap_maps = {}
     gap_key_index = {}
@@ -523,7 +559,10 @@ def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inve
             merged_gaps_detail.append(entry)
             gmap[local_gid] = gid
         gap_maps[lane_id] = gmap
+    return merged_gaps_detail, gap_maps
 
+
+def _merge_lane_dispositions(lane_results, lane_ids, row_maps, gap_maps):
     merged_dispositions = []
     for lane_id in lane_ids:
         for item in lane_results[lane_id]["spec_block_dispositions"]:
@@ -535,68 +574,60 @@ def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inve
             if "reason" in item:
                 entry["reason"] = item["reason"]
             merged_dispositions.append(entry)
+    return merged_dispositions
 
-    def owner_lane_for_repo(repo_rel):
-        for lid in lane_ids:
-            if repo_rel in shares.get(lid, []):
-                return lid
-        return lane_ids[0]
 
-    feedback = {}
+def _owner_lane_for_repo(lane_ids, shares, repo_rel):
+    for lid in lane_ids:
+        if repo_rel in shares.get(lid, []):
+            return lid
+    return lane_ids[0]
 
-    def add_fb(lane_id, msg):
-        feedback.setdefault(lane_id, [])
-        if msg not in feedback[lane_id]:
-            feedback[lane_id].append(msg)
 
+def _add_lane_feedback(feedback, lane_id, msg):
+    feedback.setdefault(lane_id, [])
+    if msg not in feedback[lane_id]:
+        feedback[lane_id].append(msg)
+
+
+def _check_merged_lane_feedback(lane_results, lane_ids, shares, workspace_config, inventory,
+                                spec_blocks, merged_repos, feedback):
     for lane_id in lane_ids:
         lane_disp_blocks = {d["block_id"] for d in lane_results[lane_id]["spec_block_dispositions"]}
         for block in spec_blocks:
             if block["id"] not in lane_disp_blocks:
-                add_fb(lane_id, f"spec block {block['id']} has no disposition from lane {lane_id}; "
-                                "every lane must include a disposition for every spec block with respect to its own share")
+                _m_phase0_lanes._add_lane_feedback(
+                    feedback, lane_id, f"spec block {block['id']} has no disposition from lane {lane_id}; "
+                                       "every lane must include a disposition for every spec block with respect to its own share")
 
-    mapped_block_ids = {d["block_id"] for d in merged_dispositions if d["disposition"] in ("matrix", "question")}
-    not_implemented = [{"block_id": b["id"], "source": b["source"], "lines": b["lines"], "text": b["text"]}
-                       for b in spec_blocks if b["id"] not in mapped_block_ids]
-
-    by_repo = {}
-    gen_by_id = {}
-    unmatched_set = set()
-    for lane_id in lane_ids:
-        for gcheck in lane_results[lane_id].get("generated_checks") or []:
-            gen_by_id.setdefault(gcheck["id"], copy.deepcopy(gcheck))
-        for urel in lane_results[lane_id].get("unmatched_check_repos") or []:
-            unmatched_set.add(urel)
-        for row in lane_results[lane_id]["repos"]:
-            if row["repo"] not in by_repo:
-                by_repo[row["repo"]] = copy.deepcopy(row)
-            elif row.get("checks") and row["disposition"] == "change":
-                by_repo[row["repo"]]["checks"] = sorted(set(by_repo[row["repo"]].get("checks") or []) | set(row["checks"]))
-    merged_repos = [by_repo[k] for k in sorted(by_repo)]
-    change_rel_set = {r["repo"] for r in merged_repos if r["disposition"] == "change"}
-    unmatched_set &= change_rel_set
-    seen_repo_rels = set(by_repo)
+    seen_repo_rels = {r["repo"] for r in merged_repos}
     ws_required = []
     for item in workspace_config.get("required_coverage_repos") or []:
         rel = _m_runtime.resolve_repo_name(item, inventory)
         if rel and rel not in ws_required:
             ws_required.append(rel)
     for rel in sorted(set(ws_required) - seen_repo_rels):
-        add_fb(owner_lane_for_repo(rel), f"impact map is missing required coverage repository {rel}; "
-                                         "include it in your lane repos with disposition change or not_required")
+        _m_phase0_lanes._add_lane_feedback(
+            feedback, _m_phase0_lanes._owner_lane_for_repo(lane_ids, shares, rel),
+            f"impact map is missing required coverage repository {rel}; "
+            "include it in your lane repos with disposition change or not_required")
 
     change_rels = sorted(r["repo"] for r in merged_repos if r["disposition"] == "change")
     if not change_rels:
-        add_fb(lane_ids[0], "merged impact map must contain at least one repository with disposition change")
+        _m_phase0_lanes._add_lane_feedback(
+            feedback, lane_ids[0], "merged impact map must contain at least one repository with disposition change")
     for row in merged_repos:
         if row["disposition"] != "change":
             continue
         missing_deps = sorted(set(row.get("depends_on") or []) - seen_repo_rels)
         if missing_deps:
-            add_fb(owner_lane_for_repo(row["repo"]),
-                   f"depends_on targets missing from merged impact map for {row['repo']}: {missing_deps}")
+            _m_phase0_lanes._add_lane_feedback(
+                feedback, _m_phase0_lanes._owner_lane_for_repo(lane_ids, shares, row["repo"]),
+                f"depends_on targets missing from merged impact map for {row['repo']}: {missing_deps}")
+    return change_rels
 
+
+def _merge_lane_spec_items(lane_results, lane_ids, workspace_config, inventory, feedback):
     covered_items_map = {}
     for lane_id in lane_ids:
         for entry in lane_results[lane_id]["spec_item_coverage"]:
@@ -610,18 +641,26 @@ def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inve
                                                   workspace_config.get("required_coverage_spec_items") or [],
                                                   inventory)
     except _m_errors.ContractError as exc:
-        add_fb(lane_ids[0], str(exc))
+        _m_phase0_lanes._add_lane_feedback(feedback, lane_ids[0], str(exc))
+    return spec_items
 
+
+def _check_merged_matrix_feedback(lane_ids, shares, change_rels, matrix_rows, spec_items, feedback):
     matrix_repos_covered = {r for row in matrix_rows for r in row.get("repos") or []}
     for rel in sorted(set(change_rels) - matrix_repos_covered):
-        add_fb(owner_lane_for_repo(rel), f"every change repo needs at least one matrix row; uncovered change repo: {rel}")
+        _m_phase0_lanes._add_lane_feedback(
+            feedback, _m_phase0_lanes._owner_lane_for_repo(lane_ids, shares, rel),
+            f"every change repo needs at least one matrix row; uncovered change repo: {rel}")
     covered_spec_names = [s["item"] for s in spec_items if s.get("disposition") == "covered"]
     missing_spec_items = [item for item in covered_spec_names
                           if not any(_m_matrix.matrix_row_referenced(r, item) for r in matrix_rows)]
     for item in missing_spec_items:
-        add_fb(lane_ids[0], f"spec item marked covered must be referenced by at least one matrix row (spec_ref or "
-                            f"spec_items): {item}")
+        _m_phase0_lanes._add_lane_feedback(
+            feedback, lane_ids[0], f"spec item marked covered must be referenced by at least one matrix row (spec_ref or "
+                                   f"spec_items): {item}")
 
+
+def _merge_lane_examples(lane_results, lane_ids, row_maps, task_size, feedback):
     by_lane_examples = {}
     for lane_id in lane_ids:
         by_lane_examples[lane_id] = []
@@ -661,8 +700,47 @@ def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inve
                         if any(r.get("disposition") == "change" for r in lane_results[lid]["repos"])] \
             or list(lane_ids[:1])
         for lid in change_lanes:
-            add_fb(lid, f"merged worked examples count {total_examples} is below minimum {lo} "
-                        f"for task size {task_size}; add concrete worked examples for your change rows")
+            _m_phase0_lanes._add_lane_feedback(
+                feedback, lid, f"merged worked examples count {total_examples} is below minimum {lo} "
+                               f"for task size {task_size}; add concrete worked examples for your change rows")
+    return examples, unselected_examples
+
+
+def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inventory, workspace_config,
+                               task_size="M"):
+    matrix_rows, row_maps = _m_phase0_lanes._merge_lane_matrix_rows(lane_results, lane_ids)
+    merged_gaps_detail, gap_maps = _m_phase0_lanes._merge_lane_gaps(lane_results, lane_ids, row_maps)
+    merged_dispositions = _m_phase0_lanes._merge_lane_dispositions(lane_results, lane_ids, row_maps, gap_maps)
+    mapped_block_ids = {d["block_id"] for d in merged_dispositions if d["disposition"] in ("matrix", "question")}
+    not_implemented = [{"block_id": b["id"], "source": b["source"], "lines": b["lines"], "text": b["text"]}
+                       for b in spec_blocks if b["id"] not in mapped_block_ids]
+
+    by_repo = {}
+    gen_by_id = {}
+    unmatched_set = set()
+    for lane_id in lane_ids:
+        for gcheck in lane_results[lane_id].get("generated_checks") or []:
+            gen_by_id.setdefault(gcheck["id"], copy.deepcopy(gcheck))
+        for urel in lane_results[lane_id].get("unmatched_check_repos") or []:
+            unmatched_set.add(urel)
+        for row in lane_results[lane_id]["repos"]:
+            if row["repo"] not in by_repo:
+                by_repo[row["repo"]] = copy.deepcopy(row)
+            elif row.get("checks") and row["disposition"] == "change":
+                by_repo[row["repo"]]["checks"] = sorted(set(by_repo[row["repo"]].get("checks") or []) | set(row["checks"]))
+    merged_repos = [by_repo[k] for k in sorted(by_repo)]
+    change_rel_set = {r["repo"] for r in merged_repos if r["disposition"] == "change"}
+    unmatched_set &= change_rel_set
+
+    feedback = {}
+    change_rels = _m_phase0_lanes._check_merged_lane_feedback(
+        lane_results, lane_ids, shares, workspace_config, inventory, spec_blocks, merged_repos, feedback)
+    spec_items = _m_phase0_lanes._merge_lane_spec_items(
+        lane_results, lane_ids, workspace_config, inventory, feedback)
+    _m_phase0_lanes._check_merged_matrix_feedback(
+        lane_ids, shares, change_rels, matrix_rows, spec_items, feedback)
+    examples, unselected_examples = _m_phase0_lanes._merge_lane_examples(
+        lane_results, lane_ids, row_maps, task_size, feedback)
 
     if feedback:
         return None, feedback

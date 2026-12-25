@@ -107,165 +107,157 @@ def topological_waves(repo_entries):
     return waves
 
 
-def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_ids, expansion=False,
-                           declared_checks=None, check_templates=None):
-    gen_pool = {}
-    if declared_checks is not None:
-        for source in (state.get("generated_checks") or [],
-                       (state.get("impact_map") or {}).get("generated_checks") or [],
-                       (state.get("scope") or {}).get("generated_checks") or []):
-            for gc in source:
-                if isinstance(gc, dict) and gc.get("id"):
-                    gen_pool.setdefault(gc["id"], gc)
-    all_map = dict(gen_pool)
-    for c in (declared_checks or []):
-        if isinstance(c, dict) and c.get("id"):
-            all_map[c["id"]] = c
-    used_generated = {}
-    all_known_ids = set(check_ids) | set(all_map)
-    if not isinstance(scope_doc, dict):
-        raise _m_errors.ContractError("scope file must be a JSON object")
-    allowed_top = {"repos", "assumptions", "spec_item_coverage", "spec_gap_policy", "rebaseline", "coverage_notes",
-                   "contract_matrix", "confirmed_examples", "question_dispositions", "accepted_findings"}
-    if set(scope_doc) - allowed_top:
-        raise _m_errors.ContractError(f"scope file has unsupported keys: {sorted(set(scope_doc) - allowed_top)}")
-    raw_repos = scope_doc.get("repos")
-    if not isinstance(raw_repos, list) or not raw_repos:
-        raise _m_errors.ContractError("scope repos must be a non-empty array")
-    old_repos = {r["repo"]: copy.deepcopy(r) for r in (state.get("scope") or {}).get("repos") or []}
-    merged = {rel: dict(entry) for rel, entry in old_repos.items()} if expansion else {}
+def _apply_scope_repo_optional_fields(raw, prior, entry, rel, ctx):
+    state = ctx["state"]
+    all_known_ids = ctx["all_known_ids"]
+    declared_checks = ctx["declared_checks"]
+    check_ids = ctx["check_ids"]
+    for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
+        value = raw.get(optional_key, prior.get(optional_key))
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise _m_errors.ContractError(f"{optional_key} must be non-empty string for {rel}")
+            if optional_key == "commit_title" and ("\n" in value or "\r" in value):
+                raise _m_errors.ContractError(f"commit_title must be single-line for {rel}")
+            if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
+                raise _m_errors.ContractError(f"commit_title must be an English ASCII string for {rel}")
+            if optional_key == "commit_title" and _m_contract.commit_title_trace_violations(
+                    value.strip(), rel, run_id=state.get("run_id"), state_dir=state.get("state_dir")):
+                raise _m_errors.ContractError(f"commit_title for {rel} contains forbidden process trace values: {value.strip()!r}")
+            entry[optional_key] = value.strip()
+    if "spec_items" in raw or "spec_items" in prior:
+        sitems = raw.get("spec_items", prior.get("spec_items") or [])
+        if not isinstance(sitems, list) or any(not isinstance(s, str) or not s.strip() for s in sitems):
+            raise _m_errors.ContractError(f"spec_items must be non-empty strings for {rel}")
+        entry["spec_items"] = sorted(set(sitems))
+    pub_after = raw.get("publish_after", prior.get("publish_after"))
+    if pub_after is not None:
+        if type(pub_after) is not bool:
+            raise _m_errors.ContractError(f"publish_after must be a boolean for {rel}")
+        if pub_after:
+            entry["publish_after"] = True
+    bmf = raw.get("baseline_may_fail", prior.get("baseline_may_fail"))
+    if bmf is not None:
+        known_bmf = all_known_ids if declared_checks is not None else check_ids
+        if not isinstance(bmf, list) or any(c not in known_bmf for c in bmf):
+            raise _m_errors.ContractError(f"baseline_may_fail must list declared check IDs for {rel}")
+        entry["baseline_may_fail"] = sorted(set(bmf))
+    doc_paths = raw.get("document_paths", prior.get("document_paths"))
+    if doc_paths is not None:
+        if not isinstance(doc_paths, list) or not doc_paths \
+                or any(not isinstance(p, str) or not p.strip() for p in doc_paths):
+            raise _m_errors.ContractError(f"document_paths must be non-empty strings for {rel}")
+        entry["document_paths"] = sorted(set(p.strip() for p in doc_paths))
+    allow_pub = raw.get("allow_public_repo", prior.get("allow_public_repo", False))
+    if type(allow_pub) is not bool:
+        raise _m_errors.ContractError(f"allow_public_repo must be a boolean for {rel}")
+    if allow_pub:
+        entry["allow_public_repo"] = True
+    return allow_pub
 
+
+def _normalize_scope_repo_entry(raw, delta_rels, merged, ctx):
+    state = ctx["state"]
+    inventory = ctx["inventory"]
+    workspace_config = ctx["workspace_config"]
+    check_ids = ctx["check_ids"]
+    expansion = ctx["expansion"]
+    old_repos = ctx["old_repos"]
+    declared_checks = ctx["declared_checks"]
+    check_templates = ctx["check_templates"]
+    all_map = ctx["all_map"]
+    used_generated = ctx["used_generated"]
+    all_known_ids = ctx["all_known_ids"]
     allowed_repo_keys = {"repo", "expected_branch", "base_branch", "allowed_writes", "checks", "depends_on",
                          "notes", "instruction", "commit_title", "no_changes_reason", "spec_items",
                          "publish_after", "baseline_may_fail", "document_paths", "allow_public_repo"}
-    delta_rels = []
-    for raw in raw_repos:
-        if not isinstance(raw, dict) or set(raw) - allowed_repo_keys:
-            raise _m_errors.ContractError("scope repo entry has unsupported keys")
-        rel = _m_runtime.resolve_repo_name(raw.get("repo"), inventory)
-        if rel is None:
-            raise _m_errors.ContractError(f"scope repo is not an inventoried git repository: {raw.get('repo')!r}")
-        if _m_runtime.excluded_repo_rel(rel, workspace_config) \
-                or next(e for e in inventory if e["path"] == rel).get("excluded"):
-            raise _m_errors.ContractError(f"excluded/dead repository cannot be added to scope: {rel}")
-        if rel in delta_rels:
-            raise _m_errors.ContractError(f"scope file lists repository twice: {rel}")
-        delta_rels.append(rel)
-        prior = merged.get(rel, {})
-        branch = raw.get("expected_branch", prior.get("expected_branch"))
-        if branch is None:
-            inv_branch = next((e.get("branch") or "" for e in inventory if e["path"] == rel), "")
-            inv_clean = inv_branch.strip()
-            branch_norm = inv_clean if inv_clean and inv_clean != "HEAD" else None
-        elif not isinstance(branch, str) or not branch.strip():
-            raise _m_errors.ContractError(f"expected_branch must be a non-empty string for {rel}")
-        else:
-            branch_norm = None if branch.strip() == "HEAD" else branch.strip()
-        base_branch = raw.get("base_branch", prior.get("base_branch") or workspace_config.get("default_base_branch") or "main")
-        if not isinstance(base_branch, str) or not base_branch.strip():
-            raise _m_errors.ContractError(f"base_branch must be a non-empty string for {rel}")
-        patterns = raw.get("allowed_writes", prior.get("allowed_writes"))
-        patterns = _m_snapshots.validate_allowed_write_patterns(patterns, f"allowed_writes[{rel}]")
-        if declared_checks is None:
-            checks = raw.get("checks", prior.get("checks"))
-            if not isinstance(checks, list) or not checks \
-                    or any(not isinstance(c, str) or c not in check_ids for c in checks):
-                raise _m_errors.ContractError(f"checks must be non-empty declared check IDs for {rel}")
-        else:
-            raw_row_checks = raw.get("checks") if "checks" in raw else None
-            if raw_row_checks is not None:
-                if not isinstance(raw_row_checks, list):
-                    raise _m_errors.ContractError(f"checks must be an array of check IDs for {rel}")
-                for c in raw_row_checks:
-                    _m_contract._validate_row_check_choice(c, rel, all_map, check_ids, inventory)
-            if raw_row_checks:
-                checks = list(raw_row_checks)
-            else:
-                cand_from_map = None
-                if expansion and prior.get("checks"):
-                    cand_from_map = list(prior["checks"])
-                checks, new_gen, unmatched_scope = _m_contract.resolve_repo_row_checks(
-                    rel, cand_from_map, None, check_ids, list(all_map.values()),
-                    state.get("workspace_root") or "", inventory, templates=check_templates)
-                for gc in new_gen:
-                    all_map[gc["id"]] = gc
-                    used_generated[gc["id"]] = gc
-                all_known_ids.update(g["id"] for g in new_gen)
-                if unmatched_scope or not checks:
-                    raise _m_errors.ContractError(
-                        f"no matching check template or declared check for repository {rel}: add an explicit "
-                        f"contract check for {rel} or remove {rel} from approved scope (see Phase 0 question)")
-        merged_checks = sorted(set(checks) | (set(prior.get("checks") or []) if expansion and rel in old_repos else set()))
-        if declared_checks is not None:
-            for c in merged_checks:
+    if not isinstance(raw, dict) or set(raw) - allowed_repo_keys:
+        raise _m_errors.ContractError("scope repo entry has unsupported keys")
+    rel = _m_runtime.resolve_repo_name(raw.get("repo"), inventory)
+    if rel is None:
+        raise _m_errors.ContractError(f"scope repo is not an inventoried git repository: {raw.get('repo')!r}")
+    if _m_runtime.excluded_repo_rel(rel, workspace_config) \
+            or next(e for e in inventory if e["path"] == rel).get("excluded"):
+        raise _m_errors.ContractError(f"excluded/dead repository cannot be added to scope: {rel}")
+    if rel in delta_rels:
+        raise _m_errors.ContractError(f"scope file lists repository twice: {rel}")
+    delta_rels.append(rel)
+    prior = merged.get(rel, {})
+    branch = raw.get("expected_branch", prior.get("expected_branch"))
+    if branch is None:
+        inv_branch = next((e.get("branch") or "" for e in inventory if e["path"] == rel), "")
+        inv_clean = inv_branch.strip()
+        branch_norm = inv_clean if inv_clean and inv_clean != "HEAD" else None
+    elif not isinstance(branch, str) or not branch.strip():
+        raise _m_errors.ContractError(f"expected_branch must be a non-empty string for {rel}")
+    else:
+        branch_norm = None if branch.strip() == "HEAD" else branch.strip()
+    base_branch = raw.get("base_branch", prior.get("base_branch") or workspace_config.get("default_base_branch") or "main")
+    if not isinstance(base_branch, str) or not base_branch.strip():
+        raise _m_errors.ContractError(f"base_branch must be a non-empty string for {rel}")
+    patterns = raw.get("allowed_writes", prior.get("allowed_writes"))
+    patterns = _m_snapshots.validate_allowed_write_patterns(patterns, f"allowed_writes[{rel}]")
+    if declared_checks is None:
+        checks = raw.get("checks", prior.get("checks"))
+        if not isinstance(checks, list) or not checks \
+                or any(not isinstance(c, str) or c not in check_ids for c in checks):
+            raise _m_errors.ContractError(f"checks must be non-empty declared check IDs for {rel}")
+    else:
+        raw_row_checks = raw.get("checks") if "checks" in raw else None
+        if raw_row_checks is not None:
+            if not isinstance(raw_row_checks, list):
+                raise _m_errors.ContractError(f"checks must be an array of check IDs for {rel}")
+            for c in raw_row_checks:
                 _m_contract._validate_row_check_choice(c, rel, all_map, check_ids, inventory)
-                if c in used_generated or all_map[c].get("generated"):
-                    used_generated[c] = all_map[c]
-        merged_patterns = list(dict.fromkeys(
-            (prior.get("allowed_writes") or []) + patterns)) if expansion and rel in old_repos else patterns
-        raw_deps = raw.get("depends_on", prior.get("depends_on") or [])
-        if not isinstance(raw_deps, list) or any(not isinstance(d, str) or not d.strip() for d in raw_deps):
-            raise _m_errors.ContractError(f"depends_on must be an array of repo names for {rel}")
-        deps = []
-        for dep in raw_deps:
-            dep_rel = _m_runtime.resolve_repo_name(dep, inventory)
-            if dep_rel is None:
-                raise _m_errors.ContractError(f"depends_on repo not inventoried for {rel}: {dep!r}")
-            if dep_rel not in deps:
-                deps.append(dep_rel)
-        entry = {"repo": rel, "expected_branch": branch_norm, "base_branch": base_branch.strip(),
-                 "allowed_writes": merged_patterns, "checks": merged_checks, "depends_on": deps}
-        for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
-            value = raw.get(optional_key, prior.get(optional_key))
-            if value is not None:
-                if not isinstance(value, str) or not value.strip():
-                    raise _m_errors.ContractError(f"{optional_key} must be non-empty string for {rel}")
-                if optional_key == "commit_title" and ("\n" in value or "\r" in value):
-                    raise _m_errors.ContractError(f"commit_title must be single-line for {rel}")
-                if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
-                    raise _m_errors.ContractError(f"commit_title must be an English ASCII string for {rel}")
-                if optional_key == "commit_title" and _m_contract.commit_title_trace_violations(
-                        value.strip(), rel, run_id=state.get("run_id"), state_dir=state.get("state_dir")):
-                    raise _m_errors.ContractError(f"commit_title for {rel} contains forbidden process trace values: {value.strip()!r}")
-                entry[optional_key] = value.strip()
-        if "spec_items" in raw or "spec_items" in prior:
-            sitems = raw.get("spec_items", prior.get("spec_items") or [])
-            if not isinstance(sitems, list) or any(not isinstance(s, str) or not s.strip() for s in sitems):
-                raise _m_errors.ContractError(f"spec_items must be non-empty strings for {rel}")
-            entry["spec_items"] = sorted(set(sitems))
-        pub_after = raw.get("publish_after", prior.get("publish_after"))
-        if pub_after is not None:
-            if type(pub_after) is not bool:
-                raise _m_errors.ContractError(f"publish_after must be a boolean for {rel}")
-            if pub_after:
-                entry["publish_after"] = True
-        bmf = raw.get("baseline_may_fail", prior.get("baseline_may_fail"))
-        if bmf is not None:
-            known_bmf = all_known_ids if declared_checks is not None else check_ids
-            if not isinstance(bmf, list) or any(c not in known_bmf for c in bmf):
-                raise _m_errors.ContractError(f"baseline_may_fail must list declared check IDs for {rel}")
-            entry["baseline_may_fail"] = sorted(set(bmf))
-        doc_paths = raw.get("document_paths", prior.get("document_paths"))
-        if doc_paths is not None:
-            if not isinstance(doc_paths, list) or not doc_paths \
-                    or any(not isinstance(p, str) or not p.strip() for p in doc_paths):
-                raise _m_errors.ContractError(f"document_paths must be non-empty strings for {rel}")
-            entry["document_paths"] = sorted(set(p.strip() for p in doc_paths))
-        allow_pub = raw.get("allow_public_repo", prior.get("allow_public_repo", False))
-        if type(allow_pub) is not bool:
-            raise _m_errors.ContractError(f"allow_public_repo must be a boolean for {rel}")
-        if allow_pub:
-            entry["allow_public_repo"] = True
-        ws_root_for_remote = state.get("workspace_root")
-        if ws_root_for_remote:
-            repo_abs = os.path.realpath(os.path.join(ws_root_for_remote, rel))
-            try:
-                sd_publication_boundary.check_public_remote_allowed(repo_abs, allow_pub)
-            except ValueError as exc:
-                raise _m_errors.ContractError(str(exc)) from exc
-        merged[rel] = entry
+        if raw_row_checks:
+            checks = list(raw_row_checks)
+        else:
+            cand_from_map = None
+            if expansion and prior.get("checks"):
+                cand_from_map = list(prior["checks"])
+            checks, new_gen, unmatched_scope = _m_contract.resolve_repo_row_checks(
+                rel, cand_from_map, None, check_ids, list(all_map.values()),
+                state.get("workspace_root") or "", inventory, templates=check_templates)
+            for gc in new_gen:
+                all_map[gc["id"]] = gc
+                used_generated[gc["id"]] = gc
+            all_known_ids.update(g["id"] for g in new_gen)
+            if unmatched_scope or not checks:
+                raise _m_errors.ContractError(
+                    f"no matching check template or declared check for repository {rel}: add an explicit "
+                    f"contract check for {rel} or remove {rel} from approved scope (see Phase 0 question)")
+    merged_checks = sorted(set(checks) | (set(prior.get("checks") or []) if expansion and rel in old_repos else set()))
+    if declared_checks is not None:
+        for c in merged_checks:
+            _m_contract._validate_row_check_choice(c, rel, all_map, check_ids, inventory)
+            if c in used_generated or all_map[c].get("generated"):
+                used_generated[c] = all_map[c]
+    merged_patterns = list(dict.fromkeys(
+        (prior.get("allowed_writes") or []) + patterns)) if expansion and rel in old_repos else patterns
+    raw_deps = raw.get("depends_on", prior.get("depends_on") or [])
+    if not isinstance(raw_deps, list) or any(not isinstance(d, str) or not d.strip() for d in raw_deps):
+        raise _m_errors.ContractError(f"depends_on must be an array of repo names for {rel}")
+    deps = []
+    for dep in raw_deps:
+        dep_rel = _m_runtime.resolve_repo_name(dep, inventory)
+        if dep_rel is None:
+            raise _m_errors.ContractError(f"depends_on repo not inventoried for {rel}: {dep!r}")
+        if dep_rel not in deps:
+            deps.append(dep_rel)
+    entry = {"repo": rel, "expected_branch": branch_norm, "base_branch": base_branch.strip(),
+             "allowed_writes": merged_patterns, "checks": merged_checks, "depends_on": deps}
+    allow_pub = _m_scope._apply_scope_repo_optional_fields(raw, prior, entry, rel, ctx)
+    ws_root_for_remote = state.get("workspace_root")
+    if ws_root_for_remote:
+        repo_abs = os.path.realpath(os.path.join(ws_root_for_remote, rel))
+        try:
+            sd_publication_boundary.check_public_remote_allowed(repo_abs, allow_pub)
+        except ValueError as exc:
+            raise _m_errors.ContractError(str(exc)) from exc
+    merged[rel] = entry
 
-    all_repos = [merged[k] for k in sorted(merged)]
+
+def _validate_scope_waves_and_gates(all_repos, declared_checks, workspace_config, all_map, inventory):
     all_names = {r["repo"] for r in all_repos}
     if declared_checks is not None:
         for wid in workspace_config.get("wave_gate_checks") or []:
@@ -283,114 +275,116 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
             raise _m_errors.ContractError(f"depends_on for {entry['repo']} references repos outside final scope: {unresolved}")
         entry["depends_on"] = sorted(entry["depends_on"])
     _m_scope.topological_waves(all_repos)
+    return all_names
 
+
+def _normalize_scope_assumptions(scope_doc, state, expansion):
     if "assumptions" in scope_doc:
         new_assumptions = _m_matrix.normalize_assumptions(scope_doc["assumptions"])
         if expansion:
-            assumptions = _m_matrix.normalize_assumptions((state.get("assumptions") or []) + new_assumptions)
-        else:
-            assumptions = new_assumptions
+            return _m_matrix.normalize_assumptions((state.get("assumptions") or []) + new_assumptions)
+        return new_assumptions
+    return copy.deepcopy(state.get("assumptions") or []) if expansion else []
+
+
+def _confirm_scope_worked_examples(scope_doc, state):
+    examples_state = state.get("phase0_examples") or []
+    raw_conf = scope_doc.get("confirmed_examples")
+    known_ids = {e["id"] for e in examples_state}
+    if raw_conf is True:
+        conf_set = set(known_ids)
+    elif isinstance(raw_conf, list):
+        conf_set = set()
+        for item in raw_conf:
+            key = item
+            if type(item) is int and 1 <= item <= len(examples_state):
+                key = examples_state[item - 1]["id"]
+            if not isinstance(key, str) or key not in known_ids:
+                raise _m_errors.ContractError(f"confirmed_examples references unknown example: {item!r}")
+            conf_set.add(key)
     else:
-        assumptions = copy.deepcopy(state.get("assumptions") or []) if expansion else []
+        conf_set = set()
+    missing_conf = [e["id"] for e in examples_state if e["id"] not in conf_set]
+    if missing_conf or not isinstance(raw_conf, (list, bool)):
+        raise _m_errors.ContractError("approval refused while worked examples are unconfirmed; confirm them via "
+                            f"confirmed_examples (missing: {missing_conf or 'all'})")
+    confirmed_examples = []
+    for ex in examples_state:
+        frozen = copy.deepcopy(ex)
+        frozen["confirmed"] = True
+        confirmed_examples.append(frozen)
+    return confirmed_examples
 
-    pipeline_v2 = state.get("phase0_pipeline_version") == 2
-    confirmed_examples = copy.deepcopy(state.get("confirmed_examples") or [])
-    question_dispositions = copy.deepcopy(state.get("question_dispositions") or [])
-    deferred_row_ids = list(state.get("deferred_row_ids") or [])
-    owner_matrix_diff = None
-    if pipeline_v2 and not expansion:
-        examples_state = state.get("phase0_examples") or []
-        raw_conf = scope_doc.get("confirmed_examples")
-        known_ids = {e["id"] for e in examples_state}
-        if raw_conf is True:
-            conf_set = set(known_ids)
-        elif isinstance(raw_conf, list):
-            conf_set = set()
-            for item in raw_conf:
-                key = item
-                if type(item) is int and 1 <= item <= len(examples_state):
-                    key = examples_state[item - 1]["id"]
-                if not isinstance(key, str) or key not in known_ids:
-                    raise _m_errors.ContractError(f"confirmed_examples references unknown example: {item!r}")
-                conf_set.add(key)
+
+def _apply_scope_question_dispositions(scope_doc, state, assumptions):
+    open_gaps = state.get("spec_gaps") or []
+    raw_qd = scope_doc.get("question_dispositions")
+    if raw_qd is None and not open_gaps:
+        raw_qd = []
+    if not isinstance(raw_qd, list):
+        raise _m_errors.ContractError("question_dispositions array is required for every open question")
+    by_key = {}
+    for d in raw_qd:
+        if not isinstance(d, dict):
+            raise _m_errors.ContractError("question_dispositions entries must be objects")
+        key = d.get("id") or d.get("gap_id") or d.get("question")
+        if not isinstance(key, str) or not key.strip():
+            raise _m_errors.ContractError("each question_dispositions entry needs id or question")
+        if key.strip() in by_key:
+            raise _m_errors.ContractError(f"duplicate question disposition for: {key.strip()}")
+        by_key[key.strip()] = d
+    open_keys = {g.get("id") or g["question"] for g in open_gaps} | {g["question"] for g in open_gaps}
+    unknown_qd = sorted(k for k in by_key if k not in open_keys)
+    if unknown_qd:
+        raise _m_errors.ContractError(f"question_dispositions references unknown open question keys: {unknown_qd}")
+    question_dispositions = []
+    extra_assumptions = []
+    deferred_targets = {}
+    for gap in open_gaps:
+        gid = gap.get("id") or gap["question"]
+        d = by_key.get(gid) or by_key.get(gap["question"])
+        if d is None:
+            raise _m_errors.ContractError(f"open question has no owner disposition: {gid} ({gap['question']})")
+        disp = d.get("disposition")
+        if disp in ("accepted_assumption", "assumed"):
+            disp = "assumption"
+        if disp not in ("answered", "assumption", "deferred"):
+            raise _m_errors.ContractError(f"question {gid} disposition must be answered, assumption or deferred")
+        answer = d.get("answer") if isinstance(d.get("answer"), str) else ""
+        reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
+        if disp in ("answered", "assumption"):
+            value = (answer or reason).strip()
+            if not value:
+                raise _m_errors.ContractError(f"question {gid} {disp} disposition requires a non-empty answer")
+            entry = {"id": gid, "question": gap["question"], "disposition": disp, "answer": value}
+            extra_assumptions.append({"id": gid, "question": gap["question"], "answer": value})
         else:
-            conf_set = set()
-        missing_conf = [e["id"] for e in examples_state if e["id"] not in conf_set]
-        if missing_conf or not isinstance(raw_conf, (list, bool)):
-            raise _m_errors.ContractError("approval refused while worked examples are unconfirmed; confirm them via "
-                                f"confirmed_examples (missing: {missing_conf or 'all'})")
-        confirmed_examples = []
-        for ex in examples_state:
-            frozen = copy.deepcopy(ex)
-            frozen["confirmed"] = True
-            confirmed_examples.append(frozen)
+            if not reason.strip():
+                raise _m_errors.ContractError(f"deferred question {gid} requires a non-empty reason")
+            affects = d.get("affects_rows")
+            if not isinstance(affects, list) or not affects:
+                raise _m_errors.ContractError(f"deferred question {gid} must list non-empty affects_rows")
+            entry = {"id": gid, "question": gap["question"], "disposition": "deferred",
+                     "reason": reason.strip(), "affects_rows": sorted(set(affects))}
+            deferred_targets[gid] = affects
+        question_dispositions.append(entry)
+    deferred_row_ids = []
+    for d in question_dispositions:
+        if d["disposition"] == "deferred":
+            for rid in deferred_targets[d["id"]]:
+                if rid not in deferred_row_ids:
+                    deferred_row_ids.append(rid)
+    deferred_row_ids = sorted(deferred_row_ids)
+    merged_assumptions = list(assumptions)
+    seen_ass = {(a.get("question"), a.get("answer")) for a in merged_assumptions}
+    for a in extra_assumptions:
+        if (a["question"], a["answer"]) not in seen_ass:
+            merged_assumptions.append(a)
+            seen_ass.add((a["question"], a["answer"]))
+    return merged_assumptions, question_dispositions, deferred_row_ids
 
-        open_gaps = state.get("spec_gaps") or []
-        raw_qd = scope_doc.get("question_dispositions")
-        if raw_qd is None and not open_gaps:
-            raw_qd = []
-        if not isinstance(raw_qd, list):
-            raise _m_errors.ContractError("question_dispositions array is required for every open question")
-        by_key = {}
-        for d in raw_qd:
-            if not isinstance(d, dict):
-                raise _m_errors.ContractError("question_dispositions entries must be objects")
-            key = d.get("id") or d.get("gap_id") or d.get("question")
-            if not isinstance(key, str) or not key.strip():
-                raise _m_errors.ContractError("each question_dispositions entry needs id or question")
-            if key.strip() in by_key:
-                raise _m_errors.ContractError(f"duplicate question disposition for: {key.strip()}")
-            by_key[key.strip()] = d
-        open_keys = {g.get("id") or g["question"] for g in open_gaps} | {g["question"] for g in open_gaps}
-        unknown_qd = sorted(k for k in by_key if k not in open_keys)
-        if unknown_qd:
-            raise _m_errors.ContractError(f"question_dispositions references unknown open question keys: {unknown_qd}")
-        question_dispositions = []
-        extra_assumptions = []
-        deferred_targets = {}
-        for gap in open_gaps:
-            gid = gap.get("id") or gap["question"]
-            d = by_key.get(gid) or by_key.get(gap["question"])
-            if d is None:
-                raise _m_errors.ContractError(f"open question has no owner disposition: {gid} ({gap['question']})")
-            disp = d.get("disposition")
-            if disp in ("accepted_assumption", "assumed"):
-                disp = "assumption"
-            if disp not in ("answered", "assumption", "deferred"):
-                raise _m_errors.ContractError(f"question {gid} disposition must be answered, assumption or deferred")
-            answer = d.get("answer") if isinstance(d.get("answer"), str) else ""
-            reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
-            if disp in ("answered", "assumption"):
-                value = (answer or reason).strip()
-                if not value:
-                    raise _m_errors.ContractError(f"question {gid} {disp} disposition requires a non-empty answer")
-                entry = {"id": gid, "question": gap["question"], "disposition": disp, "answer": value}
-                extra_assumptions.append({"id": gid, "question": gap["question"], "answer": value})
-            else:
-                if not reason.strip():
-                    raise _m_errors.ContractError(f"deferred question {gid} requires a non-empty reason")
-                affects = d.get("affects_rows")
-                if not isinstance(affects, list) or not affects:
-                    raise _m_errors.ContractError(f"deferred question {gid} must list non-empty affects_rows")
-                entry = {"id": gid, "question": gap["question"], "disposition": "deferred",
-                         "reason": reason.strip(), "affects_rows": sorted(set(affects))}
-                deferred_targets[gid] = affects
-            question_dispositions.append(entry)
-        deferred_row_ids = []
-        for d in question_dispositions:
-            if d["disposition"] == "deferred":
-                for rid in deferred_targets[d["id"]]:
-                    if rid not in deferred_row_ids:
-                        deferred_row_ids.append(rid)
-        deferred_row_ids = sorted(deferred_row_ids)
-        merged_assumptions = list(assumptions)
-        seen_ass = {(a.get("question"), a.get("answer")) for a in merged_assumptions}
-        for a in extra_assumptions:
-            if (a["question"], a["answer"]) not in seen_ass:
-                merged_assumptions.append(a)
-                seen_ass.add((a["question"], a["answer"]))
-        assumptions = merged_assumptions
 
+def _validate_scope_policy_and_coverage(scope_doc, state, inventory, workspace_config, expansion, assumptions):
     spec_gap_policy = scope_doc.get("spec_gap_policy") or (
         state.get("spec_gap_policy") if expansion else None) or workspace_config["spec_gap_policy"]
     if spec_gap_policy not in ("proceed", "require_assumptions"):
@@ -426,7 +420,11 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                                             label=f"coverage_notes[{rel}].evidence", workspace_config=workspace_config)
                        for ev in evidence]
             coverage_notes[rel] = {"reason": note["reason"].strip(), "evidence": norm_ev}
+    return spec_gap_policy, spec_items, coverage_notes
 
+
+def _normalize_scope_matrix_binding(scope_doc, state, inventory, expansion, all_names, spec_items,
+                                    question_dispositions, pipeline_v2):
     matrix_binding = bool((state.get("policies") or {}).get("matrix_binding"))
     base_matrix = state.get("contract_matrix") \
         or (state.get("impact_map") or {}).get("contract_matrix") or []
@@ -449,6 +447,7 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
     else:
         matrix_rows = copy.deepcopy(base_matrix)
 
+    owner_matrix_diff = None
     if pipeline_v2 and not expansion:
         matrix_id_set = {r["id"] for r in matrix_rows or []}
         for entry in question_dispositions:
@@ -459,7 +458,11 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                                             f"unknown matrix row: {rid}")
         accepted_rows = (state.get("chief_acceptance") or {}).get("accepted_matrix") or base_matrix or []
         owner_matrix_diff = _m_matrix.diff_contract_matrix_rows(accepted_rows, matrix_rows or [])
+    include_matrix_digest = matrix_binding or raw_matrix is not None
+    return matrix_rows, matrix_binding, owner_matrix_diff, include_matrix_digest
 
+
+def _normalize_scope_accepted_findings(scope_doc, state, expansion):
     pend = state.get("pending_owner_action") or {}
     from_p0_blocked = pend.get("kind") == "phase0_blocked" and not expansion
     accepted_findings = []
@@ -497,6 +500,62 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                                 f"(missing={missing_af}, unknown={extra_af})")
     elif raw_af:
         raise _m_errors.ContractError("accepted_findings is only accepted when approving from a phase0_blocked owner stop")
+    return accepted_findings
+
+
+def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_ids, expansion=False,
+                           declared_checks=None, check_templates=None):
+    gen_pool = {}
+    if declared_checks is not None:
+        for source in (state.get("generated_checks") or [],
+                       (state.get("impact_map") or {}).get("generated_checks") or [],
+                       (state.get("scope") or {}).get("generated_checks") or []):
+            for gc in source:
+                if isinstance(gc, dict) and gc.get("id"):
+                    gen_pool.setdefault(gc["id"], gc)
+    all_map = dict(gen_pool)
+    for c in (declared_checks or []):
+        if isinstance(c, dict) and c.get("id"):
+            all_map[c["id"]] = c
+    used_generated = {}
+    all_known_ids = set(check_ids) | set(all_map)
+    if not isinstance(scope_doc, dict):
+        raise _m_errors.ContractError("scope file must be a JSON object")
+    allowed_top = {"repos", "assumptions", "spec_item_coverage", "spec_gap_policy", "rebaseline", "coverage_notes",
+                   "contract_matrix", "confirmed_examples", "question_dispositions", "accepted_findings"}
+    if set(scope_doc) - allowed_top:
+        raise _m_errors.ContractError(f"scope file has unsupported keys: {sorted(set(scope_doc) - allowed_top)}")
+    raw_repos = scope_doc.get("repos")
+    if not isinstance(raw_repos, list) or not raw_repos:
+        raise _m_errors.ContractError("scope repos must be a non-empty array")
+    old_repos = {r["repo"]: copy.deepcopy(r) for r in (state.get("scope") or {}).get("repos") or []}
+    merged = {rel: dict(entry) for rel, entry in old_repos.items()} if expansion else {}
+    ctx = {"state": state, "inventory": inventory, "workspace_config": workspace_config,
+           "check_ids": check_ids, "expansion": expansion, "old_repos": old_repos,
+           "declared_checks": declared_checks, "check_templates": check_templates,
+           "all_map": all_map, "used_generated": used_generated, "all_known_ids": all_known_ids}
+    delta_rels = []
+    for raw in raw_repos:
+        _m_scope._normalize_scope_repo_entry(raw, delta_rels, merged, ctx)
+
+    all_repos = [merged[k] for k in sorted(merged)]
+    all_names = _m_scope._validate_scope_waves_and_gates(
+        all_repos, declared_checks, workspace_config, all_map, inventory)
+    assumptions = _m_scope._normalize_scope_assumptions(scope_doc, state, expansion)
+    pipeline_v2 = state.get("phase0_pipeline_version") == 2
+    confirmed_examples = copy.deepcopy(state.get("confirmed_examples") or [])
+    question_dispositions = copy.deepcopy(state.get("question_dispositions") or [])
+    deferred_row_ids = list(state.get("deferred_row_ids") or [])
+    if pipeline_v2 and not expansion:
+        confirmed_examples = _m_scope._confirm_scope_worked_examples(scope_doc, state)
+        assumptions, question_dispositions, deferred_row_ids = _m_scope._apply_scope_question_dispositions(
+            scope_doc, state, assumptions)
+
+    spec_gap_policy, spec_items, coverage_notes = _m_scope._validate_scope_policy_and_coverage(
+        scope_doc, state, inventory, workspace_config, expansion, assumptions)
+    matrix_rows, matrix_binding, owner_matrix_diff, include_matrix_digest = _m_scope._normalize_scope_matrix_binding(
+        scope_doc, state, inventory, expansion, all_names, spec_items, question_dispositions, pipeline_v2)
+    accepted_findings = _m_scope._normalize_scope_accepted_findings(scope_doc, state, expansion)
 
     scope_payload = {"repos": all_repos, "spec_item_coverage": spec_items}
     rebaseline = bool(scope_doc.get("rebaseline", False))
@@ -510,7 +569,7 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
     if declared_checks is not None and used_generated:
         digest_payload["generated_checks"] = [used_generated[k] for k in sorted(used_generated)]
     matrix_digest = _m_files.canonical_digest(matrix_rows)
-    if matrix_binding or raw_matrix is not None:
+    if include_matrix_digest:
         digest_payload["contract_matrix_sha256"] = matrix_digest
     if pipeline_v2 and not expansion:
         digest_payload["confirmed_examples_sha256"] = _m_files.canonical_digest(confirmed_examples)

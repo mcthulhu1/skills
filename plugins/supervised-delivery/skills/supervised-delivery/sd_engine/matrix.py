@@ -136,30 +136,7 @@ def validate_matrix_coverage(matrix_rows, scope_or_change_repos, covered_spec_it
         raise _m_errors.ContractError(f"{label}: spec items marked covered must be referenced by a row: {sorted(missing_items)}")
 
 
-def validate_impact_map(document, workspace_root, inventory, workspace_config, check_ids,
-                        enforce_matrix=False, declared_checks=None, check_templates=None):
-    if not isinstance(document, dict):
-        raise _m_errors.ContractError("discovery impact map must be a JSON object")
-    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks",
-                   "generated_checks", "unmatched_check_repos"}
-    if set(document) - allowed_top:
-        raise _m_errors.ContractError(f"impact map has unsupported keys: {sorted(set(document) - allowed_top)}")
-    summary_raw = document.get("summary")
-    if summary_raw is not None and (not isinstance(summary_raw, str) or not summary_raw.strip()):
-        raise _m_errors.ContractError("impact map summary must be a non-empty string when present")
-    summary_text = summary_raw.strip() if isinstance(summary_raw, str) else ""
-    gen_acc = {c["id"]: copy.deepcopy(c) for c in document.get("generated_checks") or []
-               if isinstance(c, dict) and c.get("id")}
-    unmatched_repos = set(document.get("unmatched_check_repos") or [])
-    top_known_ids = set(check_ids) | {c["id"] for c in (declared_checks or []) if isinstance(c, dict) and c.get("id")} \
-        | set(gen_acc)
-    top_checks = document.get("checks")
-    if top_checks is not None and (not isinstance(top_checks, list) or not top_checks
-                                   or any(not isinstance(c, str) or c not in top_known_ids for c in top_checks)):
-        raise _m_errors.ContractError("impact map top-level checks must be a non-empty list of declared check IDs")
-    raw_rows = document.get("repos")
-    if not isinstance(raw_rows, list):
-        raise _m_errors.ContractError("impact map repos must be an array")
+def _validate_impact_gaps(document):
     raw_gaps = document.get("spec_gaps", [])
     if not isinstance(raw_gaps, list):
         raise _m_errors.ContractError("spec_gaps must be an array when present")
@@ -176,125 +153,133 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
         if "spec_ref" in gap and isinstance(gap["spec_ref"], str) and gap["spec_ref"].strip():
             norm_gap["spec_ref"] = gap["spec_ref"].strip()
         gaps.append(norm_gap)
+    return gaps
 
+
+def _normalize_impact_row_base(row, workspace_root, inventory, workspace_config, seen_repos):
     allowed_row_keys = {"repo", "disposition", "reason", "evidence", "allowed_writes", "expected_branch",
                         "base_branch", "depends_on", "checks", "notes", "instruction", "commit_title",
                         "no_changes_reason", "spec_items", "publish_after", "baseline_may_fail", "document_paths",
                         "allow_public_repo", "check_template", "check_params"}
-    normalized_rows = []
-    seen_repos = set()
-    for row in raw_rows:
-        if not isinstance(row, dict) or set(row) - allowed_row_keys:
-            raise _m_errors.ContractError(f"impact map row keys invalid: {sorted(set(row) - allowed_row_keys) if isinstance(row, dict) else row}")
-        rel = _m_runtime.resolve_repo_name(row.get("repo"), inventory)
-        if rel is None:
-            raise _m_errors.ContractError(f"impact map row repo is not an inventoried repository: {row.get('repo')!r}")
-        if rel in seen_repos:
-            raise _m_errors.ContractError(f"impact map has duplicate row for repository: {rel}")
-        seen_repos.add(rel)
-        disposition = row.get("disposition")
-        if disposition not in ("change", "not_required"):
-            raise _m_errors.ContractError(f"disposition must be change or not_required for {rel}")
-        reason = row.get("reason")
-        if not isinstance(reason, str) or not reason.strip():
-            raise _m_errors.ContractError(f"reason must be a non-empty string for {rel}")
-        raw_ev = row.get("evidence")
-        if not isinstance(raw_ev, list) or not raw_ev:
-            raise _m_errors.ContractError(f"evidence must be a non-empty array for {rel}")
-        evidence = [_m_evidence.verify_evidence_item(ev, workspace_root, inventory, rel,
-                                         label=f"evidence[{rel}]", workspace_config=workspace_config) for ev in raw_ev]
-        if disposition == "not_required":
-            item = {"repo": rel, "disposition": "not_required", "reason": reason.strip(), "evidence": evidence}
-            if isinstance(row.get("no_changes_reason"), str) and row["no_changes_reason"].strip():
-                item["no_changes_reason"] = row["no_changes_reason"].strip()
-            normalized_rows.append(item)
-            continue
-        if _m_runtime.excluded_repo_rel(rel, workspace_config) \
-                or next(e for e in inventory if e["path"] == rel).get("excluded"):
-            raise _m_errors.ContractError(f"excluded/dead repository cannot be marked change: {rel}")
-        patterns = _m_snapshots.validate_allowed_write_patterns(row.get("allowed_writes"), f"allowed_writes[{rel}]")
-        branch = row.get("expected_branch")
-        if branch is not None and (not isinstance(branch, str) or not branch.strip()):
-            raise _m_errors.ContractError(f"change row expected_branch must be a non-empty string when set for {rel}")
-        base_branch = row.get("base_branch") or workspace_config.get("default_base_branch")
-        if base_branch is not None and (not isinstance(base_branch, str) or not base_branch.strip()):
-            raise _m_errors.ContractError(f"base_branch must be non-empty for {rel}")
-        if declared_checks is None:
-            row_checks = row.get("checks")
-            if row_checks is None:
-                row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
-            if not isinstance(row_checks, list) or not row_checks \
-                    or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
-                raise _m_errors.ContractError(f"change row checks must be non-empty declared check IDs for {rel}")
-        else:
-            pool = list(declared_checks) + list(gen_acc.values())
-            row_checks, new_gen, unmatched_row = _m_contract.resolve_repo_row_checks(
-                rel, row.get("checks"), top_checks, check_ids, pool, workspace_root, inventory,
-                templates=check_templates, check_template=row.get("check_template"),
-                check_params=row.get("check_params"))
-            for gcheck in new_gen:
-                gen_acc[gcheck["id"]] = gcheck
-            if unmatched_row:
-                unmatched_repos.add(rel)
-                row_checks = []
-            else:
-                unmatched_repos.discard(rel)
-        depends = row.get("depends_on") or []
-        if not isinstance(depends, list) or any(not isinstance(d, str) or not d.strip() for d in depends):
-            raise _m_errors.ContractError(f"depends_on must be an array of repo strings for {rel}")
-        resolved_deps = []
-        for dep in depends:
-            dep_rel = _m_runtime.resolve_repo_name(dep, inventory)
-            if dep_rel is None:
-                raise _m_errors.ContractError(f"depends_on entry does not resolve to an inventoried repo: {dep!r}")
-            if dep_rel not in resolved_deps:
-                resolved_deps.append(dep_rel)
-        norm = {"repo": rel, "disposition": "change", "reason": reason.strip(), "evidence": evidence,
-                "allowed_writes": patterns, "expected_branch": branch.strip() if branch else None,
-                "checks": sorted(set(row_checks)), "depends_on": sorted(resolved_deps)}
-        if base_branch:
-            norm["base_branch"] = base_branch.strip()
-        for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
-            if optional_key in row:
-                value = row[optional_key]
-                if not isinstance(value, str) or not value.strip():
-                    raise _m_errors.ContractError(f"{optional_key} must be a non-empty string when present for {rel}")
-                if optional_key == "commit_title" and ("\n" in value or "\r" in value):
-                    raise _m_errors.ContractError(f"commit_title must be single-line for {rel}")
-                if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
-                    raise _m_errors.ContractError(f"commit_title must be an English ASCII string for {rel}")
-                if optional_key == "commit_title" and _m_contract.commit_title_trace_violations(value.strip(), rel):
-                    raise _m_errors.ContractError(f"commit_title for {rel} contains forbidden process trace values: {value.strip()!r}")
-                norm[optional_key] = value.strip()
-        if "publish_after" in row:
-            if type(row["publish_after"]) is not bool:
-                raise _m_errors.ContractError(f"publish_after must be a boolean for {rel}")
-            if row["publish_after"]:
-                norm["publish_after"] = True
-        if "baseline_may_fail" in row:
-            bmf = row["baseline_may_fail"]
-            allowed_bmf = (set(check_ids) | top_known_ids | set(gen_acc)) if declared_checks is not None \
-                else set(check_ids)
-            if not isinstance(bmf, list) or any(c not in allowed_bmf for c in bmf):
-                raise _m_errors.ContractError(f"baseline_may_fail must list declared check IDs for {rel}")
-            norm["baseline_may_fail"] = sorted(set(bmf))
-        if "spec_items" in row:
-            if not isinstance(row["spec_items"], list) or any(not isinstance(s, str) or not s.strip()
-                                                             for s in row["spec_items"]):
-                raise _m_errors.ContractError(f"spec_items must be non-empty strings for {rel}")
-            norm["spec_items"] = list(dict.fromkeys(s.strip() for s in row["spec_items"]))
-        if "document_paths" in row:
-            if not isinstance(row["document_paths"], list) or not row["document_paths"] \
-                    or any(not isinstance(p, str) or not p.strip() for p in row["document_paths"]):
-                raise _m_errors.ContractError(f"document_paths must be non-empty strings for {rel}")
-            norm["document_paths"] = sorted(set(p.strip() for p in row["document_paths"]))
-        if "allow_public_repo" in row:
-            if type(row["allow_public_repo"]) is not bool:
-                raise _m_errors.ContractError(f"allow_public_repo must be a boolean for {rel}")
-            if row["allow_public_repo"]:
-                norm["allow_public_repo"] = True
-        normalized_rows.append(norm)
+    if not isinstance(row, dict) or set(row) - allowed_row_keys:
+        raise _m_errors.ContractError(f"impact map row keys invalid: {sorted(set(row) - allowed_row_keys) if isinstance(row, dict) else row}")
+    rel = _m_runtime.resolve_repo_name(row.get("repo"), inventory)
+    if rel is None:
+        raise _m_errors.ContractError(f"impact map row repo is not an inventoried repository: {row.get('repo')!r}")
+    if rel in seen_repos:
+        raise _m_errors.ContractError(f"impact map has duplicate row for repository: {rel}")
+    seen_repos.add(rel)
+    disposition = row.get("disposition")
+    if disposition not in ("change", "not_required"):
+        raise _m_errors.ContractError(f"disposition must be change or not_required for {rel}")
+    reason = row.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise _m_errors.ContractError(f"reason must be a non-empty string for {rel}")
+    raw_ev = row.get("evidence")
+    if not isinstance(raw_ev, list) or not raw_ev:
+        raise _m_errors.ContractError(f"evidence must be a non-empty array for {rel}")
+    evidence = [_m_evidence.verify_evidence_item(ev, workspace_root, inventory, rel,
+                                     label=f"evidence[{rel}]", workspace_config=workspace_config) for ev in raw_ev]
+    if disposition == "not_required":
+        item = {"repo": rel, "disposition": "not_required", "reason": reason.strip(), "evidence": evidence}
+        if isinstance(row.get("no_changes_reason"), str) and row["no_changes_reason"].strip():
+            item["no_changes_reason"] = row["no_changes_reason"].strip()
+        return rel, reason.strip(), evidence, item
+    return rel, reason.strip(), evidence, None
 
+
+def _normalize_impact_change_row(row, rel, reason, evidence, workspace_root, inventory, workspace_config, check_ids,
+                                 top_checks, declared_checks, gen_acc, top_known_ids, check_templates,
+                                 unmatched_repos):
+    if _m_runtime.excluded_repo_rel(rel, workspace_config) \
+            or next(e for e in inventory if e["path"] == rel).get("excluded"):
+        raise _m_errors.ContractError(f"excluded/dead repository cannot be marked change: {rel}")
+    patterns = _m_snapshots.validate_allowed_write_patterns(row.get("allowed_writes"), f"allowed_writes[{rel}]")
+    branch = row.get("expected_branch")
+    if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+        raise _m_errors.ContractError(f"change row expected_branch must be a non-empty string when set for {rel}")
+    base_branch = row.get("base_branch") or workspace_config.get("default_base_branch")
+    if base_branch is not None and (not isinstance(base_branch, str) or not base_branch.strip()):
+        raise _m_errors.ContractError(f"base_branch must be non-empty for {rel}")
+    if declared_checks is None:
+        row_checks = row.get("checks")
+        if row_checks is None:
+            row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
+        if not isinstance(row_checks, list) or not row_checks \
+                or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
+            raise _m_errors.ContractError(f"change row checks must be non-empty declared check IDs for {rel}")
+    else:
+        pool = list(declared_checks) + list(gen_acc.values())
+        row_checks, new_gen, unmatched_row = _m_contract.resolve_repo_row_checks(
+            rel, row.get("checks"), top_checks, check_ids, pool, workspace_root, inventory,
+            templates=check_templates, check_template=row.get("check_template"),
+            check_params=row.get("check_params"))
+        for gcheck in new_gen:
+            gen_acc[gcheck["id"]] = gcheck
+        if unmatched_row:
+            unmatched_repos.add(rel)
+            row_checks = []
+        else:
+            unmatched_repos.discard(rel)
+    depends = row.get("depends_on") or []
+    if not isinstance(depends, list) or any(not isinstance(d, str) or not d.strip() for d in depends):
+        raise _m_errors.ContractError(f"depends_on must be an array of repo strings for {rel}")
+    resolved_deps = []
+    for dep in depends:
+        dep_rel = _m_runtime.resolve_repo_name(dep, inventory)
+        if dep_rel is None:
+            raise _m_errors.ContractError(f"depends_on entry does not resolve to an inventoried repo: {dep!r}")
+        if dep_rel not in resolved_deps:
+            resolved_deps.append(dep_rel)
+    norm = {"repo": rel, "disposition": "change", "reason": reason.strip(), "evidence": evidence,
+            "allowed_writes": patterns, "expected_branch": branch.strip() if branch else None,
+            "checks": sorted(set(row_checks)), "depends_on": sorted(resolved_deps)}
+    if base_branch:
+        norm["base_branch"] = base_branch.strip()
+    for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
+        if optional_key in row:
+            value = row[optional_key]
+            if not isinstance(value, str) or not value.strip():
+                raise _m_errors.ContractError(f"{optional_key} must be a non-empty string when present for {rel}")
+            if optional_key == "commit_title" and ("\n" in value or "\r" in value):
+                raise _m_errors.ContractError(f"commit_title must be single-line for {rel}")
+            if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
+                raise _m_errors.ContractError(f"commit_title must be an English ASCII string for {rel}")
+            if optional_key == "commit_title" and _m_contract.commit_title_trace_violations(value.strip(), rel):
+                raise _m_errors.ContractError(f"commit_title for {rel} contains forbidden process trace values: {value.strip()!r}")
+            norm[optional_key] = value.strip()
+    if "publish_after" in row:
+        if type(row["publish_after"]) is not bool:
+            raise _m_errors.ContractError(f"publish_after must be a boolean for {rel}")
+        if row["publish_after"]:
+            norm["publish_after"] = True
+    if "baseline_may_fail" in row:
+        bmf = row["baseline_may_fail"]
+        allowed_bmf = (set(check_ids) | top_known_ids | set(gen_acc)) if declared_checks is not None \
+            else set(check_ids)
+        if not isinstance(bmf, list) or any(c not in allowed_bmf for c in bmf):
+            raise _m_errors.ContractError(f"baseline_may_fail must list declared check IDs for {rel}")
+        norm["baseline_may_fail"] = sorted(set(bmf))
+    if "spec_items" in row:
+        if not isinstance(row["spec_items"], list) or any(not isinstance(s, str) or not s.strip()
+                                                         for s in row["spec_items"]):
+            raise _m_errors.ContractError(f"spec_items must be non-empty strings for {rel}")
+        norm["spec_items"] = list(dict.fromkeys(s.strip() for s in row["spec_items"]))
+    if "document_paths" in row:
+        if not isinstance(row["document_paths"], list) or not row["document_paths"] \
+                or any(not isinstance(p, str) or not p.strip() for p in row["document_paths"]):
+            raise _m_errors.ContractError(f"document_paths must be non-empty strings for {rel}")
+        norm["document_paths"] = sorted(set(p.strip() for p in row["document_paths"]))
+    if "allow_public_repo" in row:
+        if type(row["allow_public_repo"]) is not bool:
+            raise _m_errors.ContractError(f"allow_public_repo must be a boolean for {rel}")
+        if row["allow_public_repo"]:
+            norm["allow_public_repo"] = True
+    return norm
+
+
+def _validate_impact_coverage_and_matrix(document, normalized_rows, seen_repos, workspace_config, inventory,
+                                         enforce_matrix):
     map_row_repos = {r["repo"] for r in normalized_rows}
     for row in normalized_rows:
         if row["disposition"] == "change":
@@ -331,6 +316,50 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
             if not isinstance(mrow, dict) or not set(_m_matrix.CONTRACT_MATRIX_ROW_KEYS) <= set(mrow) \
                     or not isinstance(mrow.get("id"), str) or not mrow["id"]:
                 raise _m_errors.ContractError("each contract_matrix row needs all CONTRACT_MATRIX_ROW_KEYS and non-empty id")
+    return spec_items, matrix_rows
+
+
+def validate_impact_map(document, workspace_root, inventory, workspace_config, check_ids,
+                        enforce_matrix=False, declared_checks=None, check_templates=None):
+    if not isinstance(document, dict):
+        raise _m_errors.ContractError("discovery impact map must be a JSON object")
+    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks",
+                   "generated_checks", "unmatched_check_repos"}
+    if set(document) - allowed_top:
+        raise _m_errors.ContractError(f"impact map has unsupported keys: {sorted(set(document) - allowed_top)}")
+    summary_raw = document.get("summary")
+    if summary_raw is not None and (not isinstance(summary_raw, str) or not summary_raw.strip()):
+        raise _m_errors.ContractError("impact map summary must be a non-empty string when present")
+    summary_text = summary_raw.strip() if isinstance(summary_raw, str) else ""
+    gen_acc = {c["id"]: copy.deepcopy(c) for c in document.get("generated_checks") or []
+               if isinstance(c, dict) and c.get("id")}
+    unmatched_repos = set(document.get("unmatched_check_repos") or [])
+    top_known_ids = set(check_ids) | {c["id"] for c in (declared_checks or []) if isinstance(c, dict) and c.get("id")} \
+        | set(gen_acc)
+    top_checks = document.get("checks")
+    if top_checks is not None and (not isinstance(top_checks, list) or not top_checks
+                                   or any(not isinstance(c, str) or c not in top_known_ids for c in top_checks)):
+        raise _m_errors.ContractError("impact map top-level checks must be a non-empty list of declared check IDs")
+    raw_rows = document.get("repos")
+    if not isinstance(raw_rows, list):
+        raise _m_errors.ContractError("impact map repos must be an array")
+    gaps = _m_matrix._validate_impact_gaps(document)
+
+    normalized_rows = []
+    seen_repos = set()
+    for row in raw_rows:
+        rel, reason, evidence, base = _m_matrix._normalize_impact_row_base(
+            row, workspace_root, inventory, workspace_config, seen_repos)
+        if base is not None:
+            normalized_rows.append(base)
+            continue
+        item = _m_matrix._normalize_impact_change_row(
+            row, rel, reason, evidence, workspace_root, inventory, workspace_config, check_ids, top_checks,
+            declared_checks, gen_acc, top_known_ids, check_templates, unmatched_repos)
+        normalized_rows.append(item)
+
+    spec_items, matrix_rows = _m_matrix._validate_impact_coverage_and_matrix(
+        document, normalized_rows, seen_repos, workspace_config, inventory, enforce_matrix)
     return {"summary": summary_text or f"Impact map covering {len(normalized_rows)} repositories",
             "repos": sorted(normalized_rows, key=lambda r: r["repo"]),
             "spec_gaps": gaps, "spec_item_coverage": spec_items, "contract_matrix": matrix_rows,
