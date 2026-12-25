@@ -102,6 +102,12 @@ class WorkspaceRunMixin:
             if self._check_scope_commit_titles_or_stop():
                 return 5
         self.verify_interrupted_read_only()
+        if self.policy("read_only_auto_repeat"):
+            open_exec = [i for i in self.state.get("intents", []) if i.get("kind") == "executor"
+                         and i.get("status") in ("intended", "started", "reconciliation_required")
+                         and not self.retry_allowed(i["directory"])]
+            if open_exec:
+                self.stop_for_interrupted_executor(open_exec[0]["directory"])
         if os.path.isfile(self.baseline_path):
             self.baseline = _m_files.load_json(self.baseline_path)
         if self.state.get("scope") and self.state.get("phase") not in ("discover", "completed", "awaiting_scope"):

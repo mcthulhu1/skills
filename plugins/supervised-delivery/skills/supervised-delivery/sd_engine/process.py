@@ -217,7 +217,16 @@ while True:
         if data == b'D':
             break
         if data == b'':
-            watch_stdin = False
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            time.sleep(0.5)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            break
 """
 
 
@@ -456,7 +465,7 @@ def finish_aux_output(aux):
 
 
 def run_process(command, cwd, stdout_path, stderr_path, timeout, stdin_text=None, lock_fd=None, aux_path=None, on_start=None,
-                start_marker=None, home=None, extra_env=None, raw_output=False):
+                start_marker=None, home=None, extra_env=None, raw_output=False, active_processes=None):
     started = time.monotonic()
     watchdog = None
     aux = _m_process.start_aux_output(aux_path) if aux_path else None
@@ -482,6 +491,8 @@ def run_process(command, cwd, stdout_path, stderr_path, timeout, stdin_text=None
         return result
     os.close(control_read)
     os.close(started_write)
+    if active_processes is not None:
+        active_processes.append(process)
     try:
         try:
             watchdog = subprocess.Popen([sys.executable, "-c", _m_process.WATCHDOG, str(process.pid), str(timeout)],
@@ -535,6 +546,11 @@ def run_process(command, cwd, stdout_path, stderr_path, timeout, stdin_text=None
                     pass
         _m_process.finish_watchdog(watchdog)
         _m_process.finish_aux_output(aux)
+        if active_processes is not None:
+            try:
+                active_processes.remove(process)
+            except ValueError:
+                pass
     if raw_output:
         _m_files.secure_write_bytes(stdout_path, stdout_data)
     else:

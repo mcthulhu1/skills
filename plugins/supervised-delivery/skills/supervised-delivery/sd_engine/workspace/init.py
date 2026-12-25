@@ -548,7 +548,7 @@ class WorkspaceInitMixin:
         self.state["read_only_turn"] = None
         self.save()
 
-    def verify_interrupted_read_only(self):
+    def verify_interrupted_read_only(self, end_turn=True):
         if self.state.get("read_only_turn") is None:
             return
         path = os.path.join(self.state_dir, "read-only-before.json")
@@ -557,4 +557,5 @@ class WorkspaceInitMixin:
         before = _m_files.load_json(path)
         actor = self.state["read_only_turn"]["actor"]
         self.guard_unchanged(before, actor)
-        self.end_read_only()
+        if end_turn:
+            self.end_read_only()

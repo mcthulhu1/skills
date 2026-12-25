@@ -485,7 +485,8 @@ class SingleInitMixin:
                                "matrix_binding": False, "phase0_flow": "single_discovery",
                                "matrix_gate": False, "spec_gap_stop": False,
                                "delta_lock": False, "review_convergence": False,
-                               "correction_cap": False, "reviewers_by_size": False}
+                               "correction_cap": False, "reviewers_by_size": False,
+                               "read_only_auto_repeat": False}
             if not isinstance(self.state.get("policies"), dict):
                 self.state["policies"] = {}
             backfilled = False
@@ -552,7 +553,7 @@ class SingleInitMixin:
                     "matrix_gate": (not is_ws) and self.contract.get("task_size", "M") in ("M", "L"),
                     "spec_gap_stop": True, "delta_lock": True,
                     "review_convergence": True, "correction_cap": True,
-                    "reviewers_by_size": True}
+                    "reviewers_by_size": True, "read_only_auto_repeat": True}
         profile_info = _m_contract._load_operator_profile_checked()
         created = datetime.datetime.now(datetime.timezone.utc)
         self.state = {

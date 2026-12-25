@@ -83,7 +83,8 @@ class PolicyFreezeTest(unittest.TestCase):
             "external_guard_v2": True, "active_wall_clock": True,
             "matrix_binding": True, "matrix_gate": True, "phase0_flow": "single_discovery",
             "spec_gap_stop": True, "delta_lock": True,
-            "review_convergence": True, "correction_cap": True, "reviewers_by_size": True})
+            "review_convergence": True, "correction_cap": True, "reviewers_by_size": True,
+            "read_only_auto_repeat": True})
         self.assertEqual(state["spec_sources"], [])
 
         state_path = self.fixture.state / "state.json"
@@ -103,7 +104,8 @@ class PolicyFreezeTest(unittest.TestCase):
             "external_guard_v2": False, "active_wall_clock": False,
             "matrix_binding": False, "matrix_gate": False, "phase0_flow": "single_discovery",
             "spec_gap_stop": False, "delta_lock": False,
-            "review_convergence": False, "correction_cap": False, "reviewers_by_size": False})
+            "review_convergence": False, "correction_cap": False, "reviewers_by_size": False,
+            "read_only_auto_repeat": False})
         self.assertEqual(executor_role["executor_check_policy"], "launcher_only")
         self.assertNotIn("contract_matrix", executor_role)
         self.assertNotIn("spec_sources", executor_role)

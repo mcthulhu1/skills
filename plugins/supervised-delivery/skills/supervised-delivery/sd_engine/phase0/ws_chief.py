@@ -524,10 +524,12 @@ class Phase0WsChiefMixin:
                                          "sha256": _m_files.canonical_digest(t1_cand), "at": _m_runtime.utcnow()}
                 st["architect_t1_protocol_failures"] = 0
                 st["phase0_step"] = "architect_t2"
+                self.mark_last_read_only_intent_consumed()
                 self.save()
                 break
             t1_attempts += 1
             st["architect_t1_protocol_failures"] = t1_attempts
+            self.mark_last_read_only_protocol_rejected()
             self.save()
             if t1_attempts > max_retries:
                 return self._phase0_blocked_stop(last_error=f"architect turn 1 invalid: {err}",
@@ -565,6 +567,7 @@ class Phase0WsChiefMixin:
                      "repo_resolutions": copy.deepcopy(cand.get("repo_resolutions") or []),
                      "input_digest": input_digest, "at": _m_runtime.utcnow()})
                 st["phase0_rereview_note"] = None
+                self.mark_last_read_only_intent_consumed()
                 self.save()
                 if cand["decision"] == "approve":
                     st["phase0_step"] = "chief"
@@ -591,6 +594,7 @@ class Phase0WsChiefMixin:
             attempts_map[input_digest] = used
             st["architect_t2_last_feedback"] = err
             t2_last_err = err
+            self.mark_last_read_only_protocol_rejected()
             self.save()
             if used > max_retries:
                 t2_outcome = "protocol_exhausted"
@@ -630,6 +634,7 @@ class Phase0WsChiefMixin:
                 norm, err = self._validate_chief_phase0_candidate(cand, digest)
             if err is None:
                 st.setdefault("phase0_chief_decisions", []).append(norm)
+                self.mark_last_read_only_intent_consumed()
                 self.save()
                 if norm["decision"] == "accept":
                     st["chief_acceptance"] = {
@@ -665,6 +670,7 @@ class Phase0WsChiefMixin:
                 break
             used += 1
             attempts_map[input_digest] = used
+            self.mark_last_read_only_protocol_rejected()
             self.save()
             if used > max_retries:
                 outcome = "protocol_exhausted"
@@ -726,6 +732,7 @@ class Phase0WsChiefMixin:
             return self._phase0_blocked_stop(last_error="chief owner-return decision invalid",
                                              extra={"source": "chief_owner_return"})
         st.setdefault("phase0_chief_decisions", []).append(decision_norm)
+        self.mark_last_read_only_intent_consumed()
         if st.get("phase0_owner_returns"):
             st["phase0_owner_returns"][-1]["chief_decision"] = copy.deepcopy(decision_norm)
         if has_ex_corr and decision_norm["decision"] == "reject":

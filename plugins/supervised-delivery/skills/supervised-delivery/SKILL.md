@@ -71,10 +71,15 @@ Bare `run` auto-resumes ONLY: `branch_required`, `head_drift`, `baseline_checks_
 | `discovery_blocked` | Bare `run` (pipeline v2), `approve-scope`, or `refresh-sources` |
 | `reviewer_protocol_failed` / `reviewer_evidence_blocked` | Fix cause -> `resolve-review-block` -> bare `run` |
 | `invalid_controller_decision` | `retry-controller-decision --intent-id ID` -> bare `run` |
-| Other stops | `matrix_gate_blocked` `missing_architect` -> new contract with `architect`; `default_cli_home_refused` -> fresh run with isolated homes (saved run's home untouched); unresolved intents -> `reconcile --intent-id ID --observation obs.json --decision allow_retry`; schema 1 -> `migrate` |
+| `executor_interrupted` | Executor never auto-repeats. Check `changed_files` (`unknown` + reason on error; first 200, `changed_files_total` total) -> run the printed full commands in order (`reconcile ... --decision record_failure` per open call, then `run`); observation files are already written |
+| `read_only_interrupted` | Second interruption of a read-only repeat (one kind for lanes, architect, chief, reviewer; `intent_ids` lists open calls of wave) -> run the printed `reconcile ... --decision record_failure` commands then `run`; each reconciled call gets one new call; bare `run` makes none |
+| Other stops | `matrix_gate_blocked` `missing_architect` -> new contract with `architect`; `default_cli_home_refused` -> fresh run with isolated homes (saved run's home untouched); unresolved non-auto-repeat intents (controller, checks) -> `reconcile --intent-id ID --observation obs.json --decision ...`; schema 1 -> `migrate` |
 | Schema 1 `migration_required` | `validate` schema 2 in empty dir -> `migrate contract2.json --confirm-contract-sha256` |
 
 `reconcile` decisions: `allow_retry`/`accept_result`/`record_failure`/`keep_stopped`. Read-only: `status --state-dir DIR [--json]`, `doctor --state-dir DIR [--json]`.
+On macOS keep the machine awake for multi-day runs with `caffeinate -i python3 "$S" run ...` (or `caffeinate -i -w <pid>`).
+`status` shows current step (`CURRENT_STEP`), last progress (`LAST_PROGRESS`), what it waits for and until when (`WAITING_FOR`, `WAITING_UNTIL`; `-` = no time deadline).
+New runs (`read_only_auto_repeat`) auto-repeat an interrupted read-only role once in a fresh session after guard checks, or reuse a valid saved response without a call; controller and checks never auto-repeat. Ctrl+C exits 130 with intent open and guard record kept; watchdog kills the model group when the launcher dies.
 
 ## Completion, boundaries and tests
 

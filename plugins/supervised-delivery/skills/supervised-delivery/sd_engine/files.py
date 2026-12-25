@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 from sd_engine import errors as _m_errors
 _m_files = sys.modules[__name__]
@@ -146,6 +147,38 @@ class FileLock:
             fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
             self.stream.close()
             self.stream = None
+
+
+class BoundedFileLocks:
+    def __init__(self, paths, wait_seconds=5.0, poll_seconds=0.1):
+        self.paths = list(paths)
+        self.wait_seconds = float(wait_seconds)
+        self.poll_seconds = float(poll_seconds)
+        self.locks = []
+
+    def __enter__(self):
+        deadline = time.monotonic() + max(0.0, self.wait_seconds)
+        while True:
+            acquired = []
+            try:
+                for path in self.paths:
+                    lock = FileLock(path)
+                    lock.__enter__()
+                    acquired.append(lock)
+                self.locks = acquired
+                return self.locks
+            except _m_errors.LockBusy:
+                for lock in reversed(acquired):
+                    lock.__exit__(None, None, None)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(self.poll_seconds, remaining))
+
+    def __exit__(self, exc_type, exc, traceback):
+        for lock in reversed(self.locks):
+            lock.__exit__(exc_type, exc, traceback)
+        self.locks = []
 
 
 def sha256_file(path, dir_fd=None):

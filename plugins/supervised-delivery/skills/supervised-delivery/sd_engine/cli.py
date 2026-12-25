@@ -2,10 +2,12 @@
 
 import argparse
 import copy
+import datetime
 import json
 import os
 import subprocess
 import sys
+import time
 
 _m_cli = sys.modules[__name__]
 from sd_engine.commands import budgets as _m_commands_budgets
@@ -23,6 +25,49 @@ from sd_engine import history as _m_history
 from sd_engine import runtime as _m_runtime
 from sd_engine import usage as _m_usage
 
+
+
+def _status_progress(state, state_dir, wall_budget=None):
+    phase = str(state.get("phase") or "-")
+    current_step = f"{phase}/{state['phase0_step']}" if phase == "discover" and state.get("phase0_step") else phase
+    last_progress = str(state.get("updated_at") or "-")
+    events_path = os.path.join(state_dir, "events.jsonl")
+    try:
+        with open(events_path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 65536))
+            lines = [ln for ln in stream.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        if lines:
+            last_event = json.loads(lines[-1])
+            if isinstance(last_event, dict):
+                last_progress = f"{last_event.get('time', '-')}: {last_event.get('kind', '-')}"
+    except (OSError, ValueError):
+        pass
+    pending = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
+    status = state.get("status")
+    if status in ("awaiting_owner", "awaiting_reconciliation", "blocked_budget", "needs_input") or pending:
+        waiting_for = f"owner_action:{pending.get('kind') or status}"
+        waiting_until = "-"
+    elif status == "completed":
+        waiting_for = "none (completed)"
+        waiting_until = "-"
+    else:
+        open_intent = next((i for i in reversed(state.get("intents", []))
+                            if i.get("status") in ("started", "intended")), None)
+        waiting_for = f"{open_intent['kind']}:{open_intent.get('name') or open_intent['directory']}" \
+            if open_intent else f"launcher:{status}"
+        until_ts = None
+        if state.get("active_clock_resumed_at") is not None and isinstance(wall_budget, (int, float)):
+            elapsed = float(state.get("active_elapsed_seconds") or 0.0) + max(
+                0.0, time.time() - float(state["active_clock_resumed_at"]))
+            until_ts = time.time() + max(0.0, float(wall_budget) - elapsed)
+        if until_ts is None:
+            waiting_until = str(state.get("wall_deadline_at") or "-")
+        else:
+            waiting_until = datetime.datetime.fromtimestamp(until_ts, datetime.timezone.utc).isoformat()
+    return {"current_step": current_step, "last_progress": last_progress,
+            "waiting_for": waiting_for, "waiting_until": waiting_until}
 
 
 def print_status(state_dir, as_json=False):
@@ -54,16 +99,23 @@ def print_status(state_dir, as_json=False):
     if state.get("workspace_root"):
         summary_doc["coverage_table"] = copy.deepcopy(state.get("coverage_table") or [])
         summary_doc["coverage_ok"] = bool(state.get("coverage_ok"))
+    wall_budget = ((saved_contract or {}).get("budgets") or {}).get("wall_seconds") if isinstance(saved_contract, dict) else None
+    progress = _status_progress(state, os.path.dirname(state_path), wall_budget)
     if as_json:
         state = copy.deepcopy(state)
         state["usage_summary"] = _m_usage.usage_summary(state)
         state["session_summary"] = summary_doc
+        state["status_progress"] = progress
         print(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True))
     else:
         accepted = sum(1 for c in state["checkpoints"] for a in c["attempts"] if a["decision"] == "accepted")
         rejected = sum(1 for c in state["checkpoints"] for a in c["attempts"] if a["decision"] == "rejected")
         print(f"STATUS={state['status']}")
         print(f"PHASE={state['phase']}")
+        print(f"CURRENT_STEP={progress['current_step']}")
+        print(f"LAST_PROGRESS={progress['last_progress']}")
+        print(f"WAITING_FOR={progress['waiting_for']}")
+        print(f"WAITING_UNTIL={progress['waiting_until']}")
         print(f"CHECKPOINTS_ACCEPTED={accepted}")
         print(f"CHECKPOINTS_REJECTED={rejected}")
         print(f"CONTROLLER_SESSION={state['controller_session_id'] or '-'}")

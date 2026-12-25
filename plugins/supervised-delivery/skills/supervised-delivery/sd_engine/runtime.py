@@ -68,6 +68,9 @@ RUN_HISTORY_LIMIT = 100
 GIT_TIMEOUT_SECONDS = 30
 
 
+CRASH_LOCK_WAIT_SECONDS = 5.0
+
+
 def utcnow():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 

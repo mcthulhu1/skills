@@ -25,16 +25,14 @@ def validate_reconciled_process(instance, intent, process):
             or process.get("argv") != intent["argv"]:
         raise _m_errors.DeliveryError("observation process result does not match the durable intent")
     directory = os.path.join(instance.state_dir, intent["directory"])
-    names = {"controller": ("stdout.jsonl", "stderr.log"), "executor": ("stdout.json", "stderr.log"),
-             "reviewer": ("stdout.log", "stderr.log"), "check": ("stdout.log", "stderr.log")}
-    stdout_name, stderr_name = names[intent["kind"]]
+    stdout_name, stderr_name = instance.process_log_names(intent)
     expected_stdout = intent["directory"] + "/" + stdout_name
     expected_stderr = intent["directory"] + "/" + stderr_name
     if process.get("stdout") != expected_stdout or process.get("stderr") != expected_stderr \
             or _m_files.optional_sha256_file(os.path.join(directory, stdout_name)) != process.get("stdout_sha256") \
             or _m_files.optional_sha256_file(os.path.join(directory, stderr_name)) != process.get("stderr_sha256"):
         raise _m_errors.DeliveryError("observation log paths or hashes do not match the durable evidence")
-    expected_cwd = intent.get("binding", {}).get("cwd", instance.repository)
+    expected_cwd = instance.intent_process_cwd(intent)
     if process.get("cwd") != expected_cwd:
         raise _m_errors.DeliveryError("observation process cwd differs from the durable intent")
     kind = intent["kind"]
@@ -253,14 +251,28 @@ def reconcile_intent_unlocked(state_dir, intent_id, observation_path, decision):
         intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
     if decision in ("accept_result", "record_failure"):
         _m_files.atomic_json(process_path, process)
-        intent["actual"] = instance.usage_reconciled(intent, process)
-        intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
+        actual_usage = instance.usage_reconciled(intent, process)
+        intent["actual"] = actual_usage
+        if decision == "record_failure" and intent.get("kind") != "check" \
+                and actual_usage.get("availability") == "unknown":
+            intent["usage_kept_reserved"] = True
+        else:
+            intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
+            intent.pop("usage_kept_reserved", None)
         intent["exit_code"] = process["exit_code"]
     intent["status"] = "reconciled"
     intent["reconciliation"] = {"decision": decision, "observed_outcome": outcome,
                                 "observation_sha256": observation_hash, "observation": _m_secret_guard.redact_value(observation),
                                 "recorded_at": _m_runtime.utcnow()}
     state["status"] = "awaiting_reconciliation" if decision == "keep_stopped" else "ready"
+    pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
+    if decision != "keep_stopped" and pend.get("kind") in ("executor_interrupted", "read_only_interrupted"):
+        remaining_open = [i for i in state.get("intents", [])
+                          if i.get("status") in ("intended", "started", "reconciliation_required")]
+        if remaining_open:
+            state["status"] = "awaiting_owner"
+        else:
+            state["pending_owner_action"] = None
     instance.update_intent_index(intent)
     instance.event("intent_reconciled", intent_id=intent_id, decision=decision, observed_outcome=outcome)
     instance.save()

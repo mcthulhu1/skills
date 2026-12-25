@@ -5,6 +5,8 @@ import datetime
 import decimal
 import hashlib
 import os
+import shlex
+import sys
 import time
 
 from sd_engine.adapters import common as _m_adapters_common
@@ -86,10 +88,22 @@ class SingleBudgetsMixin:
         return intent is not None and intent.get("status") == "reconciled" \
             and intent.get("reconciliation", {}).get("decision") == "allow_retry"
 
+    def mark_last_read_only_protocol_rejected(self):
+        intent_id = getattr(self, "_last_read_only_intent_id", None)
+        intent = next((i for i in self.state.get("intents", []) if i.get("intent_id") == intent_id), None)
+        if intent is not None:
+            intent["protocol_rejected"] = True
+
+    def mark_last_read_only_intent_consumed(self):
+        intent_id = getattr(self, "_last_read_only_intent_id", None)
+        intent = next((i for i in self.state.get("intents", []) if i.get("intent_id") == intent_id), None)
+        if intent is not None:
+            intent["phase_consumed"] = True
+
     def sync_intents(self):
         for intent in self.state.setdefault("intents", []):
             process_path = os.path.join(self.state_dir, intent["directory"], "process.json")
-            if os.path.isfile(process_path) and intent["status"] not in ("reconciled", "completed", "failed"):
+            if os.path.isfile(process_path) and intent["status"] not in ("reconciled", "completed", "failed", "superseded"):
                 result = _m_files.load_json(process_path)
                 if intent["kind"] == "controller" and "controller_identity" not in result and "usage" not in result:
                     continue
@@ -139,6 +153,145 @@ class SingleBudgetsMixin:
         if save:
             self.save()
 
+    def supersede_interrupted_intent(self, intent, reason):
+        reserved = copy.deepcopy(intent.get("reserved") or {})
+        intent["status"] = "superseded"
+        intent["completed_at"] = _m_runtime.utcnow()
+        if intent.get("paid"):
+            intent["actual"] = {"availability": "unknown", "input_tokens": None, "output_tokens": None,
+                                "total_tokens": None, "cost_usd": None}
+            intent["reserved"] = reserved
+        intent["superseded"] = {"reason": reason, "at": _m_runtime.utcnow()}
+        self.update_intent_index(intent)
+        self.event("read_only_intent_superseded", intent_id=intent["intent_id"], reason=reason)
+        self.save()
+
+    def _interrupted_executor_files(self):
+        changed_files = []
+        try:
+            if self.state.get("workspace_root"):
+                for row in (self.state.get("scope") or {}).get("repos") or []:
+                    rel = row["repo"]
+                    changed = _m_snapshots.changed_paths(self._review_base_snapshot(rel), self._repo_snapshot(rel))
+                    changed_files.extend(f"{rel}/{path}" for path in changed)
+            else:
+                base = self.baseline if isinstance(self.baseline, dict) else {}
+                changed_files = list(_m_snapshots.changed_paths(base, self.snapshot_for(self.repository)))
+        except Exception as exc:
+            return None, str(exc) or type(exc).__name__
+        return sorted(changed_files), None
+
+    def process_log_names(self, intent):
+        kind = intent.get("kind")
+        if kind == "controller":
+            return "stdout.jsonl", "stderr.log"
+        if kind in ("reviewer", "check"):
+            return "stdout.log", "stderr.log"
+        return "stdout.json", "stderr.log"
+
+    def intent_process_cwd(self, intent):
+        binding = intent.get("binding") or {}
+        if isinstance(binding.get("cwd"), str):
+            return binding["cwd"]
+        if intent.get("kind") == "executor" and binding.get("lane") is not None and self.state.get("workspace_root"):
+            for lane in (self.state.get("active_attempt") or {}).get("lanes") or []:
+                if lane.get("index") == binding.get("lane") and lane.get("cwd"):
+                    return lane["cwd"]
+            return os.path.join(self.state["workspace_root"], binding.get("repo") or "")
+        return self.repository
+
+    def _write_recovery_observation(self, intent):
+        stdout_name, stderr_name = self.process_log_names(intent)
+        rel_dir = intent["directory"]
+        directory = os.path.join(self.state_dir, rel_dir)
+        process = {"exit_code": 1, "timed_out": False, "duration_seconds": 0,
+                   "argv": list(intent["argv"]), "cwd": self.intent_process_cwd(intent),
+                   "stdout": rel_dir + "/" + stdout_name, "stderr": rel_dir + "/" + stderr_name,
+                   "stdout_sha256": _m_files.optional_sha256_file(os.path.join(directory, stdout_name)),
+                   "stderr_sha256": _m_files.optional_sha256_file(os.path.join(directory, stderr_name))}
+        obs = {"observed_outcome": "failed", "process": process}
+        path = os.path.join(self.state_dir, f"reconcile-observation-{intent['intent_id']}.json")
+        _m_files.atomic_json(path, obs)
+        return path
+
+    def _recovery_command_strings(self, targets):
+        py = shlex.quote(sys.executable)
+        launcher = shlex.quote(_m_runtime.LAUNCHER_PATH)
+        state_q = shlex.quote(self.state_dir)
+        commands = []
+        obs_paths = []
+        for item in targets:
+            obs_path = self._write_recovery_observation(item)
+            obs_paths.append(obs_path)
+            commands.append(f"{py} {launcher} reconcile --state-dir {state_q} "
+                            f"--intent-id {item['intent_id']} --observation {shlex.quote(obs_path)} "
+                            "--decision record_failure")
+        commands.append(f"{py} {launcher} run {shlex.quote(self.contract_path)} --state-dir {state_q}")
+        return commands, obs_paths
+
+    def stop_for_interrupted_executor(self, directory):
+        intent = self.intent_for(directory)
+        open_exec = sorted((i for i in self.state.get("intents", []) if i.get("kind") == "executor"
+                            and i.get("status") in ("intended", "started", "reconciliation_required")),
+                           key=lambda i: i["intent_id"])
+        intent_id = intent["intent_id"] if intent is not None else (open_exec[0]["intent_id"] if open_exec else None)
+        intent_ids = sorted({i["intent_id"] for i in open_exec} | ({intent_id} if intent_id is not None else set()))
+        if intent is not None:
+            targets = [intent] + [i for i in open_exec if i["intent_id"] != intent["intent_id"]]
+        else:
+            targets = open_exec
+        changed_files, unknown_reason = self._interrupted_executor_files()
+        commands, obs_paths = self._recovery_command_strings(targets) if targets else ([], [])
+        detail = ("Executor was interrupted and is never repeated automatically because it may have changed files. "
+                  "Inspect changed_files and turn logs, then run each printed reconcile command in order and the final "
+                  "run command. record_failure with unknown usage keeps the budget reservation and allows one new call. "
+                  "Manual alternatives remain allow_retry only with a verified not_started observation and accept_result "
+                  "for a verified exit 0.")
+        action = {
+            "kind": "executor_interrupted", "intent_id": intent_id, "intent_ids": intent_ids,
+            "changed_files": "unknown" if changed_files is None else changed_files[:200],
+            "changed_files_total": None if changed_files is None else len(changed_files),
+            "command": "\n".join(commands), "commands": commands, "observations": obs_paths, "detail": detail}
+        if unknown_reason is not None:
+            action["changed_files_reason"] = unknown_reason
+            files_text = f"unknown ({unknown_reason})"
+        else:
+            files_text = ", ".join(changed_files[:20]) or "none"
+            if len(changed_files) > 200:
+                files_text += f" (total {len(changed_files)}, first {len(action['changed_files'])} listed)"
+            elif len(changed_files) > 20:
+                files_text += f" (total {len(changed_files)})"
+        self.state["status"] = "awaiting_owner"
+        self.state["pending_owner_action"] = action
+        self.event("executor_interrupted_owner_stop", intent_id=intent_id,
+                   changed_count=len(changed_files or []))
+        self.save()
+        raise _m_errors.ScopeOwnerStop(
+            f"executor call interrupted (intent {intent_id}); changed files: {files_text}\n" + "\n".join(commands))
+
+    def stop_for_interrupted_read_only(self):
+        open_calls = sorted((i for i in self.state.get("intents", []) if i.get("kind") != "executor"
+                             and i.get("status") in ("intended", "started", "reconciliation_required")
+                             and not self.retry_allowed(i["directory"])), key=lambda i: i["intent_id"])
+        intent_ids = [i["intent_id"] for i in open_calls]
+        commands, obs_paths = self._recovery_command_strings(open_calls) if open_calls else ([], [])
+        detail = ("Interrupted read-only automatic repeat is never repeated a second time automatically. Run each "
+                  "printed reconcile command (record_failure) in order and then the run command; each reconciled role "
+                  "call starts one new call. Unknown usage keeps its budget reservation and does not block admission. "
+                  "Manual alternatives remain allow_retry with a verified not_started observation and accept_result "
+                  "with a verified exit 0.")
+        self.state["status"] = "awaiting_owner"
+        self.state["pending_owner_action"] = {
+            "kind": "read_only_interrupted",
+            "intent_id": open_calls[0]["intent_id"] if open_calls else None,
+            "intent_ids": intent_ids, "command": "\n".join(commands), "commands": commands,
+            "observations": obs_paths, "detail": detail}
+        self.event("read_only_interrupted_owner_stop", intent_ids=intent_ids)
+        self.save()
+        raise _m_errors.ScopeOwnerStop(
+            f"read-only automatic repeat interrupted; {len(open_calls)} open call(s); owner reconciliation required\n"
+            + "\n".join(commands))
+
     def usage_total(self, key):
         total = decimal.Decimal(0)
         unknown = False
@@ -148,15 +301,17 @@ class SingleBudgetsMixin:
             reserved = intent.get("reserved", {})
             actual = intent.get("actual", {})
             kept_unknown_reservation = (
-                intent["status"] == "reconciled"
-                and (intent.get("reconciliation") or {}).get("decision") == "allow_retry"
-                and actual.get("availability") == "unknown")
+                (intent["status"] == "reconciled"
+                 and (intent.get("reconciliation") or {}).get("decision") == "allow_retry"
+                 and actual.get("availability") == "unknown")
+                or intent["status"] == "superseded" or bool(intent.get("usage_kept_reserved")))
             if intent["status"] in ("intended", "started", "reconciliation_required") or kept_unknown_reservation:
                 value = reserved.get("estimated_tokens" if key != "cost_usd" else "estimated_cost_usd")
             else:
                 value = actual.get(key)
             if value is None:
                 if intent["status"] not in ("intended", "started", "reconciliation_required") \
+                        and intent["status"] != "superseded" and not intent.get("usage_kept_reserved") \
                         and intent.get("actual", {}).get("availability") != "not_applicable":
                     unknown = True
                 continue
@@ -309,7 +464,8 @@ class SingleBudgetsMixin:
         self.save()
         return "started"
 
-    def admit_call(self, kind, name, directory, argv, binding, external=True, protocol_retry=False):
+    def admit_call(self, kind, name, directory, argv, binding, external=True, protocol_retry=False,
+                   automatic_repeat_of=None):
         self.sync_intents()
         unresolved = [item for item in self.state["intents"] if item.get("paid")
                       and item["status"] in ("intended", "started", "reconciliation_required")]
@@ -345,7 +501,8 @@ class SingleBudgetsMixin:
         paid = external and (kind != "check" or "estimated_tokens" in spec or "estimated_cost_usd" in spec)
         if paid:
             unknown_usage = next((item for item in self.state["intents"] if item.get("paid")
-                                  and item["status"] not in ("intended", "started", "reconciliation_required")
+                                  and item["status"] not in ("intended", "started", "reconciliation_required", "superseded")
+                                  and not item.get("usage_kept_reserved")
                                   and item.get("actual", {}).get("availability") == "unknown"
                                   and (item.get("reconciliation") or {}).get("decision") != "allow_retry"), None)
             has_token_caps = any(key in self.contract["budgets"] for key in
@@ -402,6 +559,8 @@ class SingleBudgetsMixin:
                              "total_tokens": None, "cost_usd": None}}
         if protocol_retry:
             intent["protocol_retry"] = True
+        if automatic_repeat_of is not None:
+            intent["automatic_repeat"] = {"of_intent_id": automatic_repeat_of, "at": _m_runtime.utcnow()}
         self.state["next_intent_id"] += 1
         self.state["intents"].append(intent)
         if kind in ("controller", "executor", "discovery", "architect"):
@@ -521,7 +680,7 @@ class SingleBudgetsMixin:
         self.state["read_only_turn"] = None
         self.save()
 
-    def verify_interrupted_read_only(self):
+    def verify_interrupted_read_only(self, end_turn=True):
         if self.state["read_only_turn"] is None:
             return
         current = self.snapshot_for(self.repository)
@@ -530,4 +689,5 @@ class SingleBudgetsMixin:
         if current_hash != self.state["read_only_turn"]["tree_sha256"]:
             raise _m_errors.DeliveryError(f"{actor} changed the workspace before interruption; refusing to use that evidence")
         self.guard_unchanged(current, actor)
-        self.end_read_only()
+        if end_turn:
+            self.end_read_only()

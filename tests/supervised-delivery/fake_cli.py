@@ -50,6 +50,12 @@ def _adapter():
 
 ADAPTER = _adapter()
 
+_sleep_map = json.loads(os.environ.get("FAKE_CALL_SLEEP_JSON") or "{}").get(ROLE, {})
+_sleep_seconds = float(_sleep_map.get(str(COUNT), _sleep_map.get("*", 0)))
+if _sleep_seconds > 0:
+    (LOG_DIR / f"{ROLE}-{COUNT}-sleeping").touch()
+    time.sleep(_sleep_seconds)
+
 
 def arg_after(flag, default=None):
     if flag in ARGS:
@@ -887,7 +893,7 @@ elif ROLE == "controller" and ADAPTER == "pi":
     decision = controller_decision(text)
     sys.exit(run_fake_pi(json.dumps(decision)))
 elif ROLE == "controller":
-    text = prompt()
+    text = prompt() if "-p" in ARGS else sys.stdin.read()
     if "PHASE0 CHIEF TURN" in text:
         sys.exit(run_fake_chief(text))
     if os.environ.get("FAKE_CONTROLLER_CONFIG_ERROR") == "1":
@@ -954,11 +960,12 @@ elif ROLE == "executor" and ADAPTER == "kimi":
     default_sid = ("01K" + hashlib.sha256(str(pathlib.Path.cwd()).encode()).hexdigest()[:23].upper()) \
         if per_cwd else "01KFAKEEXECUTORSESSION0001"
     sid = os.environ.get("FAKE_KIMI_EXECUTOR_SESSION", default_sid)
+    session_done_marker = LOG_DIR / f"session-done-executor-{CWD_HASH}"
     if per_cwd:
-        if LOCAL_COUNT > 1:
-            assert "-S" in ARGS and ARGS[ARGS.index("-S") + 1] == sid, ARGS
-        else:
+        if LOCAL_COUNT == 1:
             assert "-S" not in ARGS, ARGS
+        elif session_done_marker.exists():
+            assert "-S" in ARGS and ARGS[ARGS.index("-S") + 1] == sid, ARGS
     if os.environ.get("FAKE_EXECUTOR_MODE") == "changed-session" and COUNT > 1 and not per_cwd:
         sid = "01KFAKEEXECUTORSESSION0002"
     lane_sleep(sid)
@@ -974,6 +981,7 @@ elif ROLE == "executor" and ADAPTER == "kimi":
     alias = arg_after("--model", wire_model)
     write_kimi_session(sid, wire_model, provider, effort, alias,
                        include_usage=os.environ.get("FAKE_EXECUTOR_MODE") != "missing-usage")
+    session_done_marker.touch()
     print(json.dumps({"role": "assistant", "content": final_executor_message()}))
     print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
     sys.exit(1 if os.environ.get("FAKE_EXECUTOR_MODE") == "cli-error" and COUNT == 1 else 0)
@@ -981,12 +989,18 @@ elif ROLE == "executor":
     per_cwd = os.environ.get("FAKE_WS_SESSION_PER_CWD") == "1"
     session_override = str(uuid.UUID(bytes=hashlib.sha256(str(pathlib.Path.cwd()).encode()).digest()[:16], version=4)) \
         if per_cwd else EXECUTOR_ID
-    resumed = (LOCAL_COUNT > 1) if per_cwd else (COUNT > 1)
+    session_done_marker = LOG_DIR / f"session-done-executor-{CWD_HASH}"
     if per_cwd:
         lane_sleep(session_override)
-    if resumed:
+        if LOCAL_COUNT == 1:
+            assert ARGS[0] == "--model", ARGS
+        elif session_done_marker.exists():
+            assert ARGS[:2] == ["resume", session_override], ARGS
+        else:
+            assert ARGS[0] == "--model" or ARGS[:2] == ["resume", session_override], ARGS
+    elif COUNT > 1:
         assert ARGS[:2] == ["resume", session_override], ARGS
-    elif not per_cwd:
+    else:
         assert ARGS[0] == "--model", ARGS
     prompt_text = sys.stdin.read()
     assert prompt_text
@@ -1063,6 +1077,8 @@ elif ROLE == "executor":
     if mode == "secret-message":
         message = "Bearer fixture-last-message-secret"
     pathlib.Path(output).write_text(message)
+    if per_cwd:
+        session_done_marker.touch()
     rollout_mode = os.environ.get("FAKE_ROLLOUT_MODE")
     if rollout_mode != "missing":
         rollout = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "11"
@@ -1126,6 +1142,9 @@ elif ROLE == "reviewer":
         rollout.joinpath("rollout-2026-12-11T00-00-00-" + thread + ".jsonl").write_text(identity)
         if rollout_mode == "ambiguous":
             rollout.joinpath("rollout-2026-12-11T00-00-01-" + thread + ".jsonl").write_text(identity)
+    if os.environ.get("FAKE_REVIEWER_MODE") == "fifo-after-delay":
+        (LOG_DIR / f"{ROLE}-{COUNT}-before-fifo").touch()
+        time.sleep(1.0)
     output = ARGS[ARGS.index("--output-last-message") + 1]
     if os.environ.get("FAKE_REVIEWER_MODE") == "invalid-object":
         pathlib.Path(output).write_text("{}")

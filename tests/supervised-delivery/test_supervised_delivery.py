@@ -593,27 +593,21 @@ class FixtureTest(unittest.TestCase):
         process.wait(timeout=5)
         process.stdout.close()
         process.stderr.close()
-        try:
-            blocked = self.fixture.run()
-            self.assertEqual(blocked.returncode, 4, blocked.stdout + blocked.stderr)
-        finally:
-            os.kill(child_pid, signal.SIGTERM)
-        identity = hashlib.sha256(str(self.fixture.repository).encode()).hexdigest()
-        shared_lock = pathlib.Path.home() / ".local" / "state" / "supervised-delivery" / "locks" / (identity + ".lock")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             try:
-                with delivery.FileLock(str(shared_lock)):
-                    with delivery.FileLock(str(self.fixture.state / "run.lock")):
-                        break
-            except delivery.LockBusy:
-                time.sleep(0.05)
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
         else:
-            self.fail("orphaned executor and watchdog did not release the locks")
-        time.sleep(0.2)
+            self.fail("orphaned executor outlived its killed launcher without the test killing it")
         result = self.fixture.run()
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertIn("owner reconciliation is required", result.stderr)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertIn("reconcile", result.stderr)
+        state = self.fixture.saved()
+        self.assertEqual(state["status"], "awaiting_owner")
+        self.assertEqual(state["pending_owner_action"]["kind"], "executor_interrupted")
         self.assertEqual(len(self.fixture.calls("executor")), 1)
         self.assertFalse((self.fixture.repository / "result.txt").exists())
         self.assertEqual(list(self.fixture.state.rglob("last-message.*")), [])
@@ -675,12 +669,11 @@ class FixtureTest(unittest.TestCase):
         (self.fixture.state / "workspace" / "result.txt").write_text("stale\n")
         result = self.fixture.run()
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertIn("owner reconciliation is required", result.stderr)
+        self.assertIn("changed the workspace before interruption", result.stderr)
         state = self.fixture.saved()
-        events = [json.loads(line) for line in (self.fixture.state / "events.jsonl").read_text().splitlines()]
-        self.assertTrue(any(event["kind"] == "stale_evidence_invalidated" for event in events))
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(len(self.fixture.calls("controller")), 2, "unknown controller is never repeated")
         self.assertEqual(len(self.fixture.calls("executor")), 1)
-        self.assertGreaterEqual(state["check_invocations"], 2)
 
     def test_contract_mismatch_does_not_poison_completed_state(self):
         result = self.fixture.run(FAKE_START_CORRECT="1")
@@ -800,10 +793,9 @@ class FixtureTest(unittest.TestCase):
         (self.fixture.state / "workspace" / "result.txt").write_text("stale\n")
         result = self.fixture.run()
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertIn("owner reconciliation is required", result.stderr)
+        self.assertIn("changed the workspace before interruption", result.stderr)
         self.assertEqual(len(self.fixture.calls("reviewer")), 1)
-        events = [json.loads(line) for line in (self.fixture.state / "events.jsonl").read_text().splitlines()]
-        self.assertTrue(any(event["kind"] == "review_evidence_invalidated" for event in events))
+        self.assertEqual(self.fixture.saved()["status"], "failed")
 
     def test_checks_rerun_when_another_check_changes_the_tree(self):
         self.fixture.contract["allowed_writes"].append("generated.txt")
@@ -1064,8 +1056,8 @@ class FixtureTest(unittest.TestCase):
             records = (first / "stdout.json").read_text().splitlines()
             self.assertEqual(len(records), 1)
             self.assertEqual(json.loads(records[0]), {"type": "thread.started", "thread_id": thread_id})
-            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-            self.assertIn("owner reconciliation is required", result.stderr)
+            self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+            self.assertIn("reconcile", result.stderr)
             self.assertEqual(len(self.fixture.calls("executor")), 1)
             self.assertTrue((first / "prompt.txt").exists())
 
@@ -1767,8 +1759,11 @@ class FixtureTest(unittest.TestCase):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertFalse(self.fixture.saved()["executor_started"])
-        with self.assertRaisesRegex(delivery.DeliveryError, "owner reconciliation is required"):
+        with self.assertRaisesRegex(delivery.ScopeOwnerStop, "reconcile"):
             self.fixture.run_in_process(FAKE_START_CORRECT="1")
+        state = self.fixture.saved()
+        self.assertEqual(state["status"], "awaiting_owner")
+        self.assertEqual(state["pending_owner_action"]["kind"], "executor_interrupted")
         self.assertEqual(self.fixture.calls("executor"), [])
 
     def test_concurrent_owner_directory_is_retained_without_reverse_exchange(self):
@@ -1915,7 +1910,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(self.fixture.saved()["check_invocations"], 0)
         self.assertEqual(len(self.fixture.calls("executor")), 1)
 
-    def test_reviewer_start_without_process_is_never_repeated(self):
+    def test_reviewer_start_without_process_repeats_once(self):
         real_atomic = delivery.atomic_json
         interrupted = [False]
 
@@ -1929,10 +1924,14 @@ class FixtureTest(unittest.TestCase):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("reviewer"))
-        with self.assertRaisesRegex(delivery.DeliveryError, "owner reconciliation is required"):
-            self.fixture.run_in_process(FAKE_START_CORRECT="1")
-        self.assertEqual(len(self.fixture.calls("reviewer")), calls)
-        self.assertEqual(self.fixture.saved()["status"], "failed")
+        self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
+        self.assertEqual(len(self.fixture.calls("reviewer")), calls + 1)
+        intents = [i for i in self.fixture.saved()["intents"] if i["kind"] == "reviewer"]
+        self.assertEqual(sum(1 for i in intents if i["status"] == "superseded"), 1)
+        repeated = [i for i in intents if "automatic_repeat" in i]
+        self.assertEqual(len(repeated), 1)
+        self.assertNotIn("reconciliation", repeated[0])
+        self.assertEqual(self.fixture.saved()["status"], "completed")
 
     def test_applying_rejects_substituted_evidence_and_workspace(self):
         interrupted = [False]
@@ -1999,7 +1998,7 @@ class FixtureTest(unittest.TestCase):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         (self.fixture.state / "workspace" / "result.txt").write_text("stale\n")
         calls = len(self.fixture.calls("reviewer"))
-        with self.assertRaisesRegex(delivery.DeliveryError, "owner reconciliation is required"):
+        with self.assertRaisesRegex(delivery.DeliveryError, "changed the workspace before interruption"):
             self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(len(self.fixture.calls("reviewer")), calls)
         self.assertEqual(self.fixture.saved()["active_attempt"]["number"], 1)
@@ -3188,7 +3187,7 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(len(self.fixture.calls("controller")), calls)
         self.assertEqual(self.fixture.calls("executor"), [])
 
-    def test_reviewer_intent_blocks_repeat_when_call_directory_is_lost(self):
+    def test_lost_reviewer_call_directory_repeats_once(self):
         real_run_process = delivery.run_process
         stopped = [False]
 
@@ -3204,10 +3203,12 @@ class FixtureTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("reviewer"))
-        with self.assertRaisesRegex(delivery.DeliveryError, "owner reconciliation is required"):
-            self.fixture.run_in_process(FAKE_START_CORRECT="1")
-        self.assertEqual(len(self.fixture.calls("reviewer")), calls)
-        self.assertFalse((self.fixture.repository / "result.txt").exists())
+        self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
+        self.assertEqual(len(self.fixture.calls("reviewer")), calls + 1)
+        intents = [i for i in self.fixture.saved()["intents"] if i["kind"] == "reviewer"]
+        self.assertEqual(sum(1 for i in intents if i["status"] == "superseded"), 1)
+        self.assertEqual(sum(1 for i in intents if "automatic_repeat" in i), 1)
+        self.assertEqual((self.fixture.repository / "result.txt").read_text(), "done\n")
 
     def test_executor_process_hash_uses_the_same_bytes_as_semantic_validation(self):
         real_loads = json.loads

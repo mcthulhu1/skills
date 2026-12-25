@@ -1,5 +1,6 @@
 """Shared preparation, subprocess runner and turn lifecycle for read-only roles."""
 
+import copy
 import hashlib
 import os
 import uuid
@@ -83,13 +84,14 @@ def prepare_read_only_call(spec, cli, directory, rel_dir, state_dir, workspace_r
 
 
 def run_read_only_role(plan, spec, cwd, state_dir, lock_fd, on_start, stdout_name, compute_hashes,
-                       codex_message_mode, result_box=None):
+                       codex_message_mode, result_box=None, active_processes=None):
     directory = plan["directory"]
+    extra_kw = {"active_processes": active_processes} if active_processes is not None else {}
     result = _m_process.run_process(plan["argv"], cwd, os.path.join(directory, stdout_name),
                          os.path.join(directory, "stderr.log"), plan["timeout"],
                          stdin_text=plan["stdin_text"], lock_fd=lock_fd, aux_path=plan["aux_path"],
                          on_start=on_start, start_marker=os.path.join(directory, "started"),
-                         home=None if plan["cli"] == "pi" else spec["home"])
+                         home=None if plan["cli"] == "pi" else spec["home"], **extra_kw)
     result.update({"argv": plan["argv"], "cwd": cwd,
                    "stdout": _m_files.relative_path(directory, state_dir) + "/" + stdout_name,
                    "stderr": _m_files.relative_path(directory, state_dir) + "/stderr.log"})
@@ -173,6 +175,8 @@ def parse_read_only_stream(role_style, cli, spec, cwd, directory, result, pi_ses
             if not response["completed"] or response["is_error"]:
                 failure = "Codex chief stream did not complete cleanly"
     if role_style == "chief":
+        if not isinstance(identity, dict) or identity.get("status") != "verified":
+            failure = failure or f"{cli} chief session identity not verified"
         result["usage"] = usage
         result["chief_session_id"] = session_id
         result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
@@ -208,6 +212,171 @@ def _guard_and_end_read_only(owner, before, actor):
     return guard_error
 
 
+def _record_role_result(owner, directory, intent, result, result_box, plan, stdout_name, cwd):
+    if result is None:
+        result = result_box[0] if result_box else {"exit_code": 1, "duration_seconds": 0}
+    result.pop("aux_output", None)
+    rel_dir = _m_files.relative_path(directory, owner.state_dir)
+    result.setdefault("argv", list(plan["argv"]))
+    result.setdefault("cwd", cwd)
+    result.setdefault("stdout", rel_dir + "/" + stdout_name)
+    result.setdefault("stderr", rel_dir + "/stderr.log")
+    if not isinstance(result.get("stdout_sha256"), str):
+        result["stdout_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, stdout_name))
+    if not isinstance(result.get("stderr_sha256"), str):
+        result["stderr_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, "stderr.log"))
+    reserved = copy.deepcopy(intent.get("reserved") or {})
+    _m_files.atomic_json(os.path.join(directory, "process.json"), result)
+    owner.complete_intent(intent, result, save=False)
+    if intent.get("paid") and not isinstance(result.get("usage"), dict):
+        intent["reserved"] = reserved
+        intent["usage_kept_reserved"] = True
+        intent["actual"] = dict(intent["actual"], availability="unknown")
+    owner.save()
+    return result
+
+
+def _open_role_intents(owner, intent_kind, role_style):
+    owner.sync_intents()
+    return [i for i in owner.state.get("intents", [])
+            if i.get("kind") == intent_kind
+            and i.get("status") in ("intended", "started", "reconciliation_required")
+            and (role_style != "chief" or (i.get("binding") or {}).get("kind") == "phase0_chief")
+            and not owner.retry_allowed(i["directory"])
+            and not os.path.isfile(os.path.join(owner.state_dir, i["directory"], "process.json"))]
+
+
+def _recover_saved_role_result(owner, old_intent, *, spec, cli, cwd, stdout_name, pi_session_dir,
+                               session_key, role_style, json_label, json_error_prefix, prompt_sha256):
+    if (old_intent.get("binding") or {}).get("prompt_sha256") != prompt_sha256:
+        return None
+    old_dir = os.path.join(owner.state_dir, old_intent["directory"])
+    stdout_path = os.path.join(old_dir, stdout_name)
+    if not os.path.isfile(stdout_path) or os.path.getsize(stdout_path) == 0:
+        return None
+    if _m_files.optional_sha256_file(os.path.join(old_dir, "stderr.log")) is None:
+        return None
+    result = {"exit_code": 0, "timed_out": False, "duration_seconds": 0, "argv": old_intent["argv"]}
+    try:
+        session_id, raw_text, identity, failure = parse_read_only_stream(
+            role_style, cli, spec, cwd, old_dir, result, pi_session_dir if cli == "pi" else None,
+            stdout_name, {})
+    except Exception:
+        return None
+    if failure is not None or session_id is None or not isinstance(identity, dict) \
+            or identity.get("status") != "verified":
+        return None
+    cand, err = _parse_role_json_candidate(raw_text, json_label, json_error_prefix)
+    if err is not None:
+        return None
+    _record_role_result(owner, old_dir, old_intent, result, [], {"argv": old_intent["argv"]}, stdout_name, cwd)
+    owner._last_read_only_intent_id = old_intent["intent_id"]
+    owner.state[session_key] = session_id
+    owner.event("read_only_saved_response_recovered", intent_id=old_intent["intent_id"], role=role_style)
+    owner.save()
+    return cand, None
+
+
+def _is_runner_exit(exc):
+    return isinstance(exc, (_m_errors.Interrupted, KeyboardInterrupt, _m_errors.BudgetExhausted)) \
+        or (isinstance(exc, _m_errors.DeliveryError) and str(exc) == "wall-clock budget exhausted")
+
+
+def _superseded_without_repeat(intents, predicate):
+    children = {i.get("automatic_repeat", {}).get("of_intent_id")
+                for i in intents if isinstance(i.get("automatic_repeat"), dict)}
+    candidates = [i for i in intents if i.get("status") == "superseded"
+                  and not i.get("automatic_repeat") and i["intent_id"] not in children and predicate(i)]
+    return max(candidates, key=lambda i: i["intent_id"]) if candidates else None
+
+
+def _recover_completed_role_result(owner, prompt_sha256, **role_args):
+    role_style = role_args["role_style"]
+    candidates = []
+    for item in owner.state.get("intents", []):
+        binding = item.get("binding") or {}
+        done_status = item.get("status") == "completed" or (
+            item.get("status") == "reconciled"
+            and (item.get("reconciliation") or {}).get("decision") == "accept_result")
+        if item.get("kind") != role_args["intent_kind"] or not done_status \
+                or item.get("protocol_rejected") or item.get("phase_consumed"):
+            continue
+        if binding.get("prompt_sha256") != prompt_sha256:
+            continue
+        if role_style == "chief" and binding.get("kind") != "phase0_chief":
+            continue
+        candidates.append(item)
+    if not candidates:
+        return None
+    if role_style == "single_architect" and owner.state.get("matrix_gate_done"):
+        return None
+    if role_style == "architect" and owner.state.get("phase0_step") not in ("architect_t1", "architect_t2"):
+        return None
+    if role_style == "chief" and (owner.state.get("chief_acceptance")
+                                 or owner.state.get("phase0_step") not in ("chief", "owner_return_chief")):
+        return None
+    old = max(candidates, key=lambda i: i["intent_id"])
+    old_dir = os.path.join(owner.state_dir, old["directory"])
+    process_path = os.path.join(old_dir, "process.json")
+    if not os.path.isfile(process_path):
+        return None
+    process = _m_files.load_json(process_path)
+    if process.get("exit_code") != 0 or process.get("timed_out"):
+        return None
+    for name, key in ((role_args["stdout_name"], "stdout_sha256"), ("stderr.log", "stderr_sha256")):
+        expected = process.get(key)
+        if not isinstance(expected, str) or _m_files.optional_sha256_file(os.path.join(old_dir, name)) != expected:
+            return None
+    try:
+        session_id, raw_text, identity, failure = parse_read_only_stream(
+            role_style, role_args["cli"], role_args["spec"], role_args["cwd"], old_dir,
+            copy.deepcopy(process), role_args["pi_session_dir"] if role_args["cli"] == "pi" else None,
+            role_args["stdout_name"], {})
+    except Exception:
+        return None
+    if failure is not None or session_id is None or not isinstance(identity, dict) \
+            or identity.get("status") != "verified":
+        return None
+    cand, err = _parse_role_json_candidate(raw_text, role_args["json_label"], role_args["json_error_prefix"])
+    if err is not None:
+        return None
+    owner.state[role_args["session_key"]] = session_id
+    owner._last_read_only_intent_id = old["intent_id"]
+    owner.event("read_only_completed_response_reused", intent_id=old["intent_id"], role=role_style)
+    owner.save()
+    return cand, None
+
+
+def _recover_interrupted_role_turn(owner, prompt_sha256, **role_args):
+    if owner.state.get("read_only_turn") is not None:
+        owner.verify_interrupted_read_only()
+    open_intents = _open_role_intents(owner, role_args["intent_kind"], role_args["role_style"])
+    if not open_intents:
+        recovered = _recover_completed_role_result(owner, prompt_sha256, **role_args)
+        if recovered is not None:
+            return None, recovered
+        def same_prompt(item):
+            binding = item.get("binding") or {}
+            return item.get("kind") == role_args["intent_kind"] \
+                and binding.get("prompt_sha256") == prompt_sha256 \
+                and (role_args["role_style"] != "chief" or binding.get("kind") == "phase0_chief")
+        gap_old = _superseded_without_repeat(owner.state.get("intents", []), same_prompt)
+        return (None, None) if gap_old is None else (gap_old["intent_id"], None)
+    old = open_intents[0]
+    if old.get("automatic_repeat"):
+        owner.stop_for_interrupted_read_only()
+    recovered = _recover_saved_role_result(
+        owner, old, spec=role_args["spec"], cli=role_args["cli"], cwd=role_args["cwd"],
+        stdout_name=role_args["stdout_name"], pi_session_dir=role_args["pi_session_dir"],
+        session_key=role_args["session_key"], role_style=role_args["role_style"],
+        json_label=role_args["json_label"], json_error_prefix=role_args["json_error_prefix"],
+        prompt_sha256=prompt_sha256)
+    if recovered is not None:
+        return None, recovered
+    owner.supersede_interrupted_intent(old, "interrupted_" + role_args["role_style"])
+    return old["intent_id"], None
+
+
 def _run_ws_read_only_turn(owner, plan, intent, spec, before, actor, role_style, session_key,
                            timeout_default, stdout_name, codex_message_mode, json_label,
                            json_error_prefix):
@@ -219,6 +388,7 @@ def _run_ws_read_only_turn(owner, plan, intent, spec, before, actor, role_style,
     identity = None
     result = None
     result_box = []
+    skip_guard = False
     try:
         plan["timeout"] = min(spec.get("timeout_seconds", timeout_default), owner.remaining_seconds())
         lock_fd = owner.repository_lock.stream.fileno() if owner.repository_lock is not None else None
@@ -232,16 +402,20 @@ def _run_ws_read_only_turn(owner, plan, intent, spec, before, actor, role_style,
                 failure = f"architect CLI failed with exit {result['exit_code']}"
             else:
                 failure = failure or f"chief CLI failed with exit {result['exit_code']}"
-    except (_m_errors.DeliveryError, OSError) as exc:
-        failure = str(exc)
-    guard_error = _guard_and_end_read_only(owner, before, actor)
-    if result is None:
-        result = result_box[0] if result_box else {"exit_code": 1, "duration_seconds": 0}
-    _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-    owner.complete_intent(intent, result, save=False)
-    owner.save()
+    except Exception as exc:
+        if _is_runner_exit(exc):
+            raise
+        if isinstance(exc, (_m_errors.DeliveryError, OSError)):
+            failure = str(exc)
+        else:
+            failure = str(exc) or type(exc).__name__
+            skip_guard = True
+    guard_error = None if skip_guard else _guard_and_end_read_only(owner, before, actor)
+    result = _record_role_result(owner, directory, intent, result, result_box, plan, stdout_name, cwd)
     if guard_error is not None:
         raise guard_error
+    if skip_guard:
+        return None, failure
     if role_style == "architect":
         if failure is not None or identity is None or session_id is None:
             return None, f"architect turn failed: {failure or 'identity not verified'}"
@@ -255,6 +429,7 @@ def _run_ws_read_only_turn(owner, plan, intent, spec, before, actor, role_style,
 
 def _run_single_architect_turn(owner, plan, intent, spec, before, actor, session_key, timeout_default):
     directory = plan["directory"]
+    cwd = owner.repository
 
     def mark_started():
         intent["status"] = "started"
@@ -262,24 +437,38 @@ def _run_single_architect_turn(owner, plan, intent, spec, before, actor, session
 
     plan["timeout"] = min(spec.get("timeout_seconds", timeout_default), owner.remaining_seconds())
     lock_fd = owner.repository_lock.stream.fileno()
-    result = run_read_only_role(plan, spec, owner.repository, owner.state_dir, lock_fd, mark_started,
-                                "stdout.json", True, "none")
     owner.begin_read_only(actor, before)
+    result = None
+    result_box = []
+    failure = None
+    session_id = None
+    raw_text = ""
+    cli_failed = False
+    skip_guard = False
     try:
+        result = run_read_only_role(plan, spec, cwd, owner.state_dir, lock_fd, mark_started,
+                                    "stdout.json", True, "none", result_box)
         if result["exit_code"] != 0 or result.get("timed_out"):
-            _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-            owner.complete_intent(intent, result, save=False)
-            owner.save()
-            raise _m_errors.DeliveryError(f"architect CLI failed with exit {result['exit_code']} (dir={directory})")
-        session_id, raw_text, _identity, _failure = parse_read_only_stream(
-            "single_architect", "kimi", spec, owner.repository, directory, result, None, "stdout.json", {})
-        _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-        owner.complete_intent(intent, result, save=False)
-        owner.state[session_key] = session_id
-        owner.save()
-        owner.guard_unchanged(before, actor)
-    finally:
-        owner.end_read_only()
+            cli_failed = True
+            failure = f"architect CLI failed with exit {result['exit_code']} (dir={directory})"
+        else:
+            session_id, raw_text, _identity, failure = parse_read_only_stream(
+                "single_architect", "kimi", spec, cwd, directory, result, None, "stdout.json", {})
+    except Exception as exc:
+        if _is_runner_exit(exc):
+            raise
+        failure = str(exc) or type(exc).__name__
+        skip_guard = True
+    guard_error = None if skip_guard else _guard_and_end_read_only(owner, before, actor)
+    _record_role_result(owner, directory, intent, result, result_box, plan, "stdout.json", cwd)
+    if guard_error is not None:
+        raise guard_error
+    if cli_failed and not skip_guard:
+        raise _m_errors.DeliveryError(failure)
+    if failure is not None or session_id is None:
+        return None, failure or "architect session identity not verified"
+    owner.state[session_key] = session_id
+    owner.save()
     return _parse_role_json_candidate(raw_text, "architect response", "architect response")
 
 
@@ -287,14 +476,25 @@ def run_read_only_turn(owner, prompt, *, spec, cli, cwd, directory, prompt_label
                        pi_session_dir, timeout_default, intent_kind, binding_base, session_key, actor,
                        role_style, guard_lifecycle, stdout_name, codex_message_mode, json_label,
                        json_error_prefix):
+    repeat_of = None
+    if owner.policy("read_only_auto_repeat"):
+        repeat_of, recovered = _recover_interrupted_role_turn(
+            owner, hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            intent_kind=intent_kind, role_style=role_style, spec=spec, cli=cli, cwd=cwd,
+            stdout_name=stdout_name, pi_session_dir=pi_session_dir, session_key=session_key,
+            json_label=json_label, json_error_prefix=json_error_prefix)
+        if recovered is not None:
+            return recovered
     rel_dir = os.path.relpath(directory, owner.state_dir)
-    prev_session = owner.state.get(session_key)
+    prev_session = None if repeat_of is not None else owner.state.get(session_key)
     plan = prepare_read_only_call(spec, cli, directory, rel_dir, owner.state_dir, cwd, prompt, prompt_label,
                                   prev_session, agent_profile, pi_session_dir, timeout_default,
                                   owner.remaining_seconds, compute_timeout_now=False)
     binding = dict(binding_base)
     binding["prompt_sha256"] = plan["prompt_sha256"]
-    intent = owner.admit_call(intent_kind, "", directory, plan["argv"], binding)
+    intent = owner.admit_call(intent_kind, "", directory, plan["argv"], binding,
+                              automatic_repeat_of=repeat_of)
+    owner._last_read_only_intent_id = intent["intent_id"]
     owner.state["status"] = "running"
     owner.save()
     if guard_lifecycle == "workspace_strict":

@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import os
+import threading
 import uuid
 
 from sd_engine.adapters import codex as _m_adapters_codex
@@ -284,7 +285,7 @@ class Phase0WsLanesMixin:
                                  "spec_version": self.state.get("spec_version", 1),
                                  "spec_blocks_sha256": _m_files.canonical_digest(spec_blocks)})
 
-    def _prepare_analyst_lane_call(self, lane_id, share, lane_ids, spec_blocks):
+    def _prepare_analyst_lane_call(self, lane_id, share, lane_ids, spec_blocks, force_fresh_session=False):
         gen_map = self.state.setdefault("analyst_lane_generations", {})
         gen = gen_map.get(lane_id, 1)
         feedback = (self.state.get("analyst_lane_feedback") or {}).get(lane_id)
@@ -296,7 +297,7 @@ class Phase0WsLanesMixin:
         directory = os.path.join(self.state_dir, rel_dir)
         spec = self.contract["discovery"]
         cli = _m_adapters_common.role_cli(spec, "discovery")
-        prev_session = (self.state.get("analyst_sessions") or {}).get(lane_id)
+        prev_session = None if force_fresh_session else (self.state.get("analyst_sessions") or {}).get(lane_id)
         plan = _m_read_only.prepare_read_only_call(
             spec, cli, directory, rel_dir, self.state_dir, self.workspace_root, prompt, "discovery",
             prev_session, ("analyst-agent.md", "supervised-delivery-analyst", "Read-only discovery analyst"),
@@ -306,7 +307,7 @@ class Phase0WsLanesMixin:
         plan["input_digest"] = self._analyst_lane_input_digest(lane_id, share, gen, spec_blocks)
         return plan
 
-    def _run_one_analyst_lane(self, plan):
+    def _run_one_analyst_lane(self, plan, abort_event=None, active_processes=None):
         spec = self.contract["discovery"]
         cli = plan["cli"]
         directory = plan["directory"]
@@ -320,7 +321,9 @@ class Phase0WsLanesMixin:
             lock_fd = self.repository_lock.stream.fileno() if self.repository_lock is not None else None
             result = _m_read_only.run_read_only_role(
                 plan, spec, self.workspace_root, self.state_dir, lock_fd, mark_started_no_save,
-                "stdout.json", False, "file_only", result_box)
+                "stdout.json", False, "file_only", result_box, active_processes=active_processes)
+            if abort_event is not None and abort_event.is_set():
+                raise _m_errors.Interrupted("lane wave interrupted")
             session_id, raw_text, identity, failure = _m_read_only.parse_read_only_stream(
                 "lane", cli, spec, self.workspace_root, directory, result, plan["pi_session_dir"],
                 "stdout.json", progress)
@@ -330,6 +333,8 @@ class Phase0WsLanesMixin:
                 return plan, result, verified_sid, raw_text, failure or f"{cli} analyst lane exit={result.get('exit_code')}"
             return plan, result, verified_sid, raw_text, None
         except Exception as exc:
+            if _m_read_only._is_runner_exit(exc) or (abort_event is not None and abort_event.is_set()):
+                raise
             result = locals().get("result") or (result_box[0] if result_box
                                                 else {"exit_code": 1, "duration_seconds": 0})
             return plan, result, None, progress.get("raw_text"), f"{type(exc).__name__}: {exc}"
@@ -371,15 +376,89 @@ class Phase0WsLanesMixin:
                                     "observation": obs, "recorded_at": _m_runtime.utcnow()}
         self.update_intent_index(intent)
 
-    def run_analyst_lanes_wave(self, lane_ids, shares, spec_blocks):
+    def _recover_saved_analyst_lane(self, intent, lane_ids, shares, spec_blocks):
+        binding = intent.get("binding") or {}
+        lid = binding.get("lane")
+        if lid not in shares or lid not in lane_ids or intent.get("protocol_rejected"):
+            return False
+        feedback = (self.state.get("analyst_lane_feedback") or {}).get(lid)
+        feedback_text = feedback if isinstance(feedback, str) else (
+            _m_runtime.prompt_json_text(feedback) if feedback is not None else None)
+        current_prompt = self._analyst_lane_prompt(lid, shares[lid], lane_ids, spec_blocks, feedback_text)
+        if binding.get("prompt_sha256") != hashlib.sha256(current_prompt.encode("utf-8")).hexdigest():
+            return False
+        idir = os.path.join(self.state_dir, intent["directory"])
+        process_path = os.path.join(idir, "process.json")
+        had_process = os.path.isfile(process_path)
+        gen = (self.state.get("analyst_lane_generations") or {}).get(lid, 1)
+        expected_digest = self._analyst_lane_input_digest(lid, shares[lid], gen, spec_blocks)
+        if binding.get("input_digest") != expected_digest:
+            return False
+        stdout_sha = _m_files.optional_sha256_file(os.path.join(idir, "stdout.json"))
+        stderr_sha = _m_files.optional_sha256_file(os.path.join(idir, "stderr.log"))
+        if stdout_sha is None or stderr_sha is None or os.path.getsize(os.path.join(idir, "stdout.json")) == 0:
+            return False
+        spec = self.contract["discovery"]
+        cli = _m_adapters_common.role_cli(spec, "discovery")
+        rel_dir = intent["directory"]
+        if had_process:
+            saved = _m_files.load_json(process_path)
+            if saved.get("exit_code") != 0 or saved.get("timed_out") \
+                    or saved.get("stdout_sha256") != stdout_sha or saved.get("stderr_sha256") != stderr_sha:
+                return False
+            result = dict(saved, lane_id=lid)
+        else:
+            result = {"exit_code": 0, "timed_out": False, "duration_seconds": 0, "argv": intent["argv"],
+                      "cwd": self.workspace_root, "stdout": rel_dir + "/stdout.json",
+                      "stderr": rel_dir + "/stderr.log", "stdout_sha256": stdout_sha,
+                      "stderr_sha256": stderr_sha, "lane_id": lid}
+        pi_dir = os.path.join(self.state_dir, "pi-sessions", f"analyst-{lid}")
+        try:
+            session_id, raw_text, identity, failure = _m_read_only.parse_read_only_stream(
+                "lane", cli, spec, self.workspace_root, idir, result, pi_dir, "stdout.json", {})
+            if failure is not None or not session_id or not isinstance(identity, dict) \
+                    or identity.get("status") != "verified":
+                return False
+            cand = _m_runtime.parse_json_document(raw_text, f"{lid} analyst response")
+            norm = _m_phase0_lanes.validate_analyst_lane_output(
+                cand, lid, shares[lid], self.workspace_root, self.state["inventory"],
+                self.contract["workspace_config"], self.check_ids_list(), spec_blocks,
+                internal_ids=[self.state.get("run_id")] + list(lane_ids),
+                declared_checks=self.effective_checks())
+        except Exception:
+            return False
+        _m_files.atomic_json(process_path, result)
+        if intent.get("status") != "completed":
+            self.complete_intent(intent, result, save=False)
+        self.state.setdefault("analyst_sessions", {})[lid] = session_id
+        self.state.setdefault("analyst_lanes", {})[lid] = {
+            "status": "completed", "candidate": norm, "input_digest": expected_digest,
+            "share": list(shares[lid]), "session_id": session_id, "turn_dir": rel_dir,
+            "completed_at": _m_runtime.utcnow()}
+        self.state.setdefault("analyst_lane_protocol_failures", {})[lid] = 0
+        self.event("analyst_lane_saved_response_recovered", lane=lid, intent_id=intent["intent_id"])
+        return True
+
+    def _recover_crashed_lane_wave_intents(self, lane_ids, shares, spec_blocks):
         recovered = False
-        for intent in self.state.get("intents", []):
+        fresh_lane_ids = set()
+        retry_of_by_lane = {}
+        for intent in list(self.state.get("intents", [])):
             if intent.get("kind") != "discovery" or intent.get("status") not in (
                     "intended", "started", "reconciliation_required"):
                 continue
             binding = intent.get("binding") or {}
             if not binding.get("lane") or binding.get("wave") is None:
                 continue
+            lid = binding["lane"]
+            if self.policy("read_only_auto_repeat"):
+                if self._recover_saved_analyst_lane(intent, lane_ids, shares, spec_blocks):
+                    recovered = True
+                    continue
+                if intent.get("automatic_repeat"):
+                    self.stop_for_interrupted_read_only()
+                fresh_lane_ids.add(lid)
+                retry_of_by_lane[lid] = intent["intent_id"]
             started_marker = os.path.join(self.state_dir, intent["directory"], "started")
             if intent.get("status") == "started" or os.path.isfile(started_marker):
                 self._reconcile_lane_intent_unknown(
@@ -388,8 +467,53 @@ class Phase0WsLanesMixin:
                 self._reconcile_lane_intent_not_billed(
                     intent, "launcher exited during analyst lane wave before lane call started")
             recovered = True
+        if self.policy("read_only_auto_repeat"):
+            cached_now = self.state.get("analyst_lanes") or {}
+            for intent in list(self.state.get("intents", [])):
+                if intent.get("kind") != "discovery" or intent.get("status") != "completed":
+                    continue
+                lid = (intent.get("binding") or {}).get("lane")
+                if not lid or lid in fresh_lane_ids or lid not in lane_ids:
+                    continue
+                gen = (self.state.get("analyst_lane_generations") or {}).get(lid, 1)
+                expected_digest = self._analyst_lane_input_digest(lid, shares[lid], gen, spec_blocks)
+                entry = cached_now.get(lid)
+                if entry and entry.get("status") == "completed" and entry.get("input_digest") == expected_digest:
+                    continue
+                if self._recover_saved_analyst_lane(intent, lane_ids, shares, spec_blocks):
+                    recovered = True
+            intents = self.state.get("intents", [])
+            gen_map = self.state.get("analyst_lane_generations") or {}
+            for lid in lane_ids:
+                if lid in fresh_lane_ids:
+                    continue
+                expected_digest = self._analyst_lane_input_digest(
+                    lid, shares[lid], gen_map.get(lid, 1), spec_blocks)
+                children = {i.get("automatic_repeat", {}).get("of_intent_id")
+                            for i in intents if isinstance(i.get("automatic_repeat"), dict)}
+                gap_candidates = []
+                for item in intents:
+                    rec = item.get("reconciliation") or {}
+                    auto_closed = item.get("status") == "superseded" or (
+                        item.get("status") == "reconciled" and rec.get("decision") == "allow_retry"
+                        and rec.get("usage_availability") == "unknown"
+                        and rec.get("observed_outcome") != "not_started")
+                    if not auto_closed or item.get("automatic_repeat") or item["intent_id"] in children:
+                        continue
+                    b = item.get("binding") or {}
+                    if item.get("kind") == "discovery" and b.get("lane") == lid and b.get("input_digest") == expected_digest:
+                        gap_candidates.append(item)
+                gap = max(gap_candidates, key=lambda i: i["intent_id"]) if gap_candidates else None
+                if gap is not None:
+                    fresh_lane_ids.add(lid)
+                    retry_of_by_lane[lid] = gap["intent_id"]
         if recovered:
             self.save()
+        return fresh_lane_ids, retry_of_by_lane
+
+    def run_analyst_lanes_wave(self, lane_ids, shares, spec_blocks):
+        fresh_lane_ids, retry_of_by_lane = self._recover_crashed_lane_wave_intents(
+            lane_ids, shares, spec_blocks)
         cached = self.state.setdefault("analyst_lanes", {})
         to_run = []
         skipped = []
@@ -410,98 +534,123 @@ class Phase0WsLanesMixin:
         self.begin_read_only("analyst", before)
         plans = []
         wave_id = self.state.get("discovery_turns", 0) + 1
+        pool = None
+        aborted = False
+        abort_event = threading.Event()
+        active_processes = []
         try:
             for lid in to_run:
-                plan = self._prepare_analyst_lane_call(lid, shares[lid], lane_ids, spec_blocks)
+                plan = self._prepare_analyst_lane_call(lid, shares[lid], lane_ids, spec_blocks,
+                                                      force_fresh_session=lid in fresh_lane_ids)
                 intent = self.admit_call("discovery", "", plan["directory"], plan["argv"],
                                          {"lane": lid, "wave": wave_id,
                                           "prompt_sha256": plan["prompt_sha256"],
-                                          "input_digest": plan["input_digest"]})
+                                          "input_digest": plan["input_digest"]},
+                                         automatic_repeat_of=retry_of_by_lane.get(lid))
                 plan["_intent"] = intent
                 plans.append(plan)
             self.state["status"] = "running"
             self.save()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(plans)) as pool:
-                futures = [pool.submit(self._run_one_analyst_lane, p) for p in plans]
-                for future in concurrent.futures.as_completed(futures):
-                    plan, result, session_id, raw_text, run_error = future.result()
-                    lid = plan["lane_id"]
-                    directory = plan["directory"]
-                    result["stdout_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, "stdout.json"))
-                    result["stderr_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, "stderr.log"))
-                    result["lane_id"] = lid
-                    result["argv"] = plan["argv"]
-                    result["cwd"] = self.workspace_root
-                    result.setdefault("stdout", plan["rel_dir"] + "/stdout.json")
-                    result.setdefault("stderr", plan["rel_dir"] + "/stderr.log")
-                    intent = plan["_intent"]
-                    _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-                    error = run_error
-                    if (error is not None or result.get("exit_code") != 0) \
-                            and self.usage_reconciled(intent, result).get("availability") == "unknown":
-                        self._reconcile_lane_intent_unknown(
-                            intent, f"lane CLI failed without settled usage data: {str(error)[:200]}",
-                            observed_outcome="failed")
-                    else:
-                        self.complete_intent(intent, result, save=False)
-                    cand = None
-                    norm = None
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(plans))
+            futures = [pool.submit(self._run_one_analyst_lane, p, abort_event, active_processes) for p in plans]
+            for future in concurrent.futures.as_completed(futures):
+                if abort_event.is_set():
+                    break
+                plan, result, session_id, raw_text, run_error = future.result()
+                if abort_event.is_set():
+                    break
+                lid = plan["lane_id"]
+                directory = plan["directory"]
+                result["stdout_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, "stdout.json"))
+                result["stderr_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, "stderr.log"))
+                result["lane_id"] = lid
+                result["argv"] = plan["argv"]
+                result["cwd"] = self.workspace_root
+                result.setdefault("stdout", plan["rel_dir"] + "/stdout.json")
+                result.setdefault("stderr", plan["rel_dir"] + "/stderr.log")
+                intent = plan["_intent"]
+                _m_files.atomic_json(os.path.join(directory, "process.json"), result)
+                error = run_error
+                if (error is not None or result.get("exit_code") != 0) \
+                        and self.usage_reconciled(intent, result).get("availability") == "unknown":
+                    self._reconcile_lane_intent_unknown(
+                        intent, f"lane CLI failed without settled usage data: {str(error)[:200]}",
+                        observed_outcome="failed")
+                else:
+                    self.complete_intent(intent, result, save=False)
+                cand = None
+                norm = None
+                if error is None:
+                    try:
+                        cand = _m_runtime.parse_json_document(raw_text or "", f"{lid} analyst response")
+                    except _m_errors.DeliveryError as exc:
+                        error = f"{lid} response is not valid JSON: {exc}"
                     if error is None:
                         try:
-                            cand = _m_runtime.parse_json_document(raw_text or "", f"{lid} analyst response")
-                        except _m_errors.DeliveryError as exc:
-                            error = f"{lid} response is not valid JSON: {exc}"
-                        if error is None:
-                            try:
-                                norm = _m_phase0_lanes.validate_analyst_lane_output(
-                                    cand, lid, shares[lid], self.workspace_root, self.state["inventory"],
-                                    self.contract["workspace_config"], self.check_ids_list(), spec_blocks,
-                                    internal_ids=[self.state.get("run_id")] + list(lane_ids),
-                                    declared_checks=self.effective_checks())
-                            except _m_errors.ContractError as exc:
-                                error = str(exc)
-                    if error is not None:
-                        lane_errors[lid] = error
-                        failures = self.state.setdefault("analyst_lane_protocol_failures", {})
-                        failures[lid] = int(failures.get(lid) or 0) + 1
-                        prev_raw = (raw_text or "")[:40000]
-                        if prev_raw:
-                            self.state.setdefault("analyst_lane_last_output", {})[lid] = prev_raw
-                        else:
-                            prev_raw = (self.state.get("analyst_lane_last_output") or {}).get(lid, "")
-                        same_session = bool(session_id) and (
-                            not plan.get("prev_session") or plan.get("cli") == "codex"
-                            or session_id == plan.get("prev_session"))
-                        sessions_map = self.state.setdefault("analyst_sessions", {})
-                        if same_session:
-                            sessions_map[lid] = session_id
-                            feedback_text = (
-                                f"Previous output from your lane {lid} failed launcher validation. "
-                                f"All validation errors are listed below:\n{error}\n"
-                                "Fix ALL listed errors in one pass and return the complete corrected lane JSON "
-                                "object obeying your lane share and schema. Your verified session is resumed.")
-                        else:
-                            sessions_map.pop(lid, None)
-                            feedback_text = (
-                                f"Previous session for lane {lid} could not be resumed; a fresh session is started. "
-                                f"Previous lane output is included below because your new session cannot see it:\n"
-                                f"{prev_raw}\nAll launcher validation errors:\n{error}\n"
-                                "Return a complete corrected lane JSON object fixing all listed errors.")
-                        self.state.setdefault("analyst_lane_feedback", {})[lid] = feedback_text
-                        self.save()
-                        self.event("analyst_lane_rejected", lane=lid, reason=error[:1000])
+                            norm = _m_phase0_lanes.validate_analyst_lane_output(
+                                cand, lid, shares[lid], self.workspace_root, self.state["inventory"],
+                                self.contract["workspace_config"], self.check_ids_list(), spec_blocks,
+                                internal_ids=[self.state.get("run_id")] + list(lane_ids),
+                                declared_checks=self.effective_checks())
+                        except _m_errors.ContractError as exc:
+                            error = str(exc)
+                if error is not None:
+                    lane_errors[lid] = error
+                    intent["protocol_rejected"] = True
+                    failures = self.state.setdefault("analyst_lane_protocol_failures", {})
+                    failures[lid] = int(failures.get(lid) or 0) + 1
+                    prev_raw = (raw_text or "")[:40000]
+                    if prev_raw:
+                        self.state.setdefault("analyst_lane_last_output", {})[lid] = prev_raw
                     else:
-                        self.state.setdefault("analyst_sessions", {})[lid] = session_id
-                        self.state.get("analyst_lane_feedback", {}).pop(lid, None)
-                        self.state["analyst_lanes"][lid] = {
-                            "status": "completed", "candidate": norm, "input_digest": plan["input_digest"],
-                            "share": list(shares[lid]), "session_id": session_id, "turn_dir": plan["rel_dir"],
-                            "completed_at": _m_runtime.utcnow()}
-                        self.state.setdefault("analyst_lane_protocol_failures", {})[lid] = 0
-                        self.save()
-            self.guard_unchanged(before, "analyst")
+                        prev_raw = (self.state.get("analyst_lane_last_output") or {}).get(lid, "")
+                    same_session = bool(session_id) and (
+                        not plan.get("prev_session") or plan.get("cli") == "codex"
+                        or session_id == plan.get("prev_session"))
+                    sessions_map = self.state.setdefault("analyst_sessions", {})
+                    if same_session:
+                        sessions_map[lid] = session_id
+                        feedback_text = (
+                            f"Previous output from your lane {lid} failed launcher validation. "
+                            f"All validation errors are listed below:\n{error}\n"
+                            "Fix ALL listed errors in one pass and return the complete corrected lane JSON "
+                            "object obeying your lane share and schema. Your verified session is resumed.")
+                    else:
+                        sessions_map.pop(lid, None)
+                        feedback_text = (
+                            f"Previous session for lane {lid} could not be resumed; a fresh session is started. "
+                            f"Previous lane output is included below because your new session cannot see it:\n"
+                            f"{prev_raw}\nAll launcher validation errors:\n{error}\n"
+                            "Return a complete corrected lane JSON object fixing all listed errors.")
+                    self.state.setdefault("analyst_lane_feedback", {})[lid] = feedback_text
+                    self.save()
+                    self.event("analyst_lane_rejected", lane=lid, reason=error[:1000])
+                else:
+                    self.state.setdefault("analyst_sessions", {})[lid] = session_id
+                    self.state.get("analyst_lane_feedback", {}).pop(lid, None)
+                    self.state["analyst_lanes"][lid] = {
+                        "status": "completed", "candidate": norm, "input_digest": plan["input_digest"],
+                        "share": list(shares[lid]), "session_id": session_id, "turn_dir": plan["rel_dir"],
+                        "completed_at": _m_runtime.utcnow()}
+                    self.state.setdefault("analyst_lane_protocol_failures", {})[lid] = 0
+                    self.save()
+            if not abort_event.is_set():
+                self.guard_unchanged(before, "analyst")
+        except BaseException as exc:
+            if _m_read_only._is_runner_exit(exc):
+                aborted = True
+                abort_event.set()
+                for proc in list(active_processes):
+                    try:
+                        _m_process.terminate_process(proc)
+                    except Exception:
+                        pass
+            raise
         finally:
-            self.end_read_only()
+            if pool is not None:
+                pool.shutdown(wait=True)
+            if not aborted:
+                self.end_read_only()
         return lane_errors
 
     def run_baseline_checks(self):

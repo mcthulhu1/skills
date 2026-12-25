@@ -24,8 +24,13 @@ from sd_engine import delta_lock as sd_delta_lock
 
 class SingleReviewMixin:
     def guard_reviewer_interruptions(self, reviewer_id):
+        def superseded(rel_dir):
+            intent = self.intent_for(rel_dir)
+            return intent is not None and intent.get("status") == "superseded"
+
         for intent in self.state.setdefault("reviewer_intents", []):
             if intent.get("id") == reviewer_id and not self.retry_allowed(intent["directory"]) \
+                    and not superseded(intent["directory"]) \
                     and not os.path.isfile(os.path.join(self.state_dir, intent["directory"], "process.json")):
                 raise _m_errors.DeliveryError(f"reviewer {reviewer_id} exit status is unknown after interruption; "
                                     "owner reconciliation is required and the external call will not be repeated: "
@@ -37,6 +42,7 @@ class SingleReviewMixin:
             if os.path.basename(os.path.dirname(saved_directory)) == "reviews" \
                     and os.path.basename(saved_directory).startswith(reviewer_id + "-turn-") \
                     and not self.retry_allowed(saved_directory) \
+                    and not superseded(saved_directory) \
                     and "started" in files and "process.json" not in files:
                 raise _m_errors.DeliveryError(f"reviewer {reviewer_id} exit status is unknown after interruption; "
                                     "owner reconciliation is required and the external call will not be repeated: "
@@ -360,6 +366,104 @@ class SingleReviewMixin:
                     pass
             return None, str(exc)
 
+    def _try_recover_saved_reviewer_result(self, reviewer, checkpoint, attempt, ctx, old_intent):
+        reviewer_id = reviewer["id"]
+        directory = os.path.join(self.state_dir, old_intent["directory"])
+        input_path = os.path.join(directory, "evidence-input.json")
+        if not os.path.isfile(input_path) or _m_files.optional_sha256_file(input_path) != ctx["base_hash"]:
+            return None
+        stdout_sha = _m_files.optional_sha256_file(os.path.join(directory, "stdout.log"))
+        stderr_sha = _m_files.optional_sha256_file(os.path.join(directory, "stderr.log"))
+        if stdout_sha is None or stderr_sha is None or os.path.getsize(os.path.join(directory, "stdout.log")) == 0:
+            return None
+        evidence_digest = ctx["base_hash"]
+        trial_evidence = json.loads(ctx["base_text"])
+        trial_ctx = dict(ctx, directory=directory, current_evidence=trial_evidence, evidence_digest=evidence_digest)
+        result = {"exit_code": 0, "timed_out": False, "duration_seconds": 0, "argv": old_intent["argv"],
+                  "cwd": self.repository, "stdout": old_intent["directory"] + "/stdout.log",
+                  "stderr": old_intent["directory"] + "/stderr.log",
+                  "stdout_sha256": stdout_sha, "stderr_sha256": stderr_sha}
+        threads_before = list(self.state.get("reviewer_thread_ids", []))
+        accepted_threads = [r["thread_id"] for r in (self.state.get("active_attempt") or {}).get("reviews", [])
+                            if isinstance(r, dict) and r.get("thread_id")]
+        self.state["reviewer_thread_ids"] = list(dict.fromkeys(accepted_threads))
+        cli = _m_adapters_common.role_cli(reviewer, f"reviewer {reviewer_id}")
+        try:
+            if cli == "codex":
+                result["aux_output"] = b""
+                verdict, verdict_error = self._reviewer_codex_verdict(trial_ctx, result)
+            elif cli == "kimi":
+                verdict, verdict_error = self._reviewer_kimi_verdict(
+                    reviewer, reviewer_id, directory, result, trial_evidence, checkpoint, attempt,
+                    evidence_digest, mode=ctx["mode"], allowed_refs=ctx["allowed_refs"])
+            else:
+                argv = old_intent.get("argv") or []
+                expected = argv[argv.index("--session-id") + 1] if "--session-id" in argv \
+                    and argv.index("--session-id") + 1 < len(argv) else None
+                session_dir = os.path.join(self.state_dir, "pi-sessions", f"reviewer-{reviewer_id}")
+                verdict, verdict_error = self._reviewer_pi_verdict(
+                    reviewer, reviewer_id, directory, result, trial_evidence, checkpoint, attempt,
+                    evidence_digest, session_dir, expected, mode=ctx["mode"], allowed_refs=ctx["allowed_refs"])
+        except Exception:
+            self.state["reviewer_thread_ids"] = threads_before
+            return None
+        if verdict is None or verdict_error is not None:
+            self.state["reviewer_thread_ids"] = threads_before
+            return None
+        self.state["reviewer_thread_ids"] = list(dict.fromkeys(threads_before + [result["thread_id"]]))
+        result.update({"id": reviewer_id, "verdict": verdict, "verdict_error": verdict_error})
+        return result
+
+    def _reviewer_interruption_recovery(self, reviewer, checkpoint, attempt, ctx):
+        if not self.policy("read_only_auto_repeat"):
+            return None, None
+        self.sync_intents()
+        reviewer_id = reviewer["id"]
+        open_rev = [i for i in self.state.get("intents", [])
+                    if i.get("kind") == "reviewer" and i.get("name") == reviewer_id
+                    and i.get("status") in ("intended", "started", "reconciliation_required")
+                    and not self.retry_allowed(i["directory"])
+                    and not os.path.isfile(os.path.join(self.state_dir, i["directory"], "process.json"))]
+        if not open_rev:
+            def same_call(item):
+                b = item.get("binding") or {}
+                return item.get("kind") == "reviewer" and item.get("name") == reviewer_id \
+                    and b.get("checkpoint") == checkpoint["number"] and b.get("attempt") == attempt \
+                    and b.get("evidence_sha256") == ctx["base_hash"]
+            children = {i.get("automatic_repeat", {}).get("of_intent_id")
+                        for i in self.state.get("intents", []) if isinstance(i.get("automatic_repeat"), dict)}
+            gap_candidates = [i for i in self.state.get("intents", [])
+                              if i.get("status") == "superseded" and not i.get("automatic_repeat")
+                              and i["intent_id"] not in children and same_call(i)]
+            if not gap_candidates:
+                return None, None
+            self.verify_interrupted_read_only()
+            self.guard_git()
+            return None, max(gap_candidates, key=lambda i: i["intent_id"])["intent_id"]
+        old = open_rev[0]
+        binding = old.get("binding") or {}
+        if binding.get("checkpoint") != checkpoint["number"] or binding.get("attempt") != attempt \
+                or binding.get("evidence_sha256") != ctx["base_hash"]:
+            raise _m_errors.DeliveryError(
+                f"reviewer {reviewer_id} unresolved intent {old['intent_id']} belongs to different evidence; "
+                "owner reconciliation is required")
+        self.verify_interrupted_read_only()
+        self.guard_git()
+        if old.get("automatic_repeat"):
+            self.stop_for_interrupted_read_only()
+        recovered = self._try_recover_saved_reviewer_result(reviewer, checkpoint, attempt, ctx, old)
+        directory = os.path.join(self.state_dir, old["directory"])
+        if recovered is not None:
+            _m_files.atomic_json(os.path.join(directory, "process.json"), recovered)
+            self.complete_intent(old, recovered, save=False)
+            self.event("reviewer_saved_response_recovered", reviewer=reviewer_id, intent_id=old["intent_id"])
+            self.end_read_only()
+            return recovered, None
+        self.supersede_interrupted_intent(old, "interrupted_reviewer")
+        if self.state.get("read_only_turn") is not None:
+            self.end_read_only()
+        return None, old["intent_id"]
+
     def review_turn(self, reviewer, checkpoint, attempt, evidence_path,
                         force_new=False, retry_feedback=None, mode_override=None):
         reviewer_id = reviewer["id"]
@@ -369,6 +473,9 @@ class SingleReviewMixin:
         ctx = {"reviewer": reviewer, "reviewer_id": reviewer_id, "checkpoint": checkpoint, "attempt": attempt,
                "mode": mode, "evidence": evidence, "allowed_refs": allowed_refs, "base_text": base_text,
                "base_hash": base_hash, "retry_feedback": retry_feedback}
+        recovered, repeat_of = self._reviewer_interruption_recovery(reviewer, checkpoint, attempt, ctx)
+        if recovered is not None:
+            return recovered
         usage = self.state["reviewer_usage"][reviewer_id]
         if usage and not force_new:
             saved_result = self._review_turn_saved_result(ctx, evidence_path, usage)
@@ -393,7 +500,7 @@ class SingleReviewMixin:
             self._review_turn_cli_command(ctx, prompt, prompt_path)
         binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
         intent = self.admit_call("reviewer", reviewer_id, directory, command, binding,
-                                 protocol_retry=bool(force_new))
+                                 protocol_retry=bool(force_new), automatic_repeat_of=repeat_of)
         self.state.setdefault("reviewer_intents", []).append(
             {"id": reviewer_id, "intent_id": intent["intent_id"],
              "directory": _m_files.relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
@@ -416,7 +523,6 @@ class SingleReviewMixin:
         guard_at_end = bool(self.contract.get("workspace_root")) and bool(self.policy("external_guard_v2"))
         if not guard_at_end:
             self.guard_unchanged(before, f"reviewer {reviewer_id}")
-            self.end_read_only()
         if reviewer_cli == "codex":
             verdict, verdict_error = self._reviewer_codex_verdict(ctx, result)
         elif reviewer_cli == "kimi":
@@ -438,6 +544,8 @@ class SingleReviewMixin:
         self.event("reviewer_turn", reviewer=reviewer_id, exit_code=result["exit_code"],
                    verdict=verdict["verdict"] if verdict else "invalid", log=_m_files.relative_path(directory, self.state_dir))
         self.save()
+        if not guard_at_end:
+            self.end_read_only()
         if guard_at_end:
             try:
                 self.guard_unchanged(before, f"reviewer {reviewer_id}")
@@ -479,6 +587,9 @@ class SingleReviewMixin:
         base_text = ctx["base_text"]
         base_hash = ctx["base_hash"]
         directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{usage:02d}")
+        saved_intent = self.intent_for(directory)
+        if saved_intent is not None and (saved_intent.get("reconciliation") or {}).get("decision") == "record_failure":
+            return None
         process_path = os.path.join(directory, "process.json")
         if os.path.isfile(process_path):
             result = _m_files.load_json(process_path)

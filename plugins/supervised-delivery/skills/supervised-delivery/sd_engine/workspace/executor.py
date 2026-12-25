@@ -506,12 +506,27 @@ class WorkspaceExecutorMixin:
             lanes_meta = active["lanes"]
             lanes = []
             priv = _m_files.load_json(os.path.join(self.state_dir, active["directory"], "lanes-private.json"))
+            rebuilt = False
             for index, meta in enumerate(lanes_meta):
-                lane = dict(meta)
-                lane["stdin_text"] = priv[index]["stdin_text"]
-                lane["aux_path"] = priv[index]["aux_path"]
-                lane["argv"] = [x for x in lane.get("argv") or []] or self._reload_lane_argv(meta)
+                meta_intent = next((i for i in self.state.get("intents", [])
+                                    if i.get("intent_id") == meta.get("intent_id")), None)
+                if meta_intent is not None and self.policy("read_only_auto_repeat") \
+                        and (meta_intent.get("reconciliation") or {}).get("decision") == "record_failure":
+                    lane = self.build_executor_lane(meta["repo"], checkpoint, active, index,
+                                                    self.state.get("pending_correction"))
+                    priv[index] = {"stdin_text": lane.get("stdin_text"), "aux_path": lane.get("aux_path")}
+                    rebuilt = True
+                else:
+                    lane = dict(meta)
+                    lane["stdin_text"] = priv[index]["stdin_text"]
+                    lane["aux_path"] = priv[index]["aux_path"]
+                    lane["argv"] = [x for x in lane.get("argv") or []] or self._reload_lane_argv(meta)
                 lanes.append(lane)
+            if rebuilt:
+                active["lanes"] = [{k: v for k, v in lane.items() if k not in ("stdin_text", "aux_path")}
+                                   for lane in lanes]
+                _m_files.atomic_json(os.path.join(self.state_dir, active["directory"], "lanes-private.json"), priv)
+                self.save()
         return active, lanes, prepared
 
     def _executor_run_execute_lanes(self, checkpoint, active, lanes, prepared, targets):
@@ -520,7 +535,8 @@ class WorkspaceExecutorMixin:
         max_workers = min(self.contract.get("max_parallel_executors", 2), len(lanes))
         timeouts = [min(executor.get("timeout_seconds", 3600), self.remaining_seconds()) for _ in lanes]
         intents = []
-        for lane in lanes:
+        fresh_indices = set()
+        for index, lane in enumerate(lanes):
             if lane.get("intent_id"):
                 intents.append(next(i for i in self.state["intents"] if i["intent_id"] == lane["intent_id"]))
             else:
@@ -529,6 +545,9 @@ class WorkspaceExecutorMixin:
                                                {"checkpoint": checkpoint["number"], "attempt": active["number"],
                                                 "lane": lane["index"], "repo": lane["repo"]}))
                 lane["intent_id"] = intents[-1]["intent_id"]
+                fresh_indices.add(index)
+        active["lanes"] = [{k: v for k, v in lane.items() if k not in ("stdin_text", "aux_path")}
+                           for lane in lanes]
 
         def run_lane(index):
             lane = lanes[index]
@@ -551,7 +570,7 @@ class WorkspaceExecutorMixin:
         active["turn_isolation_guard"] = turn_guard
         self.save()
         lane_public_by_index, expansions_by_index = self._executor_run_collect_and_run(
-            checkpoint, active, lanes, intents, prepared, max_workers, run_lane)
+            checkpoint, active, lanes, intents, prepared, max_workers, run_lane, fresh_indices=fresh_indices)
 
         lane_out = [lane_public_by_index[i] for i in sorted(lane_public_by_index)]
         expansions = []
@@ -563,7 +582,8 @@ class WorkspaceExecutorMixin:
                 failures.append(f"{lane_public['repo']}: {lane_public['executor_failure']}")
         return lane_out, expansions, failures, turn_guard
 
-    def _executor_run_collect_and_run(self, checkpoint, active, lanes, intents, prepared, max_workers, run_lane):
+    def _executor_run_collect_and_run(self, checkpoint, active, lanes, intents, prepared, max_workers, run_lane,
+                                      fresh_indices=frozenset()):
         lane_public_by_index = {}
         expansions_by_index = {}
         for index, lane in enumerate(lanes):
@@ -597,7 +617,7 @@ class WorkspaceExecutorMixin:
         for index, lane in enumerate(lanes):
             if index in lane_public_by_index:
                 continue
-            if prepared:
+            if prepared and index not in fresh_indices:
                 intent = intents[index]
                 retryable = intent.get("status") == "reconciled" \
                     and (intent.get("reconciliation") or {}).get("decision") == "allow_retry"

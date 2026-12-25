@@ -133,6 +133,12 @@ class SingleRunMixin:
             return 5
         self.verify_interrupted_read_only()
         self._recover_interrupted_executor()
+        if self.policy("read_only_auto_repeat"):
+            open_exec = [i for i in self.state.get("intents", []) if i.get("kind") == "executor"
+                         and i.get("status") in ("intended", "started", "reconciliation_required")
+                         and not self.retry_allowed(i["directory"])]
+            if open_exec:
+                self.stop_for_interrupted_executor(open_exec[0]["directory"])
         if self.state.get("status") != "awaiting_owner" and self.state.get("phase") != "awaiting_owner":
             self.state["status"] = "running"
         self.save()
@@ -154,18 +160,32 @@ class SingleRunMixin:
                 if launch_state == "started\n":
                     self.state["executor_started"] = True
                 elif not self.state["executor_started"]:
+                    if self.policy("read_only_auto_repeat"):
+                        self.stop_for_interrupted_executor(self.state["active_attempt"]["executor_log"])
                     raise _m_errors.DeliveryError("first executor spawn was interrupted before acknowledgement; "
                                         "owner reconciliation is required before choosing a new or resumed session")
             active = self.state["active_attempt"]
             directory = os.path.join(self.state_dir, active["executor_log"])
             process_path = os.path.join(directory, "process.json")
+            intent = self.intent_for(directory)
+            owner_recorded_failure = intent is not None \
+                and (intent.get("reconciliation") or {}).get("decision") == "record_failure" \
+                and self.policy("read_only_auto_repeat")
+            if owner_recorded_failure:
+                self.state["active_attempt"] = None
+                if not self.state["executor_session_id"]:
+                    self.state["executor_started"] = False
+                self.event("executor_recorded_failure_fresh_attempt_authorized", intent_id=intent["intent_id"])
+                self.save()
+                return
             if os.path.isfile(process_path):
                 self.complete_executor_turn(checkpoint=self.state["checkpoints"][-1], directory=directory,
                                             result=_m_files.load_json(process_path))
                 self.event("executor_completion_recovered_without_repeating_stage")
             else:
-                intent = self.intent_for(directory)
                 if intent is not None and intent.get("status") in ("intended", "started", "reconciliation_required"):
+                    if self.policy("read_only_auto_repeat"):
+                        self.stop_for_interrupted_executor(directory)
                     raise _m_errors.DeliveryError(f"executor intent {intent['intent_id']} has an unknown outcome; "
                                         "owner reconciliation is required before any further call")
                 for name in ("last-message.fifo", "last-message.txt"):
@@ -185,6 +205,8 @@ class SingleRunMixin:
                                 self.state["executor_session_id"] = thread_id
                     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, AttributeError):
                         pass
+                if not self.state["executor_session_id"] and self.policy("read_only_auto_repeat"):
+                    self.state["executor_started"] = False
                 active["executor_failure"] = \
                     "previous executor turn was interrupted; evidence covers the actual partial workspace"
                 active["required_change_results"] = _m_verdicts.evaluate_required_changes(
@@ -289,9 +311,11 @@ class SingleRunMixin:
                 "Return ONE JSON object with decision 'approve' (empty findings; remarks in notes) or "
                 "'reject' (non-empty blocking findings), and notes as an array of strings."]
             self.state["matrix_architect_last"] = {"decision": "invalid", "error": arch_err}
+            self.mark_last_read_only_protocol_rejected()
         if arch_err is not None:
             self._single_matrix_gate_stop("architect_protocol", arch_err)
             return 5
+        self.mark_last_read_only_intent_consumed()
         self.state["matrix_architect_protocol_attempts"] = 0
         self.state["matrix_architect_last"] = arch_cand
         if arch_cand.get("decision") == "reject":
@@ -506,84 +530,83 @@ class SingleRunMixin:
         return os.path.join(directory, identity + ".lock")
 
     def run(self):
-        with _m_files.FileLock(self.shared_lock_path()) as repository_lock:
-            self.repository_lock = repository_lock
-            with _m_files.FileLock(os.path.join(self.state_dir, "run.lock")) as run_lock:
-                self.run_lock = run_lock
+        lock_paths = [self.shared_lock_path(), os.path.join(self.state_dir, "run.lock")]
+        with _m_files.BoundedFileLocks(lock_paths, wait_seconds=_m_runtime.CRASH_LOCK_WAIT_SECONDS) as locks:
+            self.repository_lock, self.run_lock = locks[0], locks[1]
+            try:
+                saved_state_file = os.path.join(self.state_dir, "state.json")
+                if os.path.isfile(saved_state_file):
+                    dh = _m_adapters_common.default_cli_home_problems(self.contract)
+                    if dh:
+                        self.state = _m_files.load_json(saved_state_file)
+                        self.baseline = _m_files.load_json(self.baseline_path) if os.path.isfile(self.baseline_path) else {}
+                        if self.state.get("status") not in ("completed", "failed"):
+                            self.state.update({
+                                "status": "awaiting_owner", "phase": "awaiting_owner",
+                                "pending_owner_action": {
+                                    "kind": "default_cli_home_refused", "problems": dh,
+                                    "detail": ("Saved run points at the CLI's everyday default home. Refused before "
+                                               "any home write; home was not modified. Start a new run with separate "
+                                               "isolated homes or restore contract with non-default homes.")},
+                            })
+                            self.save()
+                        raise _m_errors.ScopeOwnerStop("saved run refused default CLI home; home left unmodified")
+                self.initialize()
+                self._start_active_clock()
                 try:
-                    saved_state_file = os.path.join(self.state_dir, "state.json")
-                    if os.path.isfile(saved_state_file):
-                        dh = _m_adapters_common.default_cli_home_problems(self.contract)
-                        if dh:
-                            self.state = _m_files.load_json(saved_state_file)
-                            self.baseline = _m_files.load_json(self.baseline_path) if os.path.isfile(self.baseline_path) else {}
-                            if self.state.get("status") not in ("completed", "failed"):
-                                self.state.update({
-                                    "status": "awaiting_owner", "phase": "awaiting_owner",
-                                    "pending_owner_action": {
-                                        "kind": "default_cli_home_refused", "problems": dh,
-                                        "detail": ("Saved run points at the CLI's everyday default home. Refused before "
-                                                   "any home write; home was not modified. Start a new run with separate "
-                                                   "isolated homes or restore contract with non-default homes.")},
-                                })
-                                self.save()
-                            raise _m_errors.ScopeOwnerStop("saved run refused default CLI home; home left unmodified")
-                    self.initialize()
-                    self._start_active_clock()
+                    return self.run_state_machine()
+                finally:
+                    self._pause_active_clock()
+                    if self.state is not None and self.policy("active_wall_clock"):
+                        self.save()
+            except KeyboardInterrupt:
+                error = _m_errors.Interrupted("interrupted while the launcher was active")
+                if self.state is not None:
+                    if self.state.get("phase") == "completed" or self.state.get("status") == "completed":
+                        self.state.update({"phase": "completed", "status": "completed"})
+                    elif self.state.get("phase") == "awaiting_owner" or self.state.get("status") == "awaiting_owner":
+                        self.state.update({"phase": "awaiting_owner", "status": "awaiting_owner"})
+                    else:
+                        self.state["status"] = "interrupted"
+                    self.event("interrupted", reason=str(error))
+                    self.save()
+                raise error
+            except (_m_errors.Interrupted, _m_errors.DeliveryError) as exc:
+                if isinstance(exc, _m_errors.Interrupted) and self.state is not None:
                     try:
-                        return self.run_state_machine()
-                    finally:
-                        self._pause_active_clock()
-                        if self.state is not None and self.policy("active_wall_clock"):
-                            self.save()
-                except KeyboardInterrupt:
-                    error = _m_errors.Interrupted("interrupted while the launcher was active")
-                    if self.state is not None:
-                        if self.state.get("phase") == "completed" or self.state.get("status") == "completed":
-                            self.state.update({"phase": "completed", "status": "completed"})
-                        elif self.state.get("phase") == "awaiting_owner" or self.state.get("status") == "awaiting_owner":
-                            self.state.update({"phase": "awaiting_owner", "status": "awaiting_owner"})
-                        else:
-                            self.state["status"] = "interrupted"
-                        self.event("interrupted", reason=str(error))
-                        self.save()
-                    raise error
-                except (_m_errors.Interrupted, _m_errors.DeliveryError) as exc:
-                    if isinstance(exc, _m_errors.Interrupted) and self.state is not None:
-                        try:
-                            self.verify_interrupted_read_only()
-                        except _m_errors.DeliveryError as violation:
-                            self.state["status"] = "failed"
-                            self.event("failed", reason=str(violation))
-                            self.save()
-                            raise violation
-                    if self.state is not None and self.state["status"] != "completed":
-                        if isinstance(exc, _m_errors.ControllerDecisionError):
-                            self.state["status"] = "needs_input"
-                            self.state["pending_owner_action"] = {
-                                "kind": "invalid_controller_decision", "intent_id": exc.intent_id,
-                                "diagnostic": exc.reason}
-                            self.event("invalid_controller_decision", intent_id=exc.intent_id,
-                                       diagnostic=exc.reason)
-                        elif isinstance(exc, _m_errors.BudgetExhausted):
-                            self.state["status"] = "blocked_budget"
-                            self.state["pending_owner_action"] = {
-                                "kind": "budget_amendment", "budget": exc.budget_key,
-                                "used": exc.used, "required": exc.required}
-                        elif isinstance(exc, _m_errors.ScopeOwnerStop):
-                            self.save()
-                            raise
-                        else:
-                            self.state["status"] = "interrupted" if isinstance(exc, _m_errors.Interrupted) else "failed"
-                        self.event("interrupted" if isinstance(exc, _m_errors.Interrupted) else "failed", reason=str(exc))
-                        self.save()
-                    raise
-                except (OSError, subprocess.CalledProcessError) as exc:
-                    if self.state is not None:
+                        self.verify_interrupted_read_only(end_turn=False)
+                    except _m_errors.DeliveryError as violation:
                         self.state["status"] = "failed"
-                        try:
-                            self.event("failed", reason=str(exc))
-                            self.save()
-                        except OSError:
-                            pass
-                    raise _m_errors.DeliveryError(f"local file or process operation failed: {exc}") from exc
+                        self.event("failed", reason=str(violation))
+                        self.save()
+                        raise violation
+                if self.state is not None and self.state["status"] != "completed":
+                    if isinstance(exc, _m_errors.ControllerDecisionError):
+                        self.state["status"] = "needs_input"
+                        self.state["pending_owner_action"] = {
+                            "kind": "invalid_controller_decision", "intent_id": exc.intent_id,
+                            "diagnostic": exc.reason}
+                        self.event("invalid_controller_decision", intent_id=exc.intent_id,
+                                   diagnostic=exc.reason)
+                    elif isinstance(exc, _m_errors.BudgetExhausted):
+                        self.state["status"] = "blocked_budget"
+                        self.state["pending_owner_action"] = {
+                            "kind": "budget_amendment", "budget": exc.budget_key,
+                            "used": exc.used, "required": exc.required}
+                    elif isinstance(exc, _m_errors.ScopeOwnerStop):
+                        self.save()
+                        raise
+                    else:
+                        self.state["status"] = "interrupted" if isinstance(exc, _m_errors.Interrupted) else "failed"
+                    self.event("interrupted" if isinstance(exc, _m_errors.Interrupted) else "failed", reason=str(exc))
+                    self.save()
+                raise
+            except (OSError, subprocess.CalledProcessError) as exc:
+                if self.state is not None:
+                    self.state["status"] = "failed"
+                    try:
+                        self.event("failed", reason=str(exc))
+                        self.save()
+                    except OSError:
+                        pass
+                raise _m_errors.DeliveryError(f"local file or process operation failed: {exc}") from exc
