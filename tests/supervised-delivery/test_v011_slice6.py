@@ -9,8 +9,8 @@ import sys
 import unittest
 
 from test_supervised_delivery import delivery, Fixture
-import sd_delta_lock
-import sd_disputes
+from sd_engine import delta_lock as sd_delta_lock
+from sd_engine import disputes as sd_disputes
 
 
 class DeltaAndLockUnitTests(unittest.TestCase):

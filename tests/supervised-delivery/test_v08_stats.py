@@ -82,7 +82,7 @@ class ReviewerStatsUnitTest(unittest.TestCase):
              "verdict_error": None},
         ], include_summary=False)
 
-        with unittest.mock.patch.object(delivery, "load_json",
+        with unittest.mock.patch("sd_engine.files.load_json",
                                         side_effect=AssertionError("session_summary must not read files")):
             summary = delivery.session_summary(self.state, task="T", contract=self.contract)
         self.assertEqual(summary["task_size"], "L")

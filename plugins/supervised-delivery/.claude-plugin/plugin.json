@@ -1,7 +1,7 @@
 {
   "name": "supervised-delivery",
   "displayName": "Supervised delivery",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "icon": "./assets/icon.png",
   "description": "Evidence-based delivery with a read-only controller, a resumable executor (up to three parallel lanes), mandatory diff verification, a mandatory multi-reviewer panel and recoverable checkpoints across Kimi, Codex and Pi adapters.",
   "author": {

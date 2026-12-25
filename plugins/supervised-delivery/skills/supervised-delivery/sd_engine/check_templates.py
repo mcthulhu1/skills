@@ -6,15 +6,33 @@ import json
 import os
 import re
 
+from sd_engine.errors import ProfileError as ProfileError
+
+
 FORBIDDEN_ARGV_TOKENS = {"publish", "deploy", "push", "install", "installDist", "release", "upload", "uploadArchives"}
+
+
 FORBIDDEN_LOWER = {t.lower() for t in FORBIDDEN_ARGV_TOKENS}
+
+
 FORBIDDEN_SEGMENT_PREFIXES = ("publish", "upload", "deploy")
+
+
 SHELL_EXECUTABLES = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish",
                      "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+
+
 SHELL_INLINE_FLAGS = {"-c", "-lc", "-ic", "-command", "--command", "-encodedcommand", "/c", "/k"}
+
+
 MODULE_PARAM_RE = re.compile(r"^:?[A-Za-z0-9_][A-Za-z0-9_:-]{0,80}$")
+
+
 GRADLE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
 TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
 
 TEMPLATE_ALLOWED_KEYS = {"argv", "module_argv", "cwd", "env", "timeout_seconds", "max_calls", "build_files",
                          "external_call"}
@@ -78,7 +96,6 @@ def forbidden_argv(argv):
 
 
 def validate_check_template_spec(spec, label="check_template"):
-    from sd_operator_profile import ProfileError
     if not isinstance(spec, dict) or set(spec) - TEMPLATE_ALLOWED_KEYS:
         raise ProfileError(f"{label} keys must be within {sorted(TEMPLATE_ALLOWED_KEYS)}")
     for field in ("argv", "module_argv"):
@@ -133,6 +150,8 @@ def _npm_has_test_script(repo_abs):
 
 
 PYTEST_REF_RE = re.compile(r"(?<![A-Za-z0-9_])pytest(?![A-Za-z0-9_])", re.I)
+
+
 REQUIREMENT_PYTEST_RE = re.compile(r"(?mi)^\s*pytest(?:[<>=!~\[\s#]|$)")
 
 
@@ -393,3 +412,9 @@ def render_template_check(repo_rel, name, spec, params, repo_abs):
     if spec.get("env"):
         check["env"] = copy.deepcopy(spec["env"])
     return check
+
+
+WORKSPACE_CHECK_REPO_VALUES = (None, "", "<workspace>", ".")
+
+
+CHECK_PARAM_FORBIDDEN_KEYS = {"command", "argv", "cmd", "script", "exec", "shell"}

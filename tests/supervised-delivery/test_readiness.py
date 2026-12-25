@@ -15,6 +15,7 @@ import unittest
 import unittest.mock
 
 from test_supervised_delivery import FAKE, LAUNCHER, PLUGIN, ROOT, Fixture, delivery
+from sd_engine import runtime as sd_runtime
 
 
 class ReadinessFixtureTest(unittest.TestCase):
@@ -103,7 +104,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=interrupt):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=interrupt):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         return self.convert_saved_run_to_v1()
@@ -120,7 +121,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=interrupt):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=interrupt):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         return self.convert_saved_run_to_v1()
@@ -218,7 +219,7 @@ class ReadinessFixtureTest(unittest.TestCase):
             return real_write(path, text)
 
         with unittest.mock.patch.dict(os.environ, self.fixture.environment()), \
-                unittest.mock.patch.object(delivery, "atomic_write", side_effect=interrupt):
+                unittest.mock.patch("sd_engine.files.atomic_write", side_effect=interrupt):
             with self.assertRaises(OSError):
                 self.amend()
         self.assertEqual(self.fixture.saved()["status"], "ready")
@@ -355,7 +356,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         environment = {"SUPERVISED_DELIVERY_OFFLINE_FAKE": "1"}
         with unittest.mock.patch.dict(os.environ, environment):
             os.environ.pop("XDG_STATE_HOME", None)
-            with unittest.mock.patch.object(delivery, "usage_profile_path",
+            with unittest.mock.patch("sd_engine.usage.usage_profile_path",
                                             side_effect=AssertionError("production profile must not be touched")):
                 delivery.record_usage_profile("offline-only", intent)
                 self.assertEqual(delivery.load_usage_profiles(), {"version": 1, "roles": {}})
@@ -778,7 +779,7 @@ class ReadinessFixtureTest(unittest.TestCase):
 
     def test_complete_offline_smoke_with_rejection_reconciliation_and_status_handoff(self):
         self.fixture.write_contract()
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=AssertionError("dry-run spawned a process")):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=AssertionError("dry-run spawned a process")):
             plan = delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
         self.assertTrue(plan["valid"])
         self.assertEqual((plan["spawned_roles"], plan["spawned_checks"]), (0, 0))
@@ -804,7 +805,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                     raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_second_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_second_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process()
         self.assertEqual(marker.read_text(), "x\nx\n")
@@ -845,7 +846,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         intent_id = self.fixture.saved()["intents"][-1]["intent_id"]
@@ -876,7 +877,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         intent_id = self.fixture.saved()["intents"][-1]["intent_id"]
@@ -907,7 +908,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=before_executor):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=before_executor):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         intent_id = self.fixture.saved()["intents"][-1]["intent_id"]
@@ -921,8 +922,7 @@ class ReadinessFixtureTest(unittest.TestCase):
             return real_event(instance, kind, **details)
 
         with unittest.mock.patch.object(delivery.Delivery, "event", side_effect=interrupt_event, autospec=True):
-            with self.assertRaises(KeyboardInterrupt), unittest.mock.patch.object(
-                    delivery, "run_process", side_effect=AssertionError("reconciliation spawned a process")):
+            with self.assertRaises(KeyboardInterrupt), unittest.mock.patch("sd_engine.process.run_process", side_effect=AssertionError("reconciliation spawned a process")):
                 self.fixture.reconcile(intent_id, "not_started", "allow_retry")
         self.assertTrue(interrupted[0])
         repeated = self.fixture.reconcile(intent_id, "not_started", "allow_retry")
@@ -942,7 +942,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise AssertionError("dry-run spawned a role or check")
             return real_popen(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=AssertionError("dry-run run_process")), \
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=AssertionError("dry-run run_process")), \
                 unittest.mock.patch.object(delivery.subprocess, "Popen", side_effect=guarded_popen):
             result = delivery.validate_dry_run(str(self.fixture.contract_path), str(self.fixture.state))
         self.assertTrue(result["valid"])
@@ -985,15 +985,15 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertFalse((self.fixture.repository / "result.txt").exists())
 
     def test_initialization_deadline_stops_before_roles_or_original_writes(self):
-        self.addCleanup(setattr, delivery, "WALL_DEADLINE", delivery.WALL_DEADLINE)
+        self.addCleanup(setattr, sd_runtime, "WALL_DEADLINE", sd_runtime.WALL_DEADLINE)
         real_copy = delivery.copy_repository_tree
 
         def expire_after_copy(*args, **kwargs):
             result = real_copy(*args, **kwargs)
-            delivery.WALL_DEADLINE = time.monotonic() - 1
+            sd_runtime.WALL_DEADLINE = time.monotonic() - 1
             return result
 
-        with unittest.mock.patch.object(delivery, "copy_repository_tree", side_effect=expire_after_copy):
+        with unittest.mock.patch("sd_engine.snapshots.copy_repository_tree", side_effect=expire_after_copy):
             with self.assertRaisesRegex(delivery.DeliveryError, "wall-clock budget"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.calls("controller"), [])
@@ -1077,7 +1077,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_completion):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_completion):
             with self.assertRaises(KeyboardInterrupt):
                 self.migrate()
         self.assertTrue(interrupted[0])
@@ -1143,7 +1143,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=interrupt):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=interrupt):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         other = delivery.Delivery(str(self.fixture.contract_path), str(self.fixture.directory / "other-state"))
@@ -1180,7 +1180,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                             stream.write("changed\n")
                     return result
 
-                with unittest.mock.patch.object(delivery, "run_process", side_effect=mutate_after_reviewer):
+                with unittest.mock.patch("sd_engine.process.run_process", side_effect=mutate_after_reviewer):
                     with self.assertRaisesRegex(delivery.DeliveryError, "changed .* secret-file metadata"):
                         fixture.run_in_process(FAKE_START_CORRECT="1")
                 self.assertNotEqual(fixture.saved()["phase"], "completed")
@@ -1202,7 +1202,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                         delivery.atomic_json(str(ledger), delivery.secret_metadata(str(root)))
                     return result
 
-                with unittest.mock.patch.object(delivery, "run_process", side_effect=mutate_secret_and_ledger):
+                with unittest.mock.patch("sd_engine.process.run_process", side_effect=mutate_secret_and_ledger):
                     with self.assertRaisesRegex(delivery.DeliveryError, "changed or removed .* secret metadata ledger"):
                         fixture.run_in_process(FAKE_START_CORRECT="1")
                 self.assertNotEqual(fixture.saved()["phase"], "completed")
@@ -1216,7 +1216,7 @@ class ReadinessFixtureTest(unittest.TestCase):
             delivery.atomic_json(os.path.join(state_dir, "baseline.json"), baseline)
             raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "preflight", side_effect=interrupt_before_original_ledger):
+        with unittest.mock.patch("sd_engine.gitrepo.preflight", side_effect=interrupt_before_original_ledger):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue((self.fixture.state / "baseline.json").is_file())
@@ -1306,7 +1306,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 "provider": spec.get("service_vendor", spec["provider"]), "cap": "1.00",
                 "currency": "USD", "confirmed_at": "2026-12-12T00:00:00Z"}
         contract["executor"]["provider_spend_limit"]["cap"] = "Infinity"
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             with self.assertRaisesRegex(delivery.ContractError, "provider_spend_limit.cap.*positive finite"):
                 delivery.validate_contract(contract)
 
@@ -1315,7 +1315,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         specs = [contract["controller"], contract["executor"]] + contract["reviewers"]
         for spec in specs:
             spec["access_mode"] = "subscription"
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             validated = delivery.validate_contract(contract, enforce_reviewer_floor=False)
         validated_specs = [validated["controller"], validated["executor"]] + validated["reviewers"]
         self.assertTrue(all(spec["access_mode"] == "subscription" for spec in validated_specs))
@@ -1328,7 +1328,7 @@ class ReadinessFixtureTest(unittest.TestCase):
         specs = [explicit["controller"], explicit["executor"]] + explicit["reviewers"]
         for spec in specs:
             spec["access_mode"] = "metered_api"
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             validated = delivery.validate_contract(explicit, enforce_reviewer_floor=False)
         self.assertTrue(all(spec["access_mode"] == "metered_api" for spec in
                             [validated["controller"], validated["executor"]] + validated["reviewers"]))
@@ -1338,7 +1338,7 @@ class ReadinessFixtureTest(unittest.TestCase):
             spec["provider_spend_limit"] = {
                 "provider": spec.get("service_vendor", spec["provider"]), "cap": "1.00",
                 "currency": "USD", "confirmed_at": "2026-12-15T00:00:00Z"}
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             validated = delivery.validate_contract(legacy, enforce_reviewer_floor=False)
         self.assertTrue(all(spec["access_mode"] == "metered_api" for spec in
                             [validated["controller"], validated["executor"]] + validated["reviewers"]))
@@ -1357,7 +1357,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                         "currency": "USD", "confirmed_at": "2026-12-15T00:00:00Z"}
             expected = "access_mode" if scenario != "subscription-attestation" else "not applicable"
             with self.subTest(scenario=scenario), \
-                    unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
                     self.assertRaisesRegex(delivery.ContractError, expected):
                 delivery.validate_contract(contract)
 
@@ -1401,7 +1401,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_initial_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_initial_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(interrupted[0])
@@ -1427,7 +1427,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_initial_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_initial_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(interrupted[0])
@@ -1457,7 +1457,7 @@ class ReadinessFixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_executor_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_executor_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(interrupted[0])
@@ -1545,8 +1545,8 @@ class ReadinessLogicTest(unittest.TestCase):
         self.addCleanup(fixture.close)
         fixture.write_contract()
         with unittest.mock.patch.dict(os.environ, {"SUPERVISED_DELIVERY_OFFLINE_FAKE": "1"}), \
-                unittest.mock.patch.object(delivery, "local_process", side_effect=subprocess.TimeoutExpired("git", 30)), \
-                unittest.mock.patch.object(delivery, "run_process", side_effect=AssertionError("role spawned")):
+                unittest.mock.patch("sd_engine.process.local_process", side_effect=subprocess.TimeoutExpired("git", 30)), \
+                unittest.mock.patch("sd_engine.process.run_process", side_effect=AssertionError("role spawned")):
             with self.assertRaises(subprocess.TimeoutExpired):
                 delivery.validate_dry_run(str(fixture.contract_path), str(fixture.state))
         self.assertFalse(fixture.state.exists())
@@ -1576,9 +1576,9 @@ class ReadinessLogicTest(unittest.TestCase):
                 text = initial if command[1:] == ["exec", "--help"] else resumed
                 return subprocess.CompletedProcess(command, 0, text.encode(), b"")
 
-            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
-                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/codex"), \
-                    unittest.mock.patch.object(delivery, "local_process", side_effect=local):
+            with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch("sd_engine.process.executable_path", return_value="/fixture/codex"), \
+                    unittest.mock.patch("sd_engine.process.local_process", side_effect=local):
                 result = delivery.validate_cli({"command": ["codex", "exec"], "home": str(home)}, "executor")
             self.assertIn(["/fixture/codex", "exec", "--help"], calls)
             self.assertIn(["/fixture/codex", "exec", "resume", "--help"], calls)
@@ -1590,9 +1590,9 @@ class ReadinessLogicTest(unittest.TestCase):
                     completed.stdout = completed.stdout.replace(b" --json", b"")
                 return completed
 
-            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
-                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/codex"), \
-                    unittest.mock.patch.object(delivery, "local_process", side_effect=missing_resume_json):
+            with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch("sd_engine.process.executable_path", return_value="/fixture/codex"), \
+                    unittest.mock.patch("sd_engine.process.local_process", side_effect=missing_resume_json):
                 with self.assertRaisesRegex(delivery.ContractError, "resume lacks required capabilities: --json"):
                     delivery.validate_cli({"command": ["codex", "exec"], "home": str(home)}, "executor")
 
@@ -1616,9 +1616,9 @@ class ReadinessLogicTest(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, text.encode(), b"")
 
             spec = {"command": ["codex", "exec"], "home": str(home), "review_mode": "one_shot"}
-            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
-                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/codex"), \
-                    unittest.mock.patch.object(delivery, "local_process", side_effect=local):
+            with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch("sd_engine.process.executable_path", return_value="/fixture/codex"), \
+                    unittest.mock.patch("sd_engine.process.local_process", side_effect=local):
                 result = delivery.validate_cli(spec, "reviewer")
             self.assertIn(["/fixture/codex", "features", "list"], calls)
             self.assertIn("--output-schema", result["capabilities"])
@@ -1630,9 +1630,9 @@ class ReadinessLogicTest(unittest.TestCase):
                     completed.stdout = b"shell_tool stable false\n"
                 return completed
 
-            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
-                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/codex"), \
-                    unittest.mock.patch.object(delivery, "local_process", side_effect=missing_feature):
+            with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch("sd_engine.process.executable_path", return_value="/fixture/codex"), \
+                    unittest.mock.patch("sd_engine.process.local_process", side_effect=missing_feature):
                 with self.assertRaisesRegex(delivery.ContractError, "requires stable enabled shell_tool"):
                     delivery.validate_cli(spec, "reviewer")
 
@@ -1647,9 +1647,9 @@ class ReadinessLogicTest(unittest.TestCase):
             return subprocess.CompletedProcess(
                 command, 0, b"--prompt --session --agent-file stream-json\n", b"")
 
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
-                unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/kimi"), \
-                unittest.mock.patch.object(delivery, "local_process", side_effect=local):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
+                unittest.mock.patch("sd_engine.process.executable_path", return_value="/fixture/kimi"), \
+                unittest.mock.patch("sd_engine.process.local_process", side_effect=local):
             result = delivery.validate_cli(spec, "controller")
             self.assertEqual(result["version"], "kimi fixture")
 
@@ -1658,9 +1658,9 @@ class ReadinessLogicTest(unittest.TestCase):
         for replacement in replacements:
             config.write_text(original.replace("max_context_size = 1048576\n", replacement, 1))
             with self.subTest(replacement=replacement), \
-                    unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
-                    unittest.mock.patch.object(delivery, "executable_path", return_value="/fixture/kimi"), \
-                    unittest.mock.patch.object(delivery, "local_process", side_effect=local), \
+                    unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
+                    unittest.mock.patch("sd_engine.process.executable_path", return_value="/fixture/kimi"), \
+                    unittest.mock.patch("sd_engine.process.local_process", side_effect=local), \
                     self.assertRaisesRegex(delivery.DeliveryError, "positive max_context_size"):
                 delivery.validate_cli(spec, "controller")
         config.write_text(original)
@@ -1730,7 +1730,7 @@ class ReadinessLogicTest(unittest.TestCase):
         self.addCleanup(self.fixture.close)
         spec = copy.deepcopy(self.fixture.contract["controller"])
         spec["command"] = ["kimi"]
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False), \
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False), \
                 self.assertRaisesRegex(delivery.ContractError, "wire provider alone is not vendor evidence"):
             delivery.validate_role(spec, "controller")
         codex = copy.deepcopy(self.fixture.contract["executor"])

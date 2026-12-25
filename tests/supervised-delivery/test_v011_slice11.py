@@ -15,8 +15,8 @@ from test_supervised_delivery import delivery, Fixture, FAKE, LAUNCHER
 from test_v010_discovery_scope import make_git_repo, run_git
 from v011_common import WsV011Case, matrix_row
 
-import sd_publication_boundary
-import sd_operator_profile
+from sd_engine import publication_boundary as sd_publication_boundary
+from sd_engine import operator_profile as sd_operator_profile
 
 
 def write_profile(path, doc):

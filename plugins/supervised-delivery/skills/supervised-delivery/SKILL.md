@@ -6,7 +6,7 @@ description: >-
   publication gates and accepted-only handover. Use for supervised implementation, multi-repo delivery or run
   recovery. Exact authorization is required for every external action.
 metadata:
-  version: "0.11.0"
+  version: "0.11.1"
 ---
 
 # Supervised delivery

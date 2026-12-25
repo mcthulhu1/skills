@@ -328,7 +328,7 @@ class LessonsAndMetricsV2Test(unittest.TestCase):
         self.assertEqual(legacy["source_run_ids"], ["legacy-run", "run-B"])
         self.assertEqual(legacy["confirmations"], 2)
 
-        with unittest.mock.patch.object(delivery, "LESSONS_LIMIT", 3):
+        with unittest.mock.patch("sd_engine.runtime.LESSONS_LIMIT", 3):
             delivery.add_lessons(["high confirmation anchor"], source_run_id="h0")
             for run in ("h1", "h2"):
                 delivery.add_lessons(["high confirmation anchor"], source_run_id=run)
@@ -439,8 +439,8 @@ class LessonsAndMetricsV2Test(unittest.TestCase):
             with delivery.FileLock(instance2.shared_lock_path()) as repo_lock:
                 instance2.repository_lock = repo_lock
                 instance2.state["current_evidence"] = "checkpoints/0001/attempt-01/evidence-01.json"
-                with unittest.mock.patch.object(delivery, "render", side_effect=spy_render), \
-                        unittest.mock.patch.object(delivery, "run_process",
+                with unittest.mock.patch("sd_engine.verdicts.render", side_effect=spy_render), \
+                        unittest.mock.patch("sd_engine.process.run_process",
                                                   side_effect=RuntimeError("stop after render")):
                     with self.assertRaises(RuntimeError):
                         instance2.controller_turn("evaluate", evidence={"x": 1},

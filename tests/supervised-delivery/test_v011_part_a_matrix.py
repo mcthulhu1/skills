@@ -100,7 +100,7 @@ class ProcessTraceBoundaryTests(unittest.TestCase):
                 return real_open(file, *args, **kwargs)
 
             with unittest.mock.patch("builtins.open", side_effect=failing_open):
-                with unittest.mock.patch.object(delivery, "local_process") as lp:
+                with unittest.mock.patch("sd_engine.process.local_process") as lp:
                     lp.return_value = type("P", (), {"returncode": 1, "stdout": b""})()
                     out = inst._process_trace_violations()
             self.assertTrue(out, "unreadable file must be reported as a violation, never []")

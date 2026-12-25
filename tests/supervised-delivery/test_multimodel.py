@@ -131,7 +131,7 @@ class MultiModelFixtureTest(unittest.TestCase):
         return spec
 
     def test_validate_role_pi_muse_executor_and_reviewer_accepted(self):
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             executor = self.base_role_spec(command=["pi-muse"], cli="pi", model="muse-ember-1.1",
                                            provider="opencode-go", effort="max")
             delivery.validate_role(executor, "executor")
@@ -148,7 +148,7 @@ class MultiModelFixtureTest(unittest.TestCase):
             ("pi executor ultra", self.base_role_spec(command=["pi-muse"], cli="pi", effort="ultra"), "executor", False),
             ("codex executor minimal", self.base_role_spec(command=["codex", "exec"], cli="codex", effort="minimal"), "executor", False),
         ]
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             for name, spec, label, is_reviewer in cases:
                 with self.subTest(name=name):
                     with self.assertRaisesRegex(delivery.ContractError, "effort must be"):
@@ -163,7 +163,7 @@ class MultiModelFixtureTest(unittest.TestCase):
         kimi_reviewer = self.base_role_spec(command=["kimi"], cli="kimi", model="k3.2-flash",
                                             provider="openai", effort="max", review_mode="one_shot",
                                             requirements="review it")
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             with self.assertRaises(delivery.ContractError):
                 delivery.validate_role(pi_spec, "executor")
             with self.assertRaisesRegex(delivery.ContractError, "one_shot"):
@@ -175,7 +175,7 @@ class MultiModelFixtureTest(unittest.TestCase):
         invalid = [(["pi-muse", "--model", "x"], "executor", "pi"),
                    (["pi", "--no-mcp"], "executor", "pi"),
                    (["claude"], "executor", None)]
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             for command, label, cli in valid:
                 with self.subTest(command=command):
                     delivery.validate_command(command, label, cli=cli)
@@ -255,7 +255,7 @@ class MultiModelFixtureTest(unittest.TestCase):
                 "".join(json.dumps(e) + "\n" for e in entries))
             spec = {"command": ["pi-muse"], "model": "muse-ember-1.1",
                     "provider": "opencode-go", "effort": "max"}
-            with unittest.mock.patch.object(delivery, "WALL_DEADLINE", None):
+            with unittest.mock.patch("sd_engine.runtime.WALL_DEADLINE", None):
                 identity = delivery.verify_pi_session(sid, spec, str(session_dir), str(workspace))
                 self.assertEqual(identity["status"], "verified")
                 self.assertEqual((identity["session_id"], identity["thread_id"]), (sid, sid))
@@ -282,7 +282,7 @@ class MultiModelFixtureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home = pathlib.Path(directory)
             (home / "config.toml").write_text('[thinking]\neffort = "high"\n\n[other]\nvalue = 1\n')
-            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+            with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
                 delivery.ensure_kimi_thinking_effort(str(home), "max")
             text = (home / "config.toml").read_text()
             self.assertIn('effort = "max"', text)
@@ -290,7 +290,7 @@ class MultiModelFixtureTest(unittest.TestCase):
             self.assertIn("[other]", text)
 
             (home / "config.toml").write_text('[models]\nvalue = 2\n')
-            with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+            with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
                 delivery.ensure_kimi_thinking_effort(str(home), "high")
             text = (home / "config.toml").read_text()
             self.assertIn("[thinking]", text)

@@ -5,14 +5,29 @@ import os
 import re
 import subprocess
 
+
 PUBLIC_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
+
+
 PUBLIC_HOST_RE = re.compile(
     r"(?:^|@|[/.])(github\.com|gitlab\.com|bitbucket\.org)(?::|/|$)", re.I)
+
+
 SKILL_NAME_MARKER = "supervised-delivery"
+
+
 RUN_ID_FULL_RE = re.compile(r"^\d{8}T\d{6}-[0-9a-f]{6,}$")
+
+
 TRACKING_ID_FULL_RE = re.compile(r"^[^\s:]+:a\d+:.+$")
+
+
 LANE_ROW_FULL_RE = re.compile(r"^lane-\d+-.+$")
+
+
 TRACKING_INLINE_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9_.-]+:a\d+:[A-Za-z0-9_.-]+")
+
+
 LANE_ROW_INLINE_RE = re.compile(r"(?<![A-Za-z0-9_])lane-\d+-[A-Za-z0-9_.-]+")
 
 

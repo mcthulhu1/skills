@@ -248,7 +248,7 @@ class SnapshotOSErrorTests(unittest.TestCase):
 
         lock.write_text("again", encoding="utf-8")
         ws.state["phase"] = "discover"
-        with unittest.mock.patch.object(delivery, "sha256_file", side_effect=FileNotFoundError("gone")):
+        with unittest.mock.patch("sd_engine.files.sha256_file", side_effect=FileNotFoundError("gone")):
             disc_snap = ws._discovery_guard_files()
             root_snap = ws._workspace_root_non_repo_files()
         self.assertNotIn(".idea/lock.tmp", disc_snap)

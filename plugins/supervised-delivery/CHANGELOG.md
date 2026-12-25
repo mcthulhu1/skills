@@ -2,6 +2,12 @@
 
 All notable changes to the `supervised-delivery` plugin. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/) and match `version` in `.claude-plugin/plugin.json`. Releases are tagged `supervised-delivery-vX.Y.Z`.
 
+## [0.11.1] - 2026-12-25
+
+### Changed
+
+- **Engine package split (`sd_engine/`, code moves only)**: the monolithic `supervised_delivery.py` (19,780 lines) was split without behavior, prompt, state, digest, exit-code or command changes into stdlib-only package `sd_engine/` (`errors`, `runtime`, `secret_guard`, `files`, `process`, `gitrepo`, `snapshots`, `adapters/{common,kimi,codex,pi,identity}`, `check_templates`, `operator_profile`, `sources`, `matrix`, `contract`, `scope`, `phase0/`, `verdicts`, `evidence`, `usage`, `history`, `single/` phase mixins, `workspace/` phase mixins, `commands/` owner commands and `cli.py`). Standalone `sd_*.py` modules moved into `sd_engine/` without the prefix (`delta_lock.py`, `disputes.py`, `document_checks.py`, `operator_profile.py`, `publication_boundary.py`, `spec_gaps.py`, `check_templates.py`; `ProfileError` lives in `sd_engine/errors.py` and is re-exported by `operator_profile`). `supervised_delivery.py` remains the entry-point path as a thin facade calling `sd_engine.cli.main` and re-exporting existing names; it works through symlinks and from any cwd. Cross-module calls use defining-module attributes so patching targets `sd_engine.<module>.<name>`; `WALL_DEADLINE` is owned solely by `sd_engine/runtime.py`. Module map added to `references/internals.md`.
+
 ## [0.11.0] - 2026-12-24
 
 ### Added

@@ -741,7 +741,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "rename_noreplace", side_effect=interrupt_second):
+        with unittest.mock.patch("sd_engine.files.rename_noreplace", side_effect=interrupt_second):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1", FAKE_TWO_FILES="1")
         state = self.fixture.saved()
@@ -769,7 +769,7 @@ class FixtureTest(unittest.TestCase):
                 (self.fixture.repository / source).write_text("owner concurrent write\n")
             return real_exchange(source, destination, *args)
 
-        with unittest.mock.patch.object(delivery, "rename_exchange", side_effect=owner_wins):
+        with unittest.mock.patch("sd_engine.files.rename_exchange", side_effect=owner_wins):
             with self.assertRaisesRegex(delivery.DeliveryError, "content was preserved"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual((self.fixture.repository / "result.txt").read_text(), "done\n")
@@ -833,7 +833,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_after_applied):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_after_applied):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.saved()["phase"], "applying")
@@ -858,7 +858,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_applied):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_applied):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(self.fixture.saved()["active_attempt"]["apply_backups"])
@@ -952,7 +952,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_exchange(source, destination, *args)
 
-        with unittest.mock.patch.object(delivery, "rename_exchange", side_effect=before_exchange):
+        with unittest.mock.patch("sd_engine.files.rename_exchange", side_effect=before_exchange):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(target.read_text(), "clean base\n")
@@ -1086,7 +1086,7 @@ class FixtureTest(unittest.TestCase):
                 target.write_text("owner edit during preflight\n")
             return result
 
-        with unittest.mock.patch.object(delivery, "git_status", side_effect=change_after_first_status):
+        with unittest.mock.patch("sd_engine.gitrepo.git_status", side_effect=change_after_first_status):
             with self.assertRaisesRegex(delivery.ContractError, "acquired pre-existing changes"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(target.read_text(), "owner edit during preflight\n")
@@ -1135,7 +1135,7 @@ class FixtureTest(unittest.TestCase):
                 target.write_text("second racing owner version\n")
             return result
 
-        with unittest.mock.patch.object(delivery, "rename_exchange", side_effect=preserve_both_versions):
+        with unittest.mock.patch("sd_engine.files.rename_exchange", side_effect=preserve_both_versions):
             with self.assertRaisesRegex(delivery.DeliveryError, "content was preserved"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(target.read_text(), "second racing owner version\n")
@@ -1217,7 +1217,7 @@ class FixtureTest(unittest.TestCase):
                 return True
             return real_parent_is_current(root, path, descriptor)
 
-        with unittest.mock.patch.object(delivery, "parent_is_current", side_effect=swap_parent):
+        with unittest.mock.patch("sd_engine.snapshots.parent_is_current", side_effect=swap_parent):
             with self.assertRaises(delivery.DeliveryError):
                 self.fixture.run_in_process(FAKE_NESTED="1")
         self.assertFalse((external / "result.txt").exists())
@@ -1240,7 +1240,7 @@ class FixtureTest(unittest.TestCase):
                 target.unlink()
             return record
 
-        with unittest.mock.patch.object(delivery, "path_record", side_effect=delete_after_prepare):
+        with unittest.mock.patch("sd_engine.snapshots.path_record", side_effect=delete_after_prepare):
             with self.assertRaisesRegex(delivery.DeliveryError, "accepted path changed"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(deleted[0])
@@ -1275,7 +1275,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.saved()["phase"], "evaluate")
@@ -1294,7 +1294,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_review):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_review):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.saved()["phase"], "review")
@@ -1377,7 +1377,7 @@ class FixtureTest(unittest.TestCase):
             os.unlink(source, dir_fd=args[0])
             return real_exchange(source, destination, *args)
 
-        with unittest.mock.patch.object(delivery, "rename_exchange", side_effect=delete_then_exchange):
+        with unittest.mock.patch("sd_engine.files.rename_exchange", side_effect=delete_then_exchange):
             with self.assertRaises(delivery.DeliveryError):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertFalse(target.exists())
@@ -1419,7 +1419,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_check):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_check):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.saved()["phase"], "checks")
@@ -1442,7 +1442,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_check_result):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_check_result):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         invocations = self.fixture.saved()["check_invocations"]
@@ -1462,7 +1462,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_plan_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_plan_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         state = self.fixture.saved()
@@ -1485,7 +1485,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_plan_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_plan_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("controller"))
@@ -1503,7 +1503,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=before_executor):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=before_executor):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertFalse(self.fixture.saved()["executor_started"])
@@ -1534,7 +1534,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_write(path, text)
 
-        with unittest.mock.patch.object(delivery, "atomic_write", side_effect=before_contract_copy):
+        with unittest.mock.patch("sd_engine.files.atomic_write", side_effect=before_contract_copy):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual((self.fixture.state / "contract.json").read_text(), '{"partial"')
@@ -1570,7 +1570,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_external_result):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_external_result):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1", FAKE_TWO_CHECKS="1")
         self.assertEqual(len(self.fixture.saved()["active_attempt"]["checks"]), 1)
@@ -1609,8 +1609,8 @@ class FixtureTest(unittest.TestCase):
                 os.replace(replacement, self.fixture.repository / "moved" / "result.txt")
             return real_rename(source, destination, *args)
 
-        with unittest.mock.patch.object(delivery, "parent_is_current", side_effect=swap_and_edit):
-            with unittest.mock.patch.object(delivery, "rename_noreplace", side_effect=replace_before_quarantine):
+        with unittest.mock.patch("sd_engine.snapshots.parent_is_current", side_effect=swap_and_edit):
+            with unittest.mock.patch("sd_engine.files.rename_noreplace", side_effect=replace_before_quarantine):
                 with self.assertRaises(delivery.DeliveryError):
                     self.fixture.run_in_process(FAKE_NESTED="1")
         self.assertFalse((self.fixture.repository / "moved" / "result.txt").exists())
@@ -1629,7 +1629,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_controller_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_controller_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("controller"))
@@ -1701,7 +1701,7 @@ class FixtureTest(unittest.TestCase):
                     raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=interrupt_second_executor):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=interrupt_second_executor):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process()
         self.assertTrue(self.fixture.saved()["executor_started"])
@@ -1725,7 +1725,7 @@ class FixtureTest(unittest.TestCase):
                                    check=True)
             return real_git_state(repository)
 
-        with unittest.mock.patch.object(delivery, "git_state", side_effect=switch_branch):
+        with unittest.mock.patch("sd_engine.gitrepo.git_state", side_effect=switch_branch):
             with self.assertRaisesRegex(delivery.DeliveryError, "Git state changed during apply"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.saved()["status"], "failed")
@@ -1744,7 +1744,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=interrupt_with_forbidden_write):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=interrupt_with_forbidden_write):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.saved()["check_invocations"], 0)
@@ -1763,7 +1763,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_run_process(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=interrupt_intent):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=interrupt_intent):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertFalse(self.fixture.saved()["executor_started"])
@@ -1791,7 +1791,7 @@ class FixtureTest(unittest.TestCase):
                 os.close(directory_fd)
             return real_exchange(source, destination, *args)
 
-        with unittest.mock.patch.object(delivery, "rename_exchange", side_effect=create_owner_directory):
+        with unittest.mock.patch("sd_engine.files.rename_exchange", side_effect=create_owner_directory):
             with self.assertRaises(delivery.DeliveryError):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(target.read_text(), "done\n")
@@ -1884,7 +1884,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_executor):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_executor):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1", FAKE_EXECUTOR_MODE="secret-message")
         self.assertEqual(self.fixture.saved()["phase"], "executor")
@@ -1902,7 +1902,7 @@ class FixtureTest(unittest.TestCase):
             if str(path).endswith("process.json") and "/executor-turn-" in str(path):
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=stop_after_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=stop_after_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         directory = next(self.fixture.state.glob("checkpoints/*/*/executor-turn-*"))
@@ -1925,7 +1925,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_review_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_review_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("reviewer"))
@@ -1994,7 +1994,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_review_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_review_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         (self.fixture.state / "workspace" / "result.txt").write_text("stale\n")
@@ -2045,7 +2045,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return result
 
-        with unittest.mock.patch.object(delivery, "rename_exchange", side_effect=interrupt_after_exchange):
+        with unittest.mock.patch("sd_engine.files.rename_exchange", side_effect=interrupt_after_exchange):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(interrupted[0])
@@ -2100,7 +2100,7 @@ class FixtureTest(unittest.TestCase):
                     stopped[0] = True
                     raise SystemExit(9)
 
-        with unittest.mock.patch.object(delivery, "atomic_write_noreplace", side_effect=stop_after_new_evidence):
+        with unittest.mock.patch("sd_engine.files.atomic_write_noreplace", side_effect=stop_after_new_evidence):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(stopped[0])
@@ -2206,7 +2206,7 @@ class FixtureTest(unittest.TestCase):
                 raise AssertionError(f"evidence was reloaded from {path}")
             return real_load_json(path)
 
-        with unittest.mock.patch.object(delivery, "load_json", side_effect=reject_evidence_reload):
+        with unittest.mock.patch("sd_engine.files.load_json", side_effect=reject_evidence_reload):
             self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
         self.assertEqual(self.decisions(), ["accepted"])
 
@@ -2297,7 +2297,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_rename(source, destination, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "rename_noreplace", side_effect=before_delete):
+        with unittest.mock.patch("sd_engine.files.rename_noreplace", side_effect=before_delete):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_EXECUTOR_MODE="delete-result", FAKE_DELETE_RESULT="1")
         self.assertEqual(target.read_text(), "clean base\n")
@@ -2325,7 +2325,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_rename(source, destination, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "rename_noreplace", side_effect=restore_and_interrupt):
+        with unittest.mock.patch("sd_engine.files.rename_noreplace", side_effect=restore_and_interrupt):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_EXECUTOR_MODE="delete-result", FAKE_DELETE_RESULT="1")
         self.assertEqual(target.read_text(), "clean base\n")
@@ -2355,7 +2355,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_rename(source, destination, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "rename_noreplace", side_effect=after_delete):
+        with unittest.mock.patch("sd_engine.files.rename_noreplace", side_effect=after_delete):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_EXECUTOR_MODE="delete-result", FAKE_DELETE_RESULT="1")
         self.assertEqual(target.read_text(), "clean base\n")
@@ -2407,7 +2407,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_controller_process):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_controller_process):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         (self.fixture.state / "workspace" / "result.txt").write_text("stale\n")
@@ -2489,7 +2489,7 @@ class FixtureTest(unittest.TestCase):
                 log.write_text("changed after the first review\n")
             return result
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=mutate_check_log):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=mutate_check_log):
             with self.assertRaisesRegex(delivery.DeliveryError, "process log changed"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(mutated[0])
@@ -2509,7 +2509,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=invalid_saved_verdict):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=invalid_saved_verdict):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
@@ -2530,7 +2530,7 @@ class FixtureTest(unittest.TestCase):
                     stopped[0] = True
                     raise SystemExit(9)
 
-        with unittest.mock.patch.object(delivery, "atomic_write_noreplace", side_effect=stop_after_new_evidence):
+        with unittest.mock.patch("sd_engine.files.atomic_write_noreplace", side_effect=stop_after_new_evidence):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         state = self.fixture.saved()
@@ -2592,7 +2592,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_plan):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_plan):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         decision_path = self.fixture.state / "turns" / "controller-0001" / "decision.json"
@@ -2613,7 +2613,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
 
         options = {"FAKE_START_CORRECT": "1", "FAKE_MUST_CHANGE_ONLY": "1"}
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=stop_after_initial_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=stop_after_initial_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(**options)
         directory = self.fixture.state / "turns" / "controller-0001"
@@ -2645,7 +2645,7 @@ class FixtureTest(unittest.TestCase):
                 (self.fixture.state / first["stdout"]).write_text("changed reviewer output\n")
             return result
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=mutate_first_review_log):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=mutate_first_review_log):
             with self.assertRaisesRegex(delivery.DeliveryError, "process log changed"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(mutated[0])
@@ -2683,7 +2683,7 @@ class FixtureTest(unittest.TestCase):
                 stopped[0] = True
                 raise SystemExit(9)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=stop_after_check):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=stop_after_check):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         state = self.fixture.saved()
@@ -2705,7 +2705,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         stdout = self.fixture.state / "turns" / "controller-0001" / "stdout.jsonl"
@@ -2732,7 +2732,7 @@ class FixtureTest(unittest.TestCase):
                 stopped[0] = True
                 raise SystemExit(9)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=stop_after_check):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=stop_after_check):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         process_path = next(self.fixture.state.glob("checkpoints/0001/attempt-01/checks/*/process.json"))
@@ -2754,7 +2754,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_executor):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_executor):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         stdout = next(self.fixture.state.glob("checkpoints/0001/attempt-01/executor-turn-*/stdout.json"))
@@ -2775,7 +2775,7 @@ class FixtureTest(unittest.TestCase):
                 raise SystemExit(9)
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=save_invalid_review):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=save_invalid_review):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("reviewer"))
@@ -2836,7 +2836,7 @@ class FixtureTest(unittest.TestCase):
                 stopped[0] = True
                 raise SystemExit(9)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=stop_after_generate):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=stop_after_generate):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1", FAKE_TWO_CHECKS="1")
         process_path = next(self.fixture.state.glob("checkpoints/0001/attempt-01/checks/generate-*/process.json"))
@@ -2862,7 +2862,7 @@ class FixtureTest(unittest.TestCase):
                 stopped[0] = True
                 raise SystemExit(9)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=stop_after_check):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=stop_after_check):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         process_path = next(self.fixture.state.glob("checkpoints/0001/attempt-01/checks/*/process.json"))
@@ -2935,7 +2935,7 @@ class FixtureTest(unittest.TestCase):
                 log.write_text("changed during checks\n")
             return result
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=mutate_executor_log):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=mutate_executor_log):
             with self.assertRaisesRegex(delivery.DeliveryError, "executor logs changed"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(mutated[0])
@@ -2951,7 +2951,7 @@ class FixtureTest(unittest.TestCase):
                 stopped[0] = True
                 raise SystemExit(9)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=stop_after_review):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=stop_after_review):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         review = next(self.fixture.state.glob("checkpoints/0001/attempt-01/reviews/fresh-*"))
@@ -3002,7 +3002,7 @@ class FixtureTest(unittest.TestCase):
                 interrupted[0] = True
                 raise KeyboardInterrupt()
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=interrupt_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=interrupt_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         decision_path = self.fixture.state / "turns" / "controller-0002" / "decision.json"
@@ -3026,7 +3026,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_rename(source, destination, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "rename_noreplace", side_effect=before_publication):
+        with unittest.mock.patch("sd_engine.files.rename_noreplace", side_effect=before_publication):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertFalse((self.fixture.repository / "result.txt").exists())
@@ -3099,7 +3099,7 @@ class FixtureTest(unittest.TestCase):
                 raise SystemExit(9)
             return result
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=lose_completed_call):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=lose_completed_call):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         invocations = self.fixture.saved()["check_invocations"]
@@ -3179,7 +3179,7 @@ class FixtureTest(unittest.TestCase):
                 raise SystemExit(9)
             return result
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=lose_controller):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=lose_controller):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("controller"))
@@ -3200,7 +3200,7 @@ class FixtureTest(unittest.TestCase):
                 raise SystemExit(9)
             return result
 
-        with unittest.mock.patch.object(delivery, "run_process", side_effect=lose_reviewer):
+        with unittest.mock.patch("sd_engine.process.run_process", side_effect=lose_reviewer):
             with self.assertRaises(SystemExit):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         calls = len(self.fixture.calls("reviewer"))
@@ -3255,7 +3255,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         real_sha256 = delivery.sha256_file
@@ -3273,7 +3273,7 @@ class FixtureTest(unittest.TestCase):
                 stdout.write_text("".join(json.dumps(event) + "\n" for event in events))
             return result
 
-        with unittest.mock.patch.object(delivery, "sha256_file", side_effect=substitute_after_old_hash):
+        with unittest.mock.patch("sd_engine.files.sha256_file", side_effect=substitute_after_old_hash):
             self.assertEqual(self.fixture.run_in_process(FAKE_START_CORRECT="1"), 0)
         prompt = self.fixture.state / "checkpoints" / "0001" / "attempt-01" / "executor-turn-0001" / "prompt.txt"
         self.assertNotIn("SUBSTITUTED_CONTROLLER_INSTRUCTION", prompt.read_text())
@@ -3289,7 +3289,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_decision):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_decision):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         (self.fixture.state / "turns" / "controller-0001" / "request.json").unlink()
@@ -3351,7 +3351,7 @@ class FixtureTest(unittest.TestCase):
                 stdout.write_text("".join(json.dumps(event) + "\n" for event in events))
             return result
 
-        with unittest.mock.patch.object(delivery, "sha256_file", side_effect=change_after_hash):
+        with unittest.mock.patch("sd_engine.files.sha256_file", side_effect=change_after_hash):
             with self.assertRaisesRegex(delivery.DeliveryError, "stdout changed after its process record"):
                 self.fixture.run_in_process(FAKE_START_CORRECT="1")
         self.assertTrue(changed[0])
@@ -3396,7 +3396,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             return real_rename(source, destination, *args, **kwargs)
 
-        with unittest.mock.patch.object(delivery, "rename_noreplace", side_effect=before_publication):
+        with unittest.mock.patch("sd_engine.files.rename_noreplace", side_effect=before_publication):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_EMPTY_DIR="1")
         self.assertFalse((self.fixture.repository / "generated").exists())
@@ -3415,7 +3415,7 @@ class FixtureTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             real_atomic(path, value)
 
-        with unittest.mock.patch.object(delivery, "atomic_json", side_effect=before_applied_record):
+        with unittest.mock.patch("sd_engine.files.atomic_json", side_effect=before_applied_record):
             with self.assertRaises(delivery.Interrupted):
                 self.fixture.run_in_process(FAKE_EMPTY_DIR="1")
         target = self.fixture.repository / "generated"
@@ -3710,7 +3710,7 @@ class LogicTest(unittest.TestCase):
             instance.repository = directory
             instance.source_repository = directory
             instance.state = {"active_attempt": {"apply_backups": {}, "directory_intents": {}}}
-            with unittest.mock.patch.object(delivery, "parent_is_current", return_value=False):
+            with unittest.mock.patch("sd_engine.snapshots.parent_is_current", return_value=False):
                 with self.assertRaisesRegex(delivery.DeliveryError, "parent directory moved"):
                     instance.apply_path("result.txt", {}, {}, {})
 
@@ -3740,7 +3740,7 @@ class LogicTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fifo = os.path.join(directory, "verdict.fifo")
             with unittest.mock.patch.object(delivery.subprocess, "Popen", side_effect=interrupt_watchdog):
-                with unittest.mock.patch.object(delivery, "terminate_process",
+                with unittest.mock.patch("sd_engine.process.terminate_process",
                                                 wraps=delivery.terminate_process) as terminate:
                     with self.assertRaises(KeyboardInterrupt):
                         delivery.run_process([sys.executable, "-c", "import pathlib; pathlib.Path('cli-started').write_text('yes')"],
@@ -3772,8 +3772,8 @@ class LogicTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with unittest.mock.patch.object(delivery.os, "fdopen", side_effect=lambda *args: InterruptingControl(real_fdopen(*args))):
-                with unittest.mock.patch.object(delivery, "terminate_process", wraps=delivery.terminate_process) as terminate:
-                    with unittest.mock.patch.object(delivery, "finish_watchdog", wraps=delivery.finish_watchdog) as finish:
+                with unittest.mock.patch("sd_engine.process.terminate_process", wraps=delivery.terminate_process) as terminate:
+                    with unittest.mock.patch("sd_engine.process.finish_watchdog", wraps=delivery.finish_watchdog) as finish:
                         with self.assertRaises(KeyboardInterrupt):
                             delivery.run_process([sys.executable, "-c", "pass"], directory,
                                                  os.path.join(directory, "out"), os.path.join(directory, "err"), 5)

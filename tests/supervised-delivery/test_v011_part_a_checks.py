@@ -9,7 +9,7 @@ from test_supervised_delivery import delivery
 from test_v010_discovery_scope import WorkspaceFixture, run_git
 from test_v011_part_a_workspace import approve, run_phase1, ws_doc
 
-sd_check_templates = __import__("sd_check_templates")
+from sd_engine import check_templates as sd_check_templates
 
 
 class CheckTemplateTests(unittest.TestCase):

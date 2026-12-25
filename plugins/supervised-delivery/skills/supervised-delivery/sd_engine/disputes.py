@@ -4,6 +4,7 @@ import json
 import os
 import re
 
+
 DISPUTE_LINE = re.compile(r"^FINDING_DISPUTE:\s*(.+?)\s*$", re.M)
 
 

@@ -5,16 +5,37 @@ import os
 import re
 from urllib.parse import unquote
 
+
 FENCE_OPEN = re.compile(r"^ {0,3}(```+|~~~+)")
+
+
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+
+
 SETEXT_RE = re.compile(r"^ {0,3}(=+|-+)\s*$")
+
+
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+
+
 PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD)\b|\{\{[^}\n]*\}\}")
+
+
 REF_RE = re.compile(r"(?<![\w/.-])([A-Za-z0-9_][A-Za-z0-9_./-]*\.[A-Za-z0-9]{1,6}):(\d+)\b")
+
+
 EXTERNAL_SCHEME_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|mailto:|tel:)", re.I)
+
+
 INLINE_CODE_RE = re.compile(r"`+[^`\n]+`+")
+
+
 CUSTOM_ID_RE = re.compile(r"\{#([^}]+)\}")
+
+
 HTML_ID_RE = re.compile(r"\bid\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>\"']+))")
+
+
 DOMAIN_HOST_RE = re.compile(
     r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|net|org|io|ru|dev|internal|local|example|ai|app|co)$", re.I)
 

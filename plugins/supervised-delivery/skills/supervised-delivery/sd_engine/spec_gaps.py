@@ -4,6 +4,7 @@ import copy
 import json
 import re
 
+
 SPEC_GAP_LINE = re.compile(r"^SPEC_GAP:\s*(.+?)\s*$", re.M)
 
 

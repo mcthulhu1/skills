@@ -6,7 +6,7 @@ import unittest
 
 from test_supervised_delivery import delivery, Fixture
 from test_v010_discovery_scope import run_git
-import sd_spec_gaps
+from sd_engine import spec_gaps as sd_spec_gaps
 from v011_common import WsV011Case, matrix_row
 
 

@@ -121,9 +121,9 @@ def run_worker(work_dir, total):
             result = RecordingResult()
             started = time.monotonic()
             unexpected = None
-            delivery_module = sys.modules.get("supervised_delivery")
-            if delivery_module is not None and hasattr(delivery_module, "WALL_DEADLINE"):
-                delivery_module.WALL_DEADLINE = None
+            sd_runtime = sys.modules.get("sd_engine.runtime")
+            if sd_runtime is not None:
+                sd_runtime.WALL_DEADLINE = None
             try:
                 suite = unittest.TestSuite([loader.loadTestsFromName(test_id)])
                 suite.run(result)

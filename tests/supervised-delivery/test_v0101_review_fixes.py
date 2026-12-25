@@ -596,15 +596,15 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
         instance.save = lambda *a, **k: None
         instance.event = lambda *a, **k: None
         checkpoint = {"number": 1}
-        with unittest.mock.patch.object(delivery, "compute_workspace_coverage", return_value={"ok": True, "errors": [], "rows": []}):
-            with unittest.mock.patch.object(delivery, "evaluate_deterministic_review", return_value=["forbidden found"]):
+        with unittest.mock.patch("sd_engine.scope.compute_workspace_coverage", return_value={"ok": True, "errors": [], "rows": []}):
+            with unittest.mock.patch("sd_engine.evidence.evaluate_deterministic_review", return_value=["forbidden found"]):
                 with unittest.mock.patch.object(instance, "reject_workspace_attempt") as rej, \
                         unittest.mock.patch.object(instance, "finish_workspace_completed") as fin:
                     instance.phase_evaluate(checkpoint)
                     self.assertTrue(rej.called)
                     self.assertFalse(fin.called)
             active["deterministic_review_violations"] = []
-            with unittest.mock.patch.object(delivery, "evaluate_deterministic_review", return_value=[]):
+            with unittest.mock.patch("sd_engine.evidence.evaluate_deterministic_review", return_value=[]):
                 with unittest.mock.patch.object(instance, "reject_workspace_attempt") as rej, \
                         unittest.mock.patch.object(instance, "finish_workspace_completed") as fin:
                     instance.phase_evaluate(checkpoint)
@@ -651,7 +651,7 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
                 unittest.mock.patch.object(instance, "enforce_scope_and_quarantine", return_value=[]), \
                 unittest.mock.patch.object(instance, "guard_git", return_value=None), \
                 unittest.mock.patch.object(instance, "guard_secret_files", return_value=None), \
-                unittest.mock.patch.object(delivery, "run_process") as rp:
+                unittest.mock.patch("sd_engine.process.run_process") as rp:
             with self.assertRaises(delivery.DeliveryError):
                 instance.phase_executor_run()
             self.assertFalse(rp.called, "unresolved started lane must not be blindly rerun without reconciliation")
@@ -668,7 +668,7 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
                 unittest.mock.patch.object(instance, "enforce_scope_and_quarantine", return_value=[]), \
                 unittest.mock.patch.object(instance, "guard_git", return_value=None), \
                 unittest.mock.patch.object(instance, "guard_secret_files", return_value=None), \
-                unittest.mock.patch.object(delivery, "run_process") as rp2:
+                unittest.mock.patch("sd_engine.process.run_process") as rp2:
             instance.phase_executor_run()
             self.assertFalse(rp2.called, "completed lane with persisted process.json must recover without re-running")
         self.assertTrue(state["active_attempt"]["lanes_finished"] or state["phase"] == "checks")
@@ -1021,7 +1021,7 @@ class Round2ReviewFixesTest(unittest.TestCase):
                 unittest.mock.patch.object(instance, "enforce_scope_and_quarantine", return_value=[]), \
                 unittest.mock.patch.object(instance, "guard_git", return_value=None), \
                 unittest.mock.patch.object(instance, "guard_secret_files", return_value=None), \
-                unittest.mock.patch.object(delivery, "run_process") as rp:
+                unittest.mock.patch("sd_engine.process.run_process") as rp:
             rc = instance.phase_executor_run()
             self.assertFalse(rp.called, "neither verified lane may be re-run")
 

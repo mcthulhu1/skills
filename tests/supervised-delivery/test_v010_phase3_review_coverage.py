@@ -417,11 +417,17 @@ class RuleProjectionAndSourcesRefreshTest(unittest.TestCase):
 
 class UniversalitySourceScanTest(unittest.TestCase):
     def test_wm18_engine_has_no_domain_or_tool_hardcodes(self):
-        src = pathlib.Path(delivery.__file__).read_text(encoding="utf-8")
+        entry = pathlib.Path(delivery.__file__)
+        engine_files = sorted((entry.parent / "sd_engine").rglob("*.py"))
+        sources = {p: p.read_text(encoding="utf-8") for p in [entry] + engine_files}
+        src = "\n".join(sources.values())
+        non_boundary_src = "\n".join(t for p, t in sources.items() if p.name != "publication_boundary.py")
         forbidden = ["opencode", "atlassian", "bitbucket", "node_modules", "/Users/", "/home/"]
         for token in forbidden:
-            self.assertNotIn(token, src, f"engine source must not hardcode {token!r}")
-        self.assertEqual(delivery.VERSION, "0.11.0")
+            haystack = non_boundary_src if token == "bitbucket" else src
+            self.assertNotIn(token, haystack, f"engine source must not hardcode {token!r}")
+        self.assertIn("bitbucket.org", src)
+        self.assertEqual(delivery.VERSION, "0.11.1")
 
 
 if __name__ == "__main__":

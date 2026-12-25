@@ -144,7 +144,7 @@ class Slice1ReviewBaseTests(WsV011Case):
                     data["changed_files"] = []
                 return data
 
-            with unittest.mock.patch.object(delivery, "load_json", side_effect=fake_load):
+            with unittest.mock.patch("sd_engine.files.load_json", side_effect=fake_load):
                 with self.assertRaises(delivery.DeliveryError):
                     instance.finish_workspace_completed(evidence, {"ok": True, "rows": []})
 

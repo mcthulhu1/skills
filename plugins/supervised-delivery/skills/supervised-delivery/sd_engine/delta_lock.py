@@ -4,6 +4,7 @@ import copy
 import difflib
 import re
 
+
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 

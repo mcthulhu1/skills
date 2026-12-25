@@ -100,7 +100,7 @@ class HygieneAndMetadataTest(unittest.TestCase):
         home.mkdir(mode=0o700)
         config = home / "config.toml"
         config.write_text(CONFIG_WITH_HOOKS)
-        with unittest.mock.patch.object(delivery, "offline_fake_enabled", return_value=False):
+        with unittest.mock.patch("sd_engine.runtime.offline_fake_enabled", return_value=False):
             delivery.ensure_kimi_thinking_effort(str(home), "max")
         parsed = parse_toml_checked(config.read_text())
         self.assertNotIn("hooks", parsed)

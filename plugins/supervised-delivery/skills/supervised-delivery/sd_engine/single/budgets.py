@@ -1,0 +1,533 @@
+"""Delivery mixin for attempt budgets and wall-clock accounting."""
+
+import copy
+import datetime
+import decimal
+import hashlib
+import os
+import time
+
+from sd_engine.adapters import common as _m_adapters_common
+from sd_engine import contract as _m_contract
+from sd_engine import errors as _m_errors
+from sd_engine import files as _m_files
+from sd_engine import gitrepo as _m_gitrepo
+from sd_engine import process as _m_process
+from sd_engine import runtime as _m_runtime
+from sd_engine import secret_guard as _m_secret_guard
+from sd_engine import snapshots as _m_snapshots
+from sd_engine import usage as _m_usage
+
+
+
+class SingleBudgetsMixin:
+    def _active_wall_used(self):
+        state = self.state or {}
+        used = float(state.get("active_elapsed_seconds") or 0.0)
+        started = state.get("active_clock_resumed_at")
+        if started is not None:
+            used += max(0.0, time.time() - float(started))
+        return used
+
+    def _active_wall_remaining_raw(self):
+        budget = (self.contract.get("budgets") or {}).get("wall_seconds", 14400)
+        return budget - self._active_wall_used()
+
+    def _start_active_clock(self):
+        if self.state is not None and self.policy("active_wall_clock"):
+
+            if self.state.get("active_clock_resumed_at") is None:
+                now = time.time()
+                self.state["active_clock_resumed_at"] = now
+                self.state["active_clock_last_seen"] = now
+            _m_runtime.WALL_DEADLINE = time.monotonic() + max(0.0, self._active_wall_remaining_raw())
+
+    def _pause_active_clock(self):
+        if self.state is not None and self.policy("active_wall_clock"):
+            started = self.state.get("active_clock_resumed_at")
+            if started is not None:
+                self.state["active_elapsed_seconds"] = float(
+                    self.state.get("active_elapsed_seconds") or 0.0) + max(0.0, time.time() - float(started))
+                self.state["active_clock_resumed_at"] = None
+
+    def remaining_seconds(self):
+        if self.policy("active_wall_clock"):
+            remaining = self._active_wall_remaining_raw()
+            if _m_runtime.WALL_DEADLINE is not None:
+                remaining = min(remaining, _m_runtime.WALL_DEADLINE - time.monotonic())
+            if remaining <= 0:
+                used = self._active_wall_used()
+                raise _m_errors.BudgetExhausted("wall-clock budget exhausted", "wall_seconds",
+                                      str(round(used, 3)), str(round(used + 1, 3)))
+            return max(0.001, remaining)
+        deadline = datetime.datetime.fromisoformat(self.state["wall_deadline_at"]).timestamp()
+        remaining = deadline - time.time()
+        if _m_runtime.WALL_DEADLINE is not None:
+            remaining = min(remaining, _m_runtime.WALL_DEADLINE - time.monotonic())
+        if remaining <= 0:
+            raise _m_errors.DeliveryError("wall-clock budget exhausted")
+        return max(0.001, remaining)
+
+    def check_budget(self, kind):
+        budgets = self.contract["budgets"]
+        self.remaining_seconds()
+        key = kind + "_turns" if kind in ("controller", "executor", "discovery", "architect") else "reviewer_calls"
+        cap = budgets.get("architect_turns", 20) if key == "architect_turns" else budgets[key]
+        used = self.state.setdefault(key, 0)
+        if used >= cap:
+            raise _m_errors.BudgetExhausted(f"budget exhausted: {key} ({used}/{cap})", key, str(used), str(used + 1))
+
+    def intent_for(self, directory):
+        relative = _m_files.relative_path(directory, self.state_dir) if os.path.isabs(directory) else directory
+        return next((item for item in self.state.setdefault("intents", []) if item["directory"] == relative), None)
+
+    def retry_allowed(self, directory):
+        intent = self.intent_for(directory)
+        return intent is not None and intent.get("status") == "reconciled" \
+            and intent.get("reconciliation", {}).get("decision") == "allow_retry"
+
+    def sync_intents(self):
+        for intent in self.state.setdefault("intents", []):
+            process_path = os.path.join(self.state_dir, intent["directory"], "process.json")
+            if os.path.isfile(process_path) and intent["status"] not in ("reconciled", "completed", "failed"):
+                result = _m_files.load_json(process_path)
+                if intent["kind"] == "controller" and "controller_identity" not in result and "usage" not in result:
+                    continue
+                self.complete_intent(intent, result, save=False)
+
+    def usage_reconciled(self, intent, result):
+        usage = result.get("usage")
+        if not intent.get("paid"):
+            return {"availability": "not_applicable", "input_tokens": None, "output_tokens": None,
+                    "total_tokens": None, "cost_usd": None}
+        if not isinstance(usage, dict):
+            return {"availability": "unknown", "input_tokens": None, "output_tokens": None,
+                    "total_tokens": None, "cost_usd": None}
+        actual = {"availability": "known"}
+        for key in ("input_tokens", "output_tokens", "total_tokens"):
+            value = usage.get(key)
+            actual[key] = value if type(value) is int and value >= 0 else None
+        cached = usage.get("cached_input_tokens")
+        actual["cached_input_tokens"] = cached if type(cached) is int and cached >= 0 \
+            and actual["input_tokens"] is not None and cached <= actual["input_tokens"] else None
+        actual["uncached_input_tokens"] = actual["input_tokens"] - actual["cached_input_tokens"] \
+            if actual["input_tokens"] is not None and actual["cached_input_tokens"] is not None else None
+        if actual["total_tokens"] is None and actual["input_tokens"] is not None and actual["output_tokens"] is not None:
+            actual["total_tokens"] = actual["input_tokens"] + actual["output_tokens"]
+        cost = usage.get("cost_usd")
+        actual["cost_usd"] = None
+        if isinstance(cost, (str, int, float)) and not isinstance(cost, bool):
+            try:
+                parsed_cost = decimal.Decimal(str(cost))
+                if parsed_cost.is_finite() and parsed_cost >= 0:
+                    actual["cost_usd"] = str(cost)
+            except decimal.InvalidOperation:
+                pass
+        if any(actual[key] is None for key in ("input_tokens", "output_tokens", "total_tokens", "cost_usd")):
+            actual["availability"] = "partial"
+        return actual
+
+    def complete_intent(self, intent, result, save=True):
+        intent["status"] = "completed" if result.get("exit_code") == 0 else "failed"
+        intent["completed_at"] = _m_runtime.utcnow()
+        intent["delegation_metrics"] = copy.deepcopy(result.get("delegation_metrics"))
+        intent["actual"] = self.usage_reconciled(intent, result)
+        intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
+        intent["exit_code"] = result.get("exit_code")
+        self.update_intent_index(intent)
+        _m_usage.record_usage_profile(self.state["run_id"], intent)
+        if save:
+            self.save()
+
+    def usage_total(self, key):
+        total = decimal.Decimal(0)
+        unknown = False
+        for intent in self.state.setdefault("intents", []):
+            if not intent.get("paid"):
+                continue
+            reserved = intent.get("reserved", {})
+            actual = intent.get("actual", {})
+            kept_unknown_reservation = (
+                intent["status"] == "reconciled"
+                and (intent.get("reconciliation") or {}).get("decision") == "allow_retry"
+                and actual.get("availability") == "unknown")
+            if intent["status"] in ("intended", "started", "reconciliation_required") or kept_unknown_reservation:
+                value = reserved.get("estimated_tokens" if key != "cost_usd" else "estimated_cost_usd")
+            else:
+                value = actual.get(key)
+            if value is None:
+                if intent["status"] not in ("intended", "started", "reconciliation_required") \
+                        and intent.get("actual", {}).get("availability") != "not_applicable":
+                    unknown = True
+                continue
+            total += decimal.Decimal(value)
+        return total, unknown
+
+    def intent_index_path(self):
+        return os.path.splitext(self.shared_lock_path(create=False))[0] + "-intents.json"
+
+    def update_intent_index(self, intent):
+        path = self.intent_index_path()
+        index = _m_files.load_json(path) if os.path.isfile(path) else {"intents": []}
+        action = intent.get("action")
+        if action is None and intent["kind"] == "check":
+            action = _m_runtime.canonical_action(intent["kind"], intent["name"], intent["argv"])
+        action_sha256 = hashlib.sha256(action.encode("utf-8")).hexdigest() if action is not None else None
+        record = {"repository": self.source_repository, "action": action, "action_sha256": action_sha256,
+                  "state_dir": self.state_dir,
+                  "run_id": self.state["run_id"], "intent_id": intent["intent_id"], "kind": intent["kind"],
+                  "name": intent["name"], "status": intent["status"],
+                  "decision": intent.get("reconciliation", {}).get("decision"), "updated_at": _m_runtime.utcnow()}
+        entries = [item for item in index.get("intents", [])
+                   if not (item.get("state_dir") == self.state_dir and item.get("intent_id") == intent["intent_id"])]
+        entries.append(record)
+        _m_files.atomic_json(path, {"intents": entries})
+
+    def guard_cross_run_intent(self, kind, name, argv, spec=None):
+        path = self.intent_index_path()
+        if not os.path.isfile(path):
+            return
+        index = _m_files.load_json(path)
+        action = _m_contract.canonical_check_action({"id": name, "command": argv, "env": (spec or {}).get("env")}) if kind == "check" \
+            else _m_adapters_common.role_action(kind, name, spec) if spec is not None else None
+        action_sha256 = hashlib.sha256(action.encode("utf-8")).hexdigest() if action is not None else None
+
+        def matches(item):
+            if item.get("state_dir") == self.state_dir:
+                return False
+            if item.get("kind") != kind or item.get("name") != name:
+                return False
+            if item.get("action") is not None:
+                return item["action"] == action
+            if kind == "check":
+                return item.get("action_sha256") == action_sha256
+            return True
+
+        conflict = next((item for item in index.get("intents", [])
+                         if matches(item)
+                         and (item.get("status") in ("intended", "started", "reconciliation_required")
+                              or item.get("status") == "reconciled"
+                              and item.get("decision") == "keep_stopped")), None)
+        if conflict:
+            raise _m_errors.DeliveryError(f"equivalent external action is unresolved in {conflict['state_dir']} "
+                                f"at intent {conflict['intent_id']}; reconcile it before a new run")
+
+    def effective_checks(self):
+        return copy.deepcopy((self.contract.get("definition_of_done") or {}).get("checks") or [])
+
+    def compute_test_line_counts(self):
+        counts = {}
+        is_ws = isinstance(self, _m_runtime.late.WorkspaceDelivery)
+        if is_ws:
+            repos = [(r["repo"], os.path.realpath(os.path.join(self.workspace_root, r["repo"])),
+                      self._review_base_snapshot(r["repo"]))
+                     for r in (self.state.get("scope") or {}).get("repos") or []]
+        else:
+            rel_key = os.path.basename(os.path.realpath(self.repository)) or "repository"
+            repos = [(rel_key, self.repository, self.baseline or {})]
+        for rel_key, repo_abs, base_snap in repos:
+            cur_snap = self._repo_snapshot(rel_key) if is_ws else self.snapshot_for(repo_abs)
+            prod_lines = 0
+            test_lines = 0
+            for path in _m_snapshots.changed_paths(base_snap, cur_snap):
+                rec = cur_snap.get(path) or {}
+                if rec.get("type") != "file" or _m_usage.is_fixture_path(path) or _m_usage.is_generated_file_path(path):
+                    continue
+                full = os.path.join(repo_abs, path)
+                try:
+                    with open(full, "rb") as fh:
+                        cur_bytes = fh.read()
+                except OSError:
+                    continue
+                if b"DO NOT EDIT" in cur_bytes[:2048]:
+                    continue
+                base_bytes = b""
+                if path in base_snap:
+                    try:
+                        if is_ws:
+                            base_bytes = self._review_base_bytes_for(rel_key, path) or b""
+                        else:
+                            proc = _m_process.local_process(["git", "-C", repo_abs, "show", f"HEAD:{path}"], check=False)
+                            base_bytes = proc.stdout if proc.returncode == 0 else b""
+                    except (OSError, _m_errors.DeliveryError):
+                        base_bytes = b""
+                n = _m_usage._added_text_lines(base_bytes, cur_bytes)
+                if _m_usage.is_test_file_path(path):
+                    test_lines += n
+                else:
+                    prod_lines += n
+            counts[rel_key] = {"product_lines": prod_lines, "test_lines": test_lines}
+        return counts
+
+    def _maybe_start_test_ratio_prompt(self, checkpoint):
+        if self.state.get("test_ratio_prompt_done"):
+            return "skip"
+        counts = self.compute_test_line_counts()
+        self.state["test_line_counts"] = counts
+        triggered = sorted(rel for rel, c in counts.items()
+                           if c["test_lines"] > 150 and c["test_lines"] > 1.5 * c["product_lines"])
+        self.state["test_ratio_prompt_done"] = True
+        if not triggered:
+            self.save()
+            return "skip"
+        lines = [
+            "TEST CONSOLIDATION REQUEST (this is NOT a rejection and NOT a correction round; your session continues).",
+            "The launcher counted added lines (excluding generated files and data fixtures): added test lines exceed "
+            "both 150 and 1.5x added product lines in these repositories:",
+        ]
+        for rel in triggered:
+            c = counts[rel]
+            lines.append(f"- {rel}: added product lines={c['product_lines']}, added test lines={c['test_lines']}")
+        lines.append("Either merge/remove redundant tests in this same session (keep every matrix row covered via "
+                     "shared parameterized tests with confirmed examples as cases) OR reply naming the one distinct "
+                     "rule/boundary/reproduced defect that each large test protects. Do not change product behavior "
+                     "or delete tests that cover an uncovered matrix row.")
+        prev_active = self.state.get("active_attempt") or {}
+        prev_num = prev_active.get("number")
+        attempts = checkpoint.setdefault("attempts", [])
+        if prev_num and (not attempts or attempts[-1].get("number") != prev_num):
+            attempts.append({"number": prev_num, "decision": "accepted",
+                             "evidence": prev_active.get("evidence") or self.state.get("current_evidence"),
+                             "evidence_sha256": prev_active.get("evidence_sha256"),
+                             "tree_sha256": prev_active.get("evidence_tree_sha256"),
+                             "decision_source": "test_ratio_pre_prompt", "review_summary": []})
+        self.state["pending_correction"] = "\n".join(lines)
+        self.state["pending_findings_structured"] = []
+        self.state.pop("last_rejected_tree_sha256", None)
+        self.state.pop("pending_dispute_context", None)
+        self.state["active_attempt"] = None
+        self.state["status"] = "running"
+        self.state["phase"] = "executor"
+        if isinstance(self, _m_runtime.late.WorkspaceDelivery):
+            self.state["pending_completion"] = False
+            self.state["correction_repos"] = sorted(triggered)
+            checkpoint["run_mode"] = "targeted"
+            clean_map = self.state.get("repo_clean_executor_tree") or {}
+            for rel in self.state["correction_repos"]:
+                clean_map.pop(rel, None)
+        self.event("test_ratio_prompt_started", repos=triggered)
+        self.save()
+        return "started"
+
+    def admit_call(self, kind, name, directory, argv, binding, external=True, protocol_retry=False):
+        self.sync_intents()
+        unresolved = [item for item in self.state["intents"] if item.get("paid")
+                      and item["status"] in ("intended", "started", "reconciliation_required")]
+        self.remaining_seconds()
+        spec = None
+        if kind in ("controller", "executor", "discovery", "architect"):
+            self.check_budget(kind)
+        elif kind == "reviewer":
+            reviewer = next(item for item in self.contract["reviewers"] if item["id"] == name)
+            if protocol_retry:
+                self.remaining_seconds()
+            else:
+                self.check_budget("reviewer")
+                if self.state["reviewer_usage"].get(name, 0) >= reviewer["max_calls"]:
+                    raise _m_errors.BudgetExhausted(f"reviewer budget exhausted: {name}", "reviewer_calls",
+                                          str(self.state["reviewer_usage"][name]),
+                                          str(self.state["reviewer_usage"][name] + 1))
+        elif kind == "check":
+            if self.state["check_invocations"] >= self.contract["budgets"]["check_invocations"]:
+                raise _m_errors.BudgetExhausted("budget exhausted: check_invocations", "check_invocations",
+                                      str(self.state["check_invocations"]), str(self.state["check_invocations"] + 1))
+            check = next(item for item in self.effective_checks() if item["id"] == name)
+            if self.state["check_usage"].get(name, 0) >= check.get("max_calls", 1000):
+                raise _m_errors.BudgetExhausted(f"check budget exhausted: {name}", "check_invocations",
+                                      str(self.state["check_usage"][name]), str(self.state["check_usage"][name] + 1))
+            spec = check
+        if kind not in ("controller", "executor", "discovery", "architect", "reviewer", "check"):
+            raise _m_errors.DeliveryError(f"unsupported durable intent kind: {kind}")
+        if kind in ("controller", "executor", "discovery", "architect"):
+            spec = self.contract[kind]
+        elif kind == "reviewer":
+            spec = next(item for item in self.contract["reviewers"] if item["id"] == name)
+        paid = external and (kind != "check" or "estimated_tokens" in spec or "estimated_cost_usd" in spec)
+        if paid:
+            unknown_usage = next((item for item in self.state["intents"] if item.get("paid")
+                                  and item["status"] not in ("intended", "started", "reconciliation_required")
+                                  and item.get("actual", {}).get("availability") == "unknown"
+                                  and (item.get("reconciliation") or {}).get("decision") != "allow_retry"), None)
+            has_token_caps = any(key in self.contract["budgets"] for key in
+                                 ("max_total_tokens", "max_input_tokens", "max_output_tokens", "max_cost_usd"))
+            if unknown_usage is not None and (has_token_caps or unknown_usage.get("kind") == "check"):
+                raise _m_errors.DeliveryError(f"actual usage is unreconciled for paid intent {unknown_usage['intent_id']}; "
+                                    "no further paid call is admitted")
+        self.guard_cross_run_intent(kind, name, argv, spec)
+        effective_unresolved = unresolved
+        if kind == "executor" and isinstance(binding, dict) and binding.get("lane") is not None:
+            effective_unresolved = [item for item in unresolved if not (
+                item.get("kind") == "executor" and isinstance(item.get("binding"), dict)
+                and item["binding"].get("lane") is not None
+                and item["binding"].get("checkpoint") == binding.get("checkpoint")
+                and item["binding"].get("attempt") == binding.get("attempt"))]
+        if kind == "discovery" and isinstance(binding, dict) and binding.get("lane") is not None \
+                and binding.get("wave") is not None:
+            effective_unresolved = [item for item in effective_unresolved if not (
+                item.get("kind") == "discovery" and isinstance(item.get("binding"), dict)
+                and item["binding"].get("lane") is not None
+                and item["binding"].get("wave") == binding.get("wave"))]
+        if effective_unresolved and external:
+            raise _m_errors.DeliveryError(f"owner reconciliation is required for unresolved external intent "
+                                f"{effective_unresolved[0]['intent_id']}; no new external call will be made")
+        estimated = spec.get("estimated_tokens", 0) if spec else 0
+        budgets = self.contract["budgets"]
+        for budget_key, usage_key in (("max_total_tokens", "total_tokens"), ("max_input_tokens", "input_tokens"),
+                                      ("max_output_tokens", "output_tokens")):
+            if budget_key not in budgets or not paid:
+                continue
+            used, unknown = self.usage_total(usage_key)
+            if unknown:
+                raise _m_errors.DeliveryError(f"actual usage is unreconciled with {budget_key}; no further paid call is admitted")
+            if used + decimal.Decimal(estimated) > decimal.Decimal(budgets[budget_key]):
+                raise _m_errors.BudgetExhausted(f"budget exhausted before paid call: {budget_key}", budget_key,
+                                      str(used), str(used + decimal.Decimal(estimated)))
+        if "max_cost_usd" in budgets and paid:
+            used, unknown = self.usage_total("cost_usd")
+            estimate = spec.get("estimated_cost_usd") if spec else None
+            if unknown or estimate is None:
+                raise _m_errors.DeliveryError("actual or estimated cost is unknown; no further paid call is admitted")
+            if used + decimal.Decimal(estimate) > decimal.Decimal(budgets["max_cost_usd"]):
+                raise _m_errors.BudgetExhausted("budget exhausted before paid call: max_cost_usd", "max_cost_usd",
+                                      str(used), str(used + decimal.Decimal(estimate)))
+        intent = {"intent_id": self.state["next_intent_id"], "kind": kind, "name": name,
+                  "directory": _m_files.relative_path(directory, self.state_dir), "argv": argv, "binding": binding,
+                  "action": _m_adapters_common.role_action(kind, name, spec) if kind != "check" else _m_contract.canonical_check_action({**spec, "command": argv}),
+                  "external": external, "paid": paid, "status": "intended", "created_at": _m_runtime.utcnow(),
+                  "estimated": {"estimated_tokens": estimated,
+                                "estimated_cost_usd": spec.get("estimated_cost_usd") if spec else None},
+                  "reserved": {"estimated_tokens": estimated if paid else 0,
+                               "estimated_cost_usd": spec.get("estimated_cost_usd") if spec and paid else None},
+                  "actual": {"availability": "pending", "input_tokens": None, "output_tokens": None,
+                             "total_tokens": None, "cost_usd": None}}
+        if protocol_retry:
+            intent["protocol_retry"] = True
+        self.state["next_intent_id"] += 1
+        self.state["intents"].append(intent)
+        if kind in ("controller", "executor", "discovery", "architect"):
+            self.state[kind + "_turns"] = self.state.get(kind + "_turns", 0) + 1
+        elif kind == "reviewer":
+            self.state["reviewer_calls"] += 1
+            self.state["reviewer_usage"][name] += 1
+        elif kind == "check":
+            self.state["check_invocations"] += 1
+            self.state["check_usage"][name] = self.state["check_usage"].get(name, 0) + 1
+        self.save()
+        self.update_intent_index(intent)
+        return intent
+
+    def guard_git(self):
+        saved = _m_files.load_json(os.path.join(self.state_dir, "preflight.json"))
+        expected = {key: saved[key] for key in _m_gitrepo.GIT_STATE_KEYS}
+        current = _m_gitrepo.git_state(self.repository)
+        if current != expected:
+            raise _m_errors.DeliveryError(f"Git state changed during the run: expected {expected}, got {current}")
+
+    def protected_state_hashes(self):
+        paths = ["contract.json", "preflight.json", "baseline.json", "applied.json",
+                 "original-secrets.json", "workspace-secrets.json"]
+        if self.state.get("current_evidence"):
+            paths.append(self.state["current_evidence"])
+        return {path: _m_files.optional_sha256_file(os.path.join(self.state_dir, path)) for path in paths}
+
+    def _snapshot_exclusions(self):
+        cached = getattr(self, "_exclusions_cache", None)
+        if cached is not None:
+            return cached
+        state_dir = getattr(self, "state_dir", None)
+        if not state_dir:
+            return {"skip_dirs": [], "skip_files": []}
+        preflight_path = os.path.join(state_dir, "preflight.json")
+        if not os.path.isfile(preflight_path):
+            return {"skip_dirs": [], "skip_files": []}
+        saved = _m_files.load_json(preflight_path)
+        raw = saved.get("snapshot_exclusions") if isinstance(saved, dict) else None
+        if isinstance(raw, dict):
+            exclusions = {"skip_dirs": list(raw.get("skip_dirs") or []),
+                          "skip_files": list(raw.get("skip_files") or [])}
+        else:
+            exclusions = {"skip_dirs": [], "skip_files": []}
+        self._exclusions_cache = exclusions
+        return exclusions
+
+    def snapshot_for(self, root):
+        exclusions = self._snapshot_exclusions()
+        snap = _m_snapshots.snapshot_tree(root, exclusions["skip_dirs"], exclusions["skip_files"])
+        state_dir = getattr(self, "state_dir", None)
+        if not state_dir or not os.path.isdir(os.path.join(root, ".git")):
+            return snap
+        patterns = (getattr(self, "contract", None) or {}).get("allowed_writes", [])
+        tracked = getattr(self, "_tracked_paths_cache", None)
+        if tracked is None:
+            tracked = {p for p in _m_gitrepo.git_output(root, ["ls-files", "-z"]).split("\0") if p}
+            self._tracked_paths_cache = tracked
+        baseline_paths = getattr(self, "_baseline_paths_cache", None)
+        if baseline_paths is None:
+            baseline_path = os.path.join(self.state_dir, "baseline.json")
+            baseline_paths = set(_m_files.load_json(baseline_path)) if os.path.isfile(baseline_path) else set()
+            self._baseline_paths_cache = baseline_paths
+        ignore_cache = getattr(self, "_ignore_decisions_cache", None)
+        if ignore_cache is None:
+            ignore_cache = self._ignore_decisions_cache = {}
+        candidates = [p for p in snap
+                      if p != "." and p not in tracked and p not in baseline_paths
+                      and not _m_secret_guard.secret_file_path(p) and not _m_snapshots.allowed(p, patterns)
+                      and p not in ignore_cache]
+        for chunk_start in range(0, len(candidates), 2000):
+            ignored = _m_gitrepo.git_ignored_paths(root, candidates[chunk_start:chunk_start + 2000])
+            for candidate in candidates[chunk_start:chunk_start + 2000]:
+                ignore_cache[candidate] = candidate in ignored
+        return {p: record for p, record in snap.items() if not ignore_cache.get(p, False)}
+
+    def guard_secret_file(self, label, actor):
+        root = self.source_repository if label == "original" else self.repository
+        ledger_path = os.path.join(self.state_dir, label + "-secrets.json")
+        expected_hash = self.state.get("secret_ledger_sha256", {}).get(label)
+        if not isinstance(expected_hash, str) or _m_files.optional_sha256_file(ledger_path) != expected_hash:
+            raise _m_errors.DeliveryError(f"{actor} changed or removed the {label} secret metadata ledger; "
+                                "its result is not accepted")
+        expected = _m_files.load_json(ledger_path)
+        if _m_snapshots.secret_metadata(root, skip_dirs=self._snapshot_exclusions()["skip_dirs"]) != expected:
+            raise _m_errors.DeliveryError(f"{actor} changed {label} secret-file metadata; its result is not accepted")
+
+    def guard_secret_files(self, actor):
+        for label in ("original", "workspace"):
+            self.guard_secret_file(label, actor)
+
+    def guard_unchanged(self, before, actor):
+        self.guard_git()
+        self.guard_secret_files(actor)
+        current = self.snapshot_for(self.repository)
+        changes = _m_snapshots.changed_paths(before, current)
+        if changes:
+            raise _m_errors.DeliveryError(f"{actor} changed the repository despite its read-only role: " + ", ".join(changes))
+        turn = self.state.get("read_only_turn") or {}
+        if turn.get("protected_state") and self.protected_state_hashes() != turn["protected_state"]:
+            raise _m_errors.DeliveryError(f"{actor} changed protected state evidence; its result is not accepted")
+        expected_original = _m_files.load_json(os.path.join(self.state_dir, "applied.json"))
+        if self.snapshot_for(self.source_repository) != expected_original:
+            raise _m_errors.DeliveryError(f"{actor} changed the original repository; its result is not accepted")
+        return current
+
+    def begin_read_only(self, actor, before):
+        self.state["read_only_turn"] = {
+            "actor": actor,
+            "tree_sha256": hashlib.sha256(_m_runtime.json_text(before).encode("utf-8")).hexdigest(),
+            "protected_state": self.protected_state_hashes(),
+        }
+        self.save()
+
+    def end_read_only(self):
+        self.state["read_only_turn"] = None
+        self.save()
+
+    def verify_interrupted_read_only(self):
+        if self.state["read_only_turn"] is None:
+            return
+        current = self.snapshot_for(self.repository)
+        current_hash = hashlib.sha256(_m_runtime.json_text(current).encode("utf-8")).hexdigest()
+        actor = self.state["read_only_turn"]["actor"]
+        if current_hash != self.state["read_only_turn"]["tree_sha256"]:
+            raise _m_errors.DeliveryError(f"{actor} changed the workspace before interruption; refusing to use that evidence")
+        self.guard_unchanged(current, actor)
+        self.end_read_only()

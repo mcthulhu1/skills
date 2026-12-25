@@ -113,7 +113,7 @@ class RetrospectiveUnitTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "XDG_STATE_HOME"}
         env["SUPERVISED_DELIVERY_OFFLINE_FAKE"] = "1"
         with unittest.mock.patch.dict(os.environ, env, clear=True), \
-                unittest.mock.patch.object(delivery, "load_lessons") as mocked_load:
+                unittest.mock.patch("sd_engine.history.load_lessons") as mocked_load:
             self.assertEqual(delivery.lessons_for_prompt(), [])
             self.assertFalse(delivery.record_run_history({"run_id": "x"}, "/repo"))
             mocked_load.assert_not_called()

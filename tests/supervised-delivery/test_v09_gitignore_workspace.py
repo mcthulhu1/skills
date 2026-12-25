@@ -221,10 +221,13 @@ class WorkspaceCopyIgnoredE2ETest(GitRepoCase):
         self.assertEqual(len(fixture.calls("controller")), 0)
 
     def test_v909_engine_is_domain_free_and_version_matches(self):
-        source = pathlib.Path(delivery.__file__).read_text(encoding="utf-8")
+        entry = pathlib.Path(delivery.__file__)
+        source = "\n".join([entry.read_text(encoding="utf-8")] + [
+            path.read_text(encoding="utf-8")
+            for path in sorted((entry.parent / "sd_engine").rglob("*.py"))])
         self.assertNotIn("/Users/", source)
         self.assertNotIn("node_modules", source)
-        self.assertEqual(delivery.VERSION, "0.11.0")
+        self.assertEqual(delivery.VERSION, "0.11.1")
 
 
 if __name__ == "__main__":
