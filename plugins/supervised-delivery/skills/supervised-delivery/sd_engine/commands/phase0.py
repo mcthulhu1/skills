@@ -140,259 +140,275 @@ def resolve_findings_action(state_dir, resolution_file, confirm_sha256=None, dry
     except sd_disputes.DisputeInputError as exc:
         raise _m_errors.ContractError(str(exc)) from exc
 
-    def digest_for(state, resolved_items):
-        pend = state.get("pending_owner_action") or {}
-        return _m_files.canonical_digest({
-            "kind": "resolve-findings", "run_id": state["run_id"],
-            "seq": len(state.get("finding_resolutions") or []),
-            "resolutions": resolved_items,
-            "disputes_sha256": _m_files.canonical_digest(pend.get("disputes") or [])})
-
-    def dispute_aliases(d):
-        f = d.get("finding") or {}
-        values = [d.get("id"), d.get("origin_id")]
-        if isinstance(f, dict):
-            values.extend([f.get("id"), f.get("origin_id")])
-        return {v for v in values if isinstance(v, str) and v}
-
-    def plan_for(state):
-        pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
-        is_late = pend.get("kind") == "late_findings_decision"
-        if is_late:
-            if state.get("status") != "awaiting_owner":
-                raise _m_errors.ContractError("late_findings_decision resolution requires awaiting_owner status")
-        elif state.get("status") != "awaiting_owner" or pend.get("kind") != "finding_dispute" \
-                or not (state.get("policies") or {}).get("review_convergence"):
-            raise _m_errors.ContractError("resolve-findings requires a pending finding_dispute or late_findings_decision owner stop")
-        if is_late:
-            mapped_items = []
-            for r in raw_items:
-                dec = {"accept": "accept", "dismiss": "accept", "return": "return", "uphold": "return"}[r["decision"]]
-                mapped_items.append({"id": r["id"], "decision": dec, "reason": r["reason"]})
-            raw_use = mapped_items
-        else:
-            if any(r["decision"] not in ("uphold", "dismiss") for r in raw_items):
-                raise _m_errors.ContractError("finding_dispute resolution decision must be uphold or dismiss")
-            raw_use = raw_items
-        disputes = pend.get("disputes") or []
-        pend_by_id = {d["id"]: d for d in disputes if isinstance(d, dict) and d.get("id")}
-        pend_origin = {}
-        for d in disputes:
-            if not isinstance(d, dict) or not d.get("id"):
-                continue
-            for oid in {d.get("origin_id"), (d.get("finding") or {}).get("origin_id")}:
-                if isinstance(oid, str) and oid:
-                    pend_origin.setdefault(oid, set()).add(d["id"])
-        out = []
-        seen_canon = set()
-        for r in raw_use:
-            rid = r["id"]
-            if rid in pend_by_id:
-                canon = rid
-            elif rid in pend_origin:
-                if len(pend_origin[rid]) != 1:
-                    raise _m_errors.ContractError(f"ambiguous resolution id {rid!r}; use the exact finding tracking ID")
-                canon = next(iter(pend_origin[rid]))
-            else:
-                raise _m_errors.ContractError(f"resolution id {rid!r} does not name a pending disputed finding")
-            if canon in seen_canon:
-                raise _m_errors.ContractError(f"duplicate resolution for finding {canon}")
-            seen_canon.add(canon)
-            out.append({"id": canon, "decision": r["decision"], "reason": r["reason"]})
-        pending_ids = set(pend_by_id)
-        if pending_ids != {r["id"] for r in out}:
-            raise _m_errors.ContractError(f"resolutions must cover exactly the pending disputed IDs: {sorted(pending_ids)}")
-        return sorted(out, key=lambda r: r["id"])
-
     initial = _m_files.load_json(state_path)
-    items = plan_for(initial)
-    res_sha = digest_for(initial, items)
+    items = _resolve_findings_plan(initial, raw_items)
+    res_sha = _resolve_findings_digest(initial, items)
     if confirm_sha256 is None or dry_run:
         return {"applied": False, "dry_run": True, "resolution_sha256": res_sha, "resolutions": items}
 
     with _m_files.FileLock(os.path.join(canonical_state, "run.lock")):
         state = _m_files.load_json(state_path)
-        items = plan_for(state)
-        res_sha = digest_for(state, items)
+        items = _resolve_findings_plan(state, raw_items)
+        res_sha = _resolve_findings_digest(state, items)
         if confirm_sha256 != res_sha:
             raise _m_errors.ContractError("resolution sha256 does not match --confirm-resolution-sha256; re-run dry-run")
         pend = state.get("pending_owner_action") or {}
         dispute_map = {d["id"]: d for d in pend.get("disputes") or []}
         if pend.get("kind") == "late_findings_decision":
-            resolved_map = state.setdefault("late_findings_resolved_keys", {})
-            late_entries = state.get("late_findings") or []
-            accept_items = [r for r in items if r["decision"] == "accept"]
-            return_items = [r for r in items if r["decision"] == "return"]
-            for r in accept_items:
-                f = dispute_map[r["id"]].get("finding") or {}
-                k = _m_verdicts.late_finding_key(f)
-                resolved_map[k] = {"resolution": "accepted", "reason": r["reason"], "at": _m_runtime.utcnow()}
-                state.setdefault("accepted_late_findings", []).append(
-                    {"id": r["id"], "key": k, "reason": r["reason"], "at": _m_runtime.utcnow()})
-            for r in return_items:
-                f = dispute_map[r["id"]].get("finding") or {}
-                k = _m_verdicts.late_finding_key(f)
-                resolved_map[k] = {"resolution": "returned_to_executor", "reason": r["reason"], "at": _m_runtime.utcnow()}
-            for entry in late_entries:
-                if isinstance(entry, dict):
-                    k = _m_verdicts.late_finding_key(entry)
-                    hit = next((r for r in items if _m_verdicts.late_finding_key(dispute_map[r["id"]].get("finding") or {}) == k), None)
-                    if hit is not None:
-                        entry["late_status"] = "accepted" if hit["decision"] == "accept" else "returned"
-                        entry["owner_reason"] = hit["reason"]
-            state.setdefault("finding_resolutions", []).append(
-                {"seq": len(state.get("finding_resolutions") or []) + 1, "resolutions": items,
-                 "resolution_sha256": res_sha, "kind": "late_findings_decision", "at": _m_runtime.utcnow()})
-            state["pending_owner_action"] = None
-            state["status"] = "ready"
-            if return_items:
-                lines = ["Owner RETURNED these late P1 findings (fix them now):"]
-                structured = []
-                ret_repos = []
-                scope_rels = [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]
-                for r in return_items:
-                    f = copy.deepcopy(dispute_map[r["id"]].get("finding") or {})
-                    lines.append(f"- [{r['id']}] owner reason: {r['reason']} | expected={f.get('expected')} "
-                                 f"actual={f.get('actual')} file={f.get('file') or f.get('location')}")
-                    sitem = {"id": str(f.get("id") or r["id"]), "scenario": str(f.get("scenario") or ""),
-                             "expected": str(f.get("expected") or ""), "actual": str(f.get("actual") or ""),
-                             "location": str(f.get("location") or f.get("file") or ""),
-                             "owner_uphold_reason": r["reason"]}
-                    if f.get("origin_id"):
-                        sitem["origin_id"] = str(f["origin_id"])
-                    structured.append(sitem)
-                    fpath = str(f.get("file") or "").split(":", 1)[0].strip()
-                    for rel in scope_rels:
-                        if (fpath == rel or fpath.startswith(rel + "/") or f.get("repo") == rel) and rel not in ret_repos:
-                            ret_repos.append(rel)
-                state["pending_correction"] = "\n".join(lines)
-                state["pending_findings_structured"] = structured
-                state["last_rejected_findings"] = copy.deepcopy(structured)
-                state.pop("last_rejected_tree_sha256", None)
-                state.pop("pending_dispute_context", None)
-                state["phase"] = "executor"
-                state["active_attempt"] = None
-                if state.get("workspace_root"):
-                    state["correction_repos"] = ret_repos or scope_rels
-                    checkpoint = (state.get("checkpoints") or [{}])[-1]
-                    if checkpoint:
-                        checkpoint["run_mode"] = "targeted"
-                    clean_map = state.setdefault("repo_clean_executor_tree", {})
-                    for rel in state["correction_repos"]:
-                        clean_map.pop(rel, None)
-            else:
-                state["pending_correction"] = None
-                state["phase"] = "evaluate"
-            state["updated_at"] = _m_runtime.utcnow()
-            _m_files.atomic_json(state_path, state)
-            _m_files.append_json(os.path.join(canonical_state, "events.jsonl"),
-                        {"time": _m_runtime.utcnow(), "kind": "late_findings_decision_resolved",
-                         "accepted": [r["id"] for r in accept_items],
-                         "returned": [r["id"] for r in return_items]})
-            return {"applied": True, "dry_run": False, "resolution_sha256": res_sha,
-                    "resolutions": items, "phase": state["phase"]}
-        upheld_items = [r for r in items if r["decision"] == "uphold"]
-        dismissed_items = [r for r in items if r["decision"] == "dismiss"]
-        upheld_ids = state.setdefault("upheld_disputed_ids", [])
-        upheld_aliases = state.setdefault("upheld_disputed_aliases", [])
-        for r in upheld_items:
-            if r["id"] not in upheld_ids:
-                upheld_ids.append(r["id"])
-            for alias in dispute_aliases(dispute_map[r["id"]]):
-                if alias not in upheld_aliases:
-                    upheld_aliases.append(alias)
-        dismissed_list = state.setdefault("dismissed_findings", [])
-        existing_dismissed = {d.get("id") for d in dismissed_list if isinstance(d, dict)}
-        for r in dismissed_items:
-            if r["id"] not in existing_dismissed:
-                f = dispute_map[r["id"]].get("finding")
-                aliases = dispute_aliases(dispute_map[r["id"]])
-                dismissed_list.append({
-                    "id": r["id"],
-                    "origin_id": dispute_map[r["id"]].get("origin_id")
-                    or (f.get("origin_id") if isinstance(f, dict) else None),
-                    "aliases": sorted(aliases),
-                    "finding": copy.deepcopy(f),
-                    "reason": r["reason"], "at": _m_runtime.utcnow()})
-        all_dismissed_aliases = _m_verdicts._dismissed_finding_aliases(state)
-        state.setdefault("finding_resolutions", []).append(
-            {"seq": len(state.get("finding_resolutions") or []) + 1, "resolutions": items,
-             "resolution_sha256": res_sha, "at": _m_runtime.utcnow()})
-        upheld_reason = {r["id"]: r["reason"] for r in upheld_items}
-        for r in upheld_items:
-            for alias in dispute_aliases(dispute_map[r["id"]]):
-                upheld_reason.setdefault(alias, r["reason"])
-        prior_struct = [item for item in (state.get("pending_findings_structured") or []) if isinstance(item, dict)]
-        merged_struct = []
-        kept_struct_ids = set()
-        for item in prior_struct:
-            iid = item.get("id")
-            iorigin = item.get("origin_id")
-            if iid in all_dismissed_aliases or (iorigin and iorigin in all_dismissed_aliases):
-                continue
-            entry = copy.deepcopy(item)
-            reason = upheld_reason.get(iid) or (upheld_reason.get(iorigin) if iorigin else None)
-            if reason and "owner_uphold_reason" not in entry:
-                entry["owner_uphold_reason"] = reason
-            merged_struct.append(entry)
-            if iid:
-                kept_struct_ids.add(iid)
-        for r in upheld_items:
-            if r["id"] in kept_struct_ids:
-                continue
-            f = dispute_map[r["id"]].get("finding") or {}
-            entry = {
-                "id": r["id"], "scenario": str(f.get("scenario") or ""), "expected": str(f.get("expected") or ""),
-                "actual": str(f.get("actual") or ""), "location": str(f.get("location") or f.get("file") or ""),
-                "owner_uphold_reason": r["reason"]}
-            if f.get("origin_id"):
-                entry["origin_id"] = str(f["origin_id"])
-            merged_struct.append(entry)
-            kept_struct_ids.add(r["id"])
-        state["pending_findings_structured"] = merged_struct
-        state["last_rejected_findings"] = [
-            item for item in (state.get("last_rejected_findings") or [])
-            if isinstance(item, dict) and item.get("id") not in all_dismissed_aliases
-            and not (item.get("origin_id") and item.get("origin_id") in all_dismissed_aliases)]
-        lines = []
-        if upheld_items:
-            lines.append("Owner UPHELD these disputed findings (fix them now; they cannot be disputed again):")
-            lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in upheld_items)
-        if dismissed_items:
-            lines.append("Owner DISMISSED these findings (owner decision: no longer blocking):")
-            lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in dismissed_items)
-        if lines:
-            state["pending_correction"] = "\n".join(lines)
-        state.pop("last_rejected_tree_sha256", None)
-        state.pop("pending_dispute_context", None)
-        state["pending_owner_action"] = None
-        state["status"] = "ready"
-        if upheld_items:
-            state["phase"] = "executor"
-            state["active_attempt"] = None
-            if state.get("workspace_root"):
-                clean_map = state.setdefault("repo_clean_executor_tree", {})
-                for rel in (state.get("correction_repos")
-                            or [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]):
-                    clean_map.pop(rel, None)
-        else:
-            active = state.get("active_attempt")
-            if isinstance(active, dict) and not active.get("executor_failure"):
-                state["phase"] = "checks"
-                active["reviews"] = []
-                active["evidence"] = None
-                active["evidence_sha256"] = None
-            else:
-                state["phase"] = "executor"
-                state["active_attempt"] = None
-        state["updated_at"] = _m_runtime.utcnow()
-        _m_files.atomic_json(state_path, state)
-        _m_files.append_json(os.path.join(canonical_state, "events.jsonl"),
-                    {"time": _m_runtime.utcnow(), "kind": "finding_disputes_resolved",
-                     "upheld": [r["id"] for r in upheld_items],
-                     "dismissed": [r["id"] for r in dismissed_items]})
+            return _resolve_late_findings_locked(state, items, dispute_map, state_path, canonical_state, res_sha)
+        upheld_items = _resolve_disputes_locked(state, items, dispute_map, state_path, canonical_state, res_sha)
     return {"applied": True, "dry_run": False, "resolution_sha256": res_sha,
             "resolutions": items, "phase": "executor" if upheld_items else "checks"}
+
+
+def _resolve_findings_digest(state, resolved_items):
+    pend = state.get("pending_owner_action") or {}
+    return _m_files.canonical_digest({
+        "kind": "resolve-findings", "run_id": state["run_id"],
+        "seq": len(state.get("finding_resolutions") or []),
+        "resolutions": resolved_items,
+        "disputes_sha256": _m_files.canonical_digest(pend.get("disputes") or [])})
+
+
+def _finding_dispute_aliases(d):
+    f = d.get("finding") or {}
+    values = [d.get("id"), d.get("origin_id")]
+    if isinstance(f, dict):
+        values.extend([f.get("id"), f.get("origin_id")])
+    return {v for v in values if isinstance(v, str) and v}
+
+
+def _resolve_findings_plan(state, raw_items):
+    pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
+    is_late = pend.get("kind") == "late_findings_decision"
+    if is_late:
+        if state.get("status") != "awaiting_owner":
+            raise _m_errors.ContractError("late_findings_decision resolution requires awaiting_owner status")
+    elif state.get("status") != "awaiting_owner" or pend.get("kind") != "finding_dispute" \
+            or not (state.get("policies") or {}).get("review_convergence"):
+        raise _m_errors.ContractError("resolve-findings requires a pending finding_dispute or late_findings_decision owner stop")
+    if is_late:
+        mapped_items = []
+        for r in raw_items:
+            dec = {"accept": "accept", "dismiss": "accept", "return": "return", "uphold": "return"}[r["decision"]]
+            mapped_items.append({"id": r["id"], "decision": dec, "reason": r["reason"]})
+        raw_use = mapped_items
+    else:
+        if any(r["decision"] not in ("uphold", "dismiss") for r in raw_items):
+            raise _m_errors.ContractError("finding_dispute resolution decision must be uphold or dismiss")
+        raw_use = raw_items
+    disputes = pend.get("disputes") or []
+    pend_by_id = {d["id"]: d for d in disputes if isinstance(d, dict) and d.get("id")}
+    pend_origin = {}
+    for d in disputes:
+        if not isinstance(d, dict) or not d.get("id"):
+            continue
+        for oid in {d.get("origin_id"), (d.get("finding") or {}).get("origin_id")}:
+            if isinstance(oid, str) and oid:
+                pend_origin.setdefault(oid, set()).add(d["id"])
+    out = []
+    seen_canon = set()
+    for r in raw_use:
+        rid = r["id"]
+        if rid in pend_by_id:
+            canon = rid
+        elif rid in pend_origin:
+            if len(pend_origin[rid]) != 1:
+                raise _m_errors.ContractError(f"ambiguous resolution id {rid!r}; use the exact finding tracking ID")
+            canon = next(iter(pend_origin[rid]))
+        else:
+            raise _m_errors.ContractError(f"resolution id {rid!r} does not name a pending disputed finding")
+        if canon in seen_canon:
+            raise _m_errors.ContractError(f"duplicate resolution for finding {canon}")
+        seen_canon.add(canon)
+        out.append({"id": canon, "decision": r["decision"], "reason": r["reason"]})
+    pending_ids = set(pend_by_id)
+    if pending_ids != {r["id"] for r in out}:
+        raise _m_errors.ContractError(f"resolutions must cover exactly the pending disputed IDs: {sorted(pending_ids)}")
+    return sorted(out, key=lambda r: r["id"])
+
+
+def _resolve_late_findings_locked(state, items, dispute_map, state_path, canonical_state, res_sha):
+    resolved_map = state.setdefault("late_findings_resolved_keys", {})
+    late_entries = state.get("late_findings") or []
+    accept_items = [r for r in items if r["decision"] == "accept"]
+    return_items = [r for r in items if r["decision"] == "return"]
+    for r in accept_items:
+        f = dispute_map[r["id"]].get("finding") or {}
+        k = _m_verdicts.late_finding_key(f)
+        resolved_map[k] = {"resolution": "accepted", "reason": r["reason"], "at": _m_runtime.utcnow()}
+        state.setdefault("accepted_late_findings", []).append(
+            {"id": r["id"], "key": k, "reason": r["reason"], "at": _m_runtime.utcnow()})
+    for r in return_items:
+        f = dispute_map[r["id"]].get("finding") or {}
+        k = _m_verdicts.late_finding_key(f)
+        resolved_map[k] = {"resolution": "returned_to_executor", "reason": r["reason"], "at": _m_runtime.utcnow()}
+    for entry in late_entries:
+        if isinstance(entry, dict):
+            k = _m_verdicts.late_finding_key(entry)
+            hit = next((r for r in items if _m_verdicts.late_finding_key(dispute_map[r["id"]].get("finding") or {}) == k), None)
+            if hit is not None:
+                entry["late_status"] = "accepted" if hit["decision"] == "accept" else "returned"
+                entry["owner_reason"] = hit["reason"]
+    state.setdefault("finding_resolutions", []).append(
+        {"seq": len(state.get("finding_resolutions") or []) + 1, "resolutions": items,
+         "resolution_sha256": res_sha, "kind": "late_findings_decision", "at": _m_runtime.utcnow()})
+    state["pending_owner_action"] = None
+    state["status"] = "ready"
+    if return_items:
+        lines = ["Owner RETURNED these late P1 findings (fix them now):"]
+        structured = []
+        ret_repos = []
+        scope_rels = [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]
+        for r in return_items:
+            f = copy.deepcopy(dispute_map[r["id"]].get("finding") or {})
+            lines.append(f"- [{r['id']}] owner reason: {r['reason']} | expected={f.get('expected')} "
+                         f"actual={f.get('actual')} file={f.get('file') or f.get('location')}")
+            sitem = {"id": str(f.get("id") or r["id"]), "scenario": str(f.get("scenario") or ""),
+                     "expected": str(f.get("expected") or ""), "actual": str(f.get("actual") or ""),
+                     "location": str(f.get("location") or f.get("file") or ""),
+                     "owner_uphold_reason": r["reason"]}
+            if f.get("origin_id"):
+                sitem["origin_id"] = str(f["origin_id"])
+            structured.append(sitem)
+            fpath = str(f.get("file") or "").split(":", 1)[0].strip()
+            for rel in scope_rels:
+                if (fpath == rel or fpath.startswith(rel + "/") or f.get("repo") == rel) and rel not in ret_repos:
+                    ret_repos.append(rel)
+        state["pending_correction"] = "\n".join(lines)
+        state["pending_findings_structured"] = structured
+        state["last_rejected_findings"] = copy.deepcopy(structured)
+        state.pop("last_rejected_tree_sha256", None)
+        state.pop("pending_dispute_context", None)
+        state["phase"] = "executor"
+        state["active_attempt"] = None
+        if state.get("workspace_root"):
+            state["correction_repos"] = ret_repos or scope_rels
+            checkpoint = (state.get("checkpoints") or [{}])[-1]
+            if checkpoint:
+                checkpoint["run_mode"] = "targeted"
+            clean_map = state.setdefault("repo_clean_executor_tree", {})
+            for rel in state["correction_repos"]:
+                clean_map.pop(rel, None)
+    else:
+        state["pending_correction"] = None
+        state["phase"] = "evaluate"
+    state["updated_at"] = _m_runtime.utcnow()
+    _m_files.atomic_json(state_path, state)
+    _m_files.append_json(os.path.join(canonical_state, "events.jsonl"),
+                {"time": _m_runtime.utcnow(), "kind": "late_findings_decision_resolved",
+                 "accepted": [r["id"] for r in accept_items],
+                 "returned": [r["id"] for r in return_items]})
+    return {"applied": True, "dry_run": False, "resolution_sha256": res_sha,
+            "resolutions": items, "phase": state["phase"]}
+
+
+def _resolve_disputes_locked(state, items, dispute_map, state_path, canonical_state, res_sha):
+    upheld_items = [r for r in items if r["decision"] == "uphold"]
+    dismissed_items = [r for r in items if r["decision"] == "dismiss"]
+    upheld_ids = state.setdefault("upheld_disputed_ids", [])
+    upheld_aliases = state.setdefault("upheld_disputed_aliases", [])
+    for r in upheld_items:
+        if r["id"] not in upheld_ids:
+            upheld_ids.append(r["id"])
+        for alias in _finding_dispute_aliases(dispute_map[r["id"]]):
+            if alias not in upheld_aliases:
+                upheld_aliases.append(alias)
+    dismissed_list = state.setdefault("dismissed_findings", [])
+    existing_dismissed = {d.get("id") for d in dismissed_list if isinstance(d, dict)}
+    for r in dismissed_items:
+        if r["id"] not in existing_dismissed:
+            f = dispute_map[r["id"]].get("finding")
+            aliases = _finding_dispute_aliases(dispute_map[r["id"]])
+            dismissed_list.append({
+                "id": r["id"],
+                "origin_id": dispute_map[r["id"]].get("origin_id")
+                or (f.get("origin_id") if isinstance(f, dict) else None),
+                "aliases": sorted(aliases),
+                "finding": copy.deepcopy(f),
+                "reason": r["reason"], "at": _m_runtime.utcnow()})
+    all_dismissed_aliases = _m_verdicts._dismissed_finding_aliases(state)
+    state.setdefault("finding_resolutions", []).append(
+        {"seq": len(state.get("finding_resolutions") or []) + 1, "resolutions": items,
+         "resolution_sha256": res_sha, "at": _m_runtime.utcnow()})
+    _merge_upheld_findings_struct(state, upheld_items, dispute_map, all_dismissed_aliases)
+    lines = []
+    if upheld_items:
+        lines.append("Owner UPHELD these disputed findings (fix them now; they cannot be disputed again):")
+        lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in upheld_items)
+    if dismissed_items:
+        lines.append("Owner DISMISSED these findings (owner decision: no longer blocking):")
+        lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in dismissed_items)
+    if lines:
+        state["pending_correction"] = "\n".join(lines)
+    state.pop("last_rejected_tree_sha256", None)
+    state.pop("pending_dispute_context", None)
+    state["pending_owner_action"] = None
+    state["status"] = "ready"
+    if upheld_items:
+        state["phase"] = "executor"
+        state["active_attempt"] = None
+        if state.get("workspace_root"):
+            clean_map = state.setdefault("repo_clean_executor_tree", {})
+            for rel in (state.get("correction_repos")
+                        or [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]):
+                clean_map.pop(rel, None)
+    else:
+        active = state.get("active_attempt")
+        if isinstance(active, dict) and not active.get("executor_failure"):
+            state["phase"] = "checks"
+            active["reviews"] = []
+            active["evidence"] = None
+            active["evidence_sha256"] = None
+        else:
+            state["phase"] = "executor"
+            state["active_attempt"] = None
+    state["updated_at"] = _m_runtime.utcnow()
+    _m_files.atomic_json(state_path, state)
+    _m_files.append_json(os.path.join(canonical_state, "events.jsonl"),
+                {"time": _m_runtime.utcnow(), "kind": "finding_disputes_resolved",
+                 "upheld": [r["id"] for r in upheld_items],
+                 "dismissed": [r["id"] for r in dismissed_items]})
+    return upheld_items
+
+
+def _merge_upheld_findings_struct(state, upheld_items, dispute_map, all_dismissed_aliases):
+    upheld_reason = {r["id"]: r["reason"] for r in upheld_items}
+    for r in upheld_items:
+        for alias in _finding_dispute_aliases(dispute_map[r["id"]]):
+            upheld_reason.setdefault(alias, r["reason"])
+    prior_struct = [item for item in (state.get("pending_findings_structured") or []) if isinstance(item, dict)]
+    merged_struct = []
+    kept_struct_ids = set()
+    for item in prior_struct:
+        iid = item.get("id")
+        iorigin = item.get("origin_id")
+        if iid in all_dismissed_aliases or (iorigin and iorigin in all_dismissed_aliases):
+            continue
+        entry = copy.deepcopy(item)
+        reason = upheld_reason.get(iid) or (upheld_reason.get(iorigin) if iorigin else None)
+        if reason and "owner_uphold_reason" not in entry:
+            entry["owner_uphold_reason"] = reason
+        merged_struct.append(entry)
+        if iid:
+            kept_struct_ids.add(iid)
+    for r in upheld_items:
+        if r["id"] in kept_struct_ids:
+            continue
+        f = dispute_map[r["id"]].get("finding") or {}
+        entry = {
+            "id": r["id"], "scenario": str(f.get("scenario") or ""), "expected": str(f.get("expected") or ""),
+            "actual": str(f.get("actual") or ""), "location": str(f.get("location") or f.get("file") or ""),
+            "owner_uphold_reason": r["reason"]}
+        if f.get("origin_id"):
+            entry["origin_id"] = str(f["origin_id"])
+        merged_struct.append(entry)
+        kept_struct_ids.add(r["id"])
+    state["pending_findings_structured"] = merged_struct
+    state["last_rejected_findings"] = [
+        item for item in (state.get("last_rejected_findings") or [])
+        if isinstance(item, dict) and item.get("id") not in all_dismissed_aliases
+        and not (item.get("origin_id") and item.get("origin_id") in all_dismissed_aliases)]
 
 
 def answer_spec_gap_action(state_dir, answers_file=None, confirm_sha256=None, dry_run=False,

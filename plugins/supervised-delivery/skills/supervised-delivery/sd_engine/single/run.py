@@ -55,6 +55,50 @@ class SingleRunMixin:
                 os.unlink(path)
 
     def run_state_machine(self):
+        rc = self._run_preflight_recovery()
+        if rc is not None:
+            return rc
+        force_next_plan = False
+        while True:
+            if self.state.get("status") in ("blocked_budget", "awaiting_owner", "needs_input") \
+                    or self.state.get("phase") in ("awaiting_owner",):
+                return 5
+            phase = self.state["phase"]
+            if phase == "plan":
+                plan_out = self._run_plan_phase(force_next_plan)
+                force_next_plan = False
+                if plan_out == "force_plan":
+                    force_next_plan = True
+                    continue
+                if plan_out is not None:
+                    return plan_out
+                continue
+            checkpoint = self.state["checkpoints"][-1]
+            if phase == "applying":
+                rc = self._run_applying_phase(checkpoint)
+                if rc is not None:
+                    return rc
+                continue
+            if phase == "executor":
+                if checkpoint.get("parallel"):
+                    self.parallel_executor_turn(checkpoint)
+                else:
+                    self.executor_turn(checkpoint, self.state["pending_instruction"], self.state["pending_correction"])
+                continue
+            if phase == "checks":
+                self.checks_turn(checkpoint)
+                continue
+            if phase == "review":
+                self.review_phase(checkpoint)
+                continue
+            if phase == "evaluate":
+                rc = self._run_evaluate_phase(checkpoint)
+                if rc is not None:
+                    return rc
+                continue
+            raise _m_errors.DeliveryError(f"unknown saved phase: {phase}")
+
+    def _run_preflight_recovery(self):
         if self.state["phase"] == "completed" or self.state["status"] == "completed":
             return 0
         if self.state["status"] == "failed":
@@ -88,6 +132,13 @@ class SingleRunMixin:
         if self.state["phase"] == "awaiting_owner" or self.state["status"] == "awaiting_owner":
             return 5
         self.verify_interrupted_read_only()
+        self._recover_interrupted_executor()
+        if self.state.get("status") != "awaiting_owner" and self.state.get("phase") != "awaiting_owner":
+            self.state["status"] = "running"
+        self.save()
+        return None
+
+    def _recover_interrupted_executor(self):
         if self.state["phase"] == "executor" and self.state["active_attempt"] is not None \
                 and not self.state["active_attempt"].get("parallel") \
                 and self.retry_allowed(self.state["active_attempt"]["executor_log"]):
@@ -145,301 +196,287 @@ class SingleRunMixin:
                 self.state["phase"] = "checks"
                 self.event("executor_interruption_recovered_without_repeating_stage")
             self.save()
-        if self.state.get("status") != "awaiting_owner" and self.state.get("phase") != "awaiting_owner":
-            self.state["status"] = "running"
+
+    def _run_plan_phase(self, force_next_plan):
+        decision = self.controller_decision("plan", force_new=True) if force_next_plan \
+            else self.controller_decision("plan")
+        self.state["pending_controller_decision"] = None
+        if decision["action"] == "needs_authorization":
+            self.state["pending_owner_action"] = decision["required_action"]
+            self.state["phase"] = "awaiting_owner"
+            self.state["status"] = "awaiting_owner"
+            self.event("owner_authorization_required", action=decision["required_action"])
+            self.save()
+            return 5
+        number = self.state["current_checkpoint"] + 1
+        decision_stages = decision.get("stages") or []
+        matrix_rows = list(decision.get("matrix_rows") or [])
+        for stage in decision_stages:
+            for row_id in stage.get("matrix_rows") or []:
+                if row_id not in matrix_rows:
+                    matrix_rows.append(row_id)
+        checkpoint = {"number": number, "name": decision["checkpoint"], "instruction": decision["instruction"],
+                      "final": decision["final"], "checks": decision["checks"], "artifacts": decision["artifacts"],
+                      "attempts": [], "matrix_rows": matrix_rows}
+        if len(decision_stages) > 1:
+            checkpoint["stages"] = copy.deepcopy(decision_stages)
+            checkpoint["parallel"] = True
+            checkpoint["required_changes"] = copy.deepcopy(decision.get("required_changes", []))
+        merged_matrix = _m_matrix.merge_contract_matrix(
+            self.state.get("contract_matrix"), decision.get("contract_matrix"))
+        matrix_gate_applies = self.policy("matrix_gate") \
+            and self.contract.get("task_size", "M") in ("M", "L") \
+            and not self.state.get("matrix_gate_done")
+        if matrix_gate_applies:
+            return self._run_plan_matrix_gate(checkpoint, decision, merged_matrix)
+        next_state = copy.deepcopy(self.state)
+        next_state["contract_matrix"] = _m_matrix.merge_contract_matrix(
+            self.state.get("contract_matrix"), decision.get("contract_matrix"))
+        next_state["checkpoints"].append(checkpoint)
+        next_state.update({"current_checkpoint": number, "pending_instruction": decision["instruction"],
+                           "pending_correction": None, "phase": "executor"})
+        self.state = next_state
         self.save()
-        force_next_plan = False
-        while True:
-            if self.state.get("status") in ("blocked_budget", "awaiting_owner", "needs_input") \
-                    or self.state.get("phase") in ("awaiting_owner",):
+        return None
+
+    def _run_plan_matrix_gate(self, checkpoint, decision, merged_matrix):
+        if not merged_matrix:
+            attempts = int(self.state.get("matrix_controller_empty_attempts") or 0) + 1
+            self.state["matrix_controller_empty_attempts"] = attempts
+            if attempts >= 3:
+                self._single_matrix_gate_stop(
+                    "controller_empty_matrix",
+                    "Controller returned an empty Contract Matrix after protocol retries; "
+                    "an M/L run requires a non-empty matrix and owner matrix approval before execution.")
                 return 5
-            phase = self.state["phase"]
-            if phase == "plan":
-                decision = self.controller_decision("plan", force_new=True) if force_next_plan \
-                    else self.controller_decision("plan")
-                force_next_plan = False
-                self.state["pending_controller_decision"] = None
-                if decision["action"] == "needs_authorization":
-                    self.state["pending_owner_action"] = decision["required_action"]
-                    self.state["phase"] = "awaiting_owner"
-                    self.state["status"] = "awaiting_owner"
-                    self.event("owner_authorization_required", action=decision["required_action"])
-                    self.save()
-                    return 5
-                number = self.state["current_checkpoint"] + 1
-                decision_stages = decision.get("stages") or []
-                matrix_rows = list(decision.get("matrix_rows") or [])
-                for stage in decision_stages:
-                    for row_id in stage.get("matrix_rows") or []:
-                        if row_id not in matrix_rows:
-                            matrix_rows.append(row_id)
-                checkpoint = {"number": number, "name": decision["checkpoint"], "instruction": decision["instruction"],
-                              "final": decision["final"], "checks": decision["checks"], "artifacts": decision["artifacts"],
-                              "attempts": [], "matrix_rows": matrix_rows}
-                if len(decision_stages) > 1:
-                    checkpoint["stages"] = copy.deepcopy(decision_stages)
-                    checkpoint["parallel"] = True
-                    checkpoint["required_changes"] = copy.deepcopy(decision.get("required_changes", []))
-                merged_matrix = _m_matrix.merge_contract_matrix(
-                    self.state.get("contract_matrix"), decision.get("contract_matrix"))
-                matrix_gate_applies = self.policy("matrix_gate") \
-                    and self.contract.get("task_size", "M") in ("M", "L") \
-                    and not self.state.get("matrix_gate_done")
-                if matrix_gate_applies and not merged_matrix:
-                    attempts = int(self.state.get("matrix_controller_empty_attempts") or 0) + 1
-                    self.state["matrix_controller_empty_attempts"] = attempts
-                    if attempts >= 3:
-                        self._single_matrix_gate_stop(
-                            "controller_empty_matrix",
-                            "Controller returned an empty Contract Matrix after protocol retries; "
-                            "an M/L run requires a non-empty matrix and owner matrix approval before execution.")
-                        return 5
-                    self.state["matrix_gate_feedback"] = [
-                        "MATRIX GATE PROTOCOL: your plan had an empty contract_matrix for an M/L task. "
-                        "Return an execute plan with a non-empty top-level contract_matrix array of full row objects "
-                        "and matrix_rows referencing those IDs; re-emit contract_matrix on this corrective plan."]
-                    self.state["pending_controller_decision"] = None
-                    self.save()
-                    force_next_plan = True
-                    continue
-                if matrix_gate_applies and merged_matrix:
-                    self.state["matrix_controller_empty_attempts"] = 0
-                    self.state["contract_matrix"] = merged_matrix
-                    matrix_path = os.path.join(self.state_dir, "contract-matrix.json")
-                    _m_files.atomic_json(matrix_path, merged_matrix)
-                    if not isinstance(self.contract.get("architect"), dict):
-                        self.state["matrix_gate_feedback"] = None
-                        self._single_matrix_gate_stop(
-                            "missing_architect",
-                            "Matrix gate requires contract.architect, but this contract has no architect role. "
-                            "Amend the contract to add an architect role before approving the matrix.")
-                        return 5
-                    self.state["matrix_gate_feedback"] = None
-                    arch_cand = None
-                    arch_err = None
-                    feedback_lines = None
-                    for arch_attempt in range(1, 4):
-                        self.state["matrix_architect_protocol_attempts"] = arch_attempt
-                        if feedback_lines is not None:
-                            self.state["matrix_gate_feedback"] = feedback_lines
-                        self.save()
-                        arch_cand, arch_err = self.architect_turn(
-                            self._single_repo_matrix_review_prompt(merged_matrix))
-                        if arch_err is None:
-                            shape_err = _m_phase0_brief.validate_architect_review(arch_cand)
-                            if shape_err:
-                                arch_err, arch_cand = shape_err, None
-                        if arch_err is None:
-                            break
-                        feedback_lines = [
-                            f"ARCHITECT PROTOCOL RETRY: previous response failed protocol validation: {arch_err}. "
-                            "Return ONE JSON object with decision 'approve' (empty findings; remarks in notes) or "
-                            "'reject' (non-empty blocking findings), and notes as an array of strings."]
-                        self.state["matrix_architect_last"] = {"decision": "invalid", "error": arch_err}
-                    if arch_err is not None:
-                        self._single_matrix_gate_stop("architect_protocol", arch_err)
-                        return 5
-                    self.state["matrix_architect_protocol_attempts"] = 0
-                    self.state["matrix_architect_last"] = arch_cand
-                    if arch_cand.get("decision") == "reject":
-                        rounds = int(self.state.get("matrix_gate_rounds") or 0) + 1
-                        self.state["matrix_gate_rounds"] = rounds
-                        if rounds < 2:
-                            self.state["matrix_gate_feedback"] = copy.deepcopy(arch_cand.get("findings") or [])
-                            self.save()
-                            force_next_plan = True
-                            continue
-                    self.state["matrix_gate_feedback"] = None
-                    self.state["matrix_gate_checkpoint"] = checkpoint
-                    self.state["matrix_gate_done"] = True
-                    self.state.update({
-                        "status": "awaiting_owner", "phase": "awaiting_owner",
-                        "pending_owner_action": {
-                            "kind": "matrix_approval", "matrix_path": matrix_path,
-                            "matrix_sha256": _m_files.canonical_digest(merged_matrix),
-                            "gate_id": _m_files.canonical_digest({"rows": merged_matrix,
-                                                         "run_id": self.state["run_id"]})[:16],
-                            "architect_review": self.state["matrix_architect_last"],
-                        }})
-                    self.event("matrix_approval_required")
-                    self.save()
-                    return 5
-                next_state = copy.deepcopy(self.state)
-                next_state["contract_matrix"] = _m_matrix.merge_contract_matrix(
-                    self.state.get("contract_matrix"), decision.get("contract_matrix"))
-                next_state["checkpoints"].append(checkpoint)
-                next_state.update({"current_checkpoint": number, "pending_instruction": decision["instruction"],
-                                   "pending_correction": None, "phase": "executor"})
-                self.state = next_state
+            self.state["matrix_gate_feedback"] = [
+                "MATRIX GATE PROTOCOL: your plan had an empty contract_matrix for an M/L task. "
+                "Return an execute plan with a non-empty top-level contract_matrix array of full row objects "
+                "and matrix_rows referencing those IDs; re-emit contract_matrix on this corrective plan."]
+            self.state["pending_controller_decision"] = None
+            self.save()
+            return "force_plan"
+        self.state["matrix_controller_empty_attempts"] = 0
+        self.state["contract_matrix"] = merged_matrix
+        matrix_path = os.path.join(self.state_dir, "contract-matrix.json")
+        _m_files.atomic_json(matrix_path, merged_matrix)
+        if not isinstance(self.contract.get("architect"), dict):
+            self.state["matrix_gate_feedback"] = None
+            self._single_matrix_gate_stop(
+                "missing_architect",
+                "Matrix gate requires contract.architect, but this contract has no architect role. "
+                "Amend the contract to add an architect role before approving the matrix.")
+            return 5
+        self.state["matrix_gate_feedback"] = None
+        arch_cand = None
+        arch_err = None
+        feedback_lines = None
+        for arch_attempt in range(1, 4):
+            self.state["matrix_architect_protocol_attempts"] = arch_attempt
+            if feedback_lines is not None:
+                self.state["matrix_gate_feedback"] = feedback_lines
+            self.save()
+            arch_cand, arch_err = self.architect_turn(
+                self._single_repo_matrix_review_prompt(merged_matrix))
+            if arch_err is None:
+                shape_err = _m_phase0_brief.validate_architect_review(arch_cand)
+                if shape_err:
+                    arch_err, arch_cand = shape_err, None
+            if arch_err is None:
+                break
+            feedback_lines = [
+                f"ARCHITECT PROTOCOL RETRY: previous response failed protocol validation: {arch_err}. "
+                "Return ONE JSON object with decision 'approve' (empty findings; remarks in notes) or "
+                "'reject' (non-empty blocking findings), and notes as an array of strings."]
+            self.state["matrix_architect_last"] = {"decision": "invalid", "error": arch_err}
+        if arch_err is not None:
+            self._single_matrix_gate_stop("architect_protocol", arch_err)
+            return 5
+        self.state["matrix_architect_protocol_attempts"] = 0
+        self.state["matrix_architect_last"] = arch_cand
+        if arch_cand.get("decision") == "reject":
+            rounds = int(self.state.get("matrix_gate_rounds") or 0) + 1
+            self.state["matrix_gate_rounds"] = rounds
+            if rounds < 2:
+                self.state["matrix_gate_feedback"] = copy.deepcopy(arch_cand.get("findings") or [])
                 self.save()
+                return "force_plan"
+        self.state["matrix_gate_feedback"] = None
+        self.state["matrix_gate_checkpoint"] = checkpoint
+        self.state["matrix_gate_done"] = True
+        self.state.update({
+            "status": "awaiting_owner", "phase": "awaiting_owner",
+            "pending_owner_action": {
+                "kind": "matrix_approval", "matrix_path": matrix_path,
+                "matrix_sha256": _m_files.canonical_digest(merged_matrix),
+                "gate_id": _m_files.canonical_digest({"rows": merged_matrix,
+                                             "run_id": self.state["run_id"]})[:16],
+                "architect_review": self.state["matrix_architect_last"],
+            }})
+        self.event("matrix_approval_required")
+        self.save()
+        return 5
+
+    def _run_applying_phase(self, checkpoint):
+        if self.state.get("pending_completion") \
+                and self._maybe_start_test_ratio_prompt(checkpoint) == "started":
+            return None
+        if self.state.get("pending_completion") \
+                and self._late_findings_before_completion(checkpoint, "applying") == "started":
+            return None
+        applied = _m_files.load_json(os.path.join(self.state_dir, "applied.json"))
+        self.recover_apply_journal(applied)
+        accepted_attempt = checkpoint["attempts"][-1]
+        if accepted_attempt.get("decision") != "accepted" \
+                or accepted_attempt.get("number") != self.state["active_attempt"]["number"] \
+                or accepted_attempt.get("evidence") != self.state["current_evidence"] \
+                or not isinstance(accepted_attempt.get("evidence_sha256"), str) \
+                or not isinstance(accepted_attempt.get("tree_sha256"), str):
+            raise _m_errors.DeliveryError("applying state has no matching accepted attempt")
+        evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
+        with open(evidence_path, "rb") as stream:
+            evidence_bytes = stream.read()
+        if hashlib.sha256(evidence_bytes).hexdigest() != accepted_attempt["evidence_sha256"]:
+            raise _m_errors.DeliveryError("accepted evidence changed after the controller decision; nothing was applied")
+        try:
+            evidence = json.loads(evidence_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _m_errors.DeliveryError("accepted evidence is not valid UTF-8 JSON") from exc
+        self.verify_evidence_logs(evidence)
+        if (evidence.get("rollout_identity") or {}).get("status") != "verified":
+            raise _m_errors.DeliveryError("accepted evidence lacks verified Codex rollout identity; nothing was applied")
+        self.verify_acceptance_identities(evidence)
+        if evidence["tree_sha256"] != accepted_attempt["tree_sha256"]:
+            raise _m_errors.DeliveryError("accepted evidence names a different workspace tree; nothing was applied")
+        self.apply_accepted(accepted_attempt["tree_sha256"])
+        self.finish_accepted()
+        if self.state["status"] == "completed":
+            return 0
+        return None
+
+    def _run_evaluate_phase(self, checkpoint):
+        active = self.state["active_attempt"]
+        if self.state.get("late_batch_active") and active.get("reviews"):
+            rc_late = self._finish_late_findings_batch_round(checkpoint)
+            if rc_late is not None:
+                return rc_late
+            return None
+        evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
+        with open(evidence_path, "rb") as stream:
+            evidence_bytes = stream.read()
+        evidence_sha256 = hashlib.sha256(evidence_bytes).hexdigest()
+        if evidence_sha256 != active["evidence_sha256"]:
+            raise _m_errors.DeliveryError("published evidence changed before controller evaluation")
+        try:
+            evidence = json.loads(evidence_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _m_errors.DeliveryError("published evidence is not valid UTF-8 JSON") from exc
+        self.verify_evidence_logs(evidence)
+        current = self.snapshot_for(self.repository)
+        current_hash = hashlib.sha256(_m_runtime.json_text(current).encode("utf-8")).hexdigest()
+        if current_hash != evidence["tree_sha256"]:
+            self.invalidate_active_evidence()
+            self.state["phase"] = "checks"
+            self.event("stale_evidence_invalidated", checkpoint=checkpoint["number"])
+            self.save()
+            return None
+        if self.policy("controller_review_policy") == "aggregate":
+            self._evaluate_aggregate_gate(checkpoint, active, evidence, evidence_sha256, current)
+            return None
+        return self._evaluate_controller_decision(checkpoint, active, evidence, evidence_sha256, evidence_path, current)
+
+    def _evaluate_aggregate_gate(self, checkpoint, active, evidence, evidence_sha256, current):
+        accepted = bool(evidence.get("deterministic_ok")) \
+            and (evidence.get("rollout_identity") or {}).get("status") == "verified"
+        if accepted:
+            attempt = {"number": active["number"], "decision": "accepted",
+                       "evidence": self.state["current_evidence"],
+                       "evidence_sha256": evidence_sha256, "tree_sha256": evidence["tree_sha256"],
+                       "review_summary": _m_history.attempt_review_summary(evidence),
+                       "decision_source": "gate_aggregate"}
+            next_state = copy.deepcopy(self.state)
+            next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
+            next_state["checkpoints"][-1]["attempts"].append(attempt)
+            next_state.update({"pending_controller_decision": None,
+                               "pending_completion": bool(checkpoint["final"]), "phase": "applying"})
+            self.state = next_state
+            self.event("checkpoint_accepted", checkpoint=checkpoint["number"], attempt=attempt["number"])
+            self.save()
+            return
+        lines = []
+        for review in active.get("reviews", []):
+            verdict = review.get("verdict")
+            if not isinstance(verdict, dict) or verdict.get("verdict") != "reject":
                 continue
-            checkpoint = self.state["checkpoints"][-1]
-            if phase == "applying":
-                if self.state.get("pending_completion") \
-                        and self._maybe_start_test_ratio_prompt(checkpoint) == "started":
-                    continue
-                if self.state.get("pending_completion") \
-                        and self._late_findings_before_completion(checkpoint, "applying") == "started":
-                    continue
-                applied = _m_files.load_json(os.path.join(self.state_dir, "applied.json"))
-                self.recover_apply_journal(applied)
-                accepted_attempt = checkpoint["attempts"][-1]
-                if accepted_attempt.get("decision") != "accepted" \
-                        or accepted_attempt.get("number") != self.state["active_attempt"]["number"] \
-                        or accepted_attempt.get("evidence") != self.state["current_evidence"] \
-                        or not isinstance(accepted_attempt.get("evidence_sha256"), str) \
-                        or not isinstance(accepted_attempt.get("tree_sha256"), str):
-                    raise _m_errors.DeliveryError("applying state has no matching accepted attempt")
-                evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
-                with open(evidence_path, "rb") as stream:
-                    evidence_bytes = stream.read()
-                if hashlib.sha256(evidence_bytes).hexdigest() != accepted_attempt["evidence_sha256"]:
-                    raise _m_errors.DeliveryError("accepted evidence changed after the controller decision; nothing was applied")
-                try:
-                    evidence = json.loads(evidence_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise _m_errors.DeliveryError("accepted evidence is not valid UTF-8 JSON") from exc
-                self.verify_evidence_logs(evidence)
-                if (evidence.get("rollout_identity") or {}).get("status") != "verified":
-                    raise _m_errors.DeliveryError("accepted evidence lacks verified Codex rollout identity; nothing was applied")
-                self.verify_acceptance_identities(evidence)
-                if evidence["tree_sha256"] != accepted_attempt["tree_sha256"]:
-                    raise _m_errors.DeliveryError("accepted evidence names a different workspace tree; nothing was applied")
-                self.apply_accepted(accepted_attempt["tree_sha256"])
-                self.finish_accepted()
-                if self.state["status"] == "completed":
-                    return 0
-                continue
-            if phase == "executor":
-                if checkpoint.get("parallel"):
-                    self.parallel_executor_turn(checkpoint)
+            reviewer_lines = []
+            for finding in verdict.get("findings") or []:
+                if isinstance(finding, dict):
+                    reviewer_lines.append(
+                        f"[{finding.get('id')}] ({finding.get('severity')}, {finding.get('spec_ref')}, "
+                        f"{finding.get('file')}): {finding.get('expected')} -> {finding.get('actual')}; "
+                        f"fix: {finding.get('minimal_fix')}")
                 else:
-                    self.executor_turn(checkpoint, self.state["pending_instruction"], self.state["pending_correction"])
-                continue
-            if phase == "checks":
-                self.checks_turn(checkpoint)
-                continue
-            if phase == "review":
-                self.review_phase(checkpoint)
-                continue
-            if phase == "evaluate":
-                active = self.state["active_attempt"]
-                if self.state.get("late_batch_active") and active.get("reviews"):
-                    rc_late = self._finish_late_findings_batch_round(checkpoint)
-                    if rc_late is not None:
-                        return rc_late
-                    continue
-                evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
-                with open(evidence_path, "rb") as stream:
-                    evidence_bytes = stream.read()
-                evidence_sha256 = hashlib.sha256(evidence_bytes).hexdigest()
-                if evidence_sha256 != active["evidence_sha256"]:
-                    raise _m_errors.DeliveryError("published evidence changed before controller evaluation")
-                try:
-                    evidence = json.loads(evidence_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise _m_errors.DeliveryError("published evidence is not valid UTF-8 JSON") from exc
-                self.verify_evidence_logs(evidence)
-                current = self.snapshot_for(self.repository)
-                current_hash = hashlib.sha256(_m_runtime.json_text(current).encode("utf-8")).hexdigest()
-                if current_hash != evidence["tree_sha256"]:
-                    self.invalidate_active_evidence()
-                    self.state["phase"] = "checks"
-                    self.event("stale_evidence_invalidated", checkpoint=checkpoint["number"])
-                    self.save()
-                    continue
-                if self.policy("controller_review_policy") == "aggregate":
-                    accepted = bool(evidence.get("deterministic_ok")) \
-                        and (evidence.get("rollout_identity") or {}).get("status") == "verified"
-                    if accepted:
-                        attempt = {"number": active["number"], "decision": "accepted",
-                                   "evidence": self.state["current_evidence"],
-                                   "evidence_sha256": evidence_sha256, "tree_sha256": evidence["tree_sha256"],
-                                   "review_summary": _m_history.attempt_review_summary(evidence),
-                                   "decision_source": "gate_aggregate"}
-                        next_state = copy.deepcopy(self.state)
-                        next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
-                        next_state["checkpoints"][-1]["attempts"].append(attempt)
-                        next_state.update({"pending_controller_decision": None,
-                                           "pending_completion": bool(checkpoint["final"]), "phase": "applying"})
-                        self.state = next_state
-                        self.event("checkpoint_accepted", checkpoint=checkpoint["number"], attempt=attempt["number"])
-                        self.save()
-                        continue
-                    lines = []
-                    for review in active.get("reviews", []):
-                        verdict = review.get("verdict")
-                        if not isinstance(verdict, dict) or verdict.get("verdict") != "reject":
-                            continue
-                        reviewer_lines = []
-                        for finding in verdict.get("findings") or []:
-                            if isinstance(finding, dict):
-                                reviewer_lines.append(
-                                    f"[{finding.get('id')}] ({finding.get('severity')}, {finding.get('spec_ref')}, "
-                                    f"{finding.get('file')}): {finding.get('expected')} -> {finding.get('actual')}; "
-                                    f"fix: {finding.get('minimal_fix')}")
-                            else:
-                                reviewer_lines.append(str(finding))
-                        if reviewer_lines:
-                            lines.append(f"Reviewer {review.get('id')}: {verdict.get('summary', '')}".rstrip())
-                            lines.extend("- " + item for item in reviewer_lines)
-                    if not lines:
-                        lines = list(evidence.get("failures") or [])
-                        lines.extend((evidence.get("deterministic_review") or {}).get("violations") or [])
-                    if not lines:
-                        lines.append(self.correction_for(evidence, {}))
-                    bounded_lines = [_m_runtime.utf8_byte_prefix(str(line), 1200) for line in lines]
-                    correction = _m_runtime.utf8_byte_prefix("\n".join(bounded_lines), 32000)
-                    self.record_product_rejection(checkpoint, evidence_sha256, correction,
-                                                  "reviewer_reject_aggregate")
-                    continue
-                decision = self.controller_decision("evaluate", evidence, evidence_sha256)
-                if _m_files.sha256_file(evidence_path) != evidence_sha256:
-                    raise _m_errors.DeliveryError("evidence changed during controller evaluation; its decision was not applied")
-                self.verify_evidence_logs(evidence)
-                if decision["action"] == "needs_authorization":
-                    required_action = decision["required_action"]
-                    next_state = copy.deepcopy(self.state)
-                    next_state["checkpoints"][-1]["attempts"].append(
-                        {"number": active["number"], "decision": "awaiting_owner",
-                         "evidence": self.state["current_evidence"], "required_action": required_action})
-                    next_state.update({"pending_owner_action": required_action, "pending_controller_decision": None,
-                                       "phase": "awaiting_owner", "status": "awaiting_owner"})
-                    self.state = next_state
-                    self.event("owner_authorization_required", checkpoint=checkpoint["number"], action=required_action)
-                    self.save()
-                    return 5
-                accepted = decision["action"] == "accept" and evidence["deterministic_ok"] \
-                    and (evidence.get("rollout_identity") or {}).get("status") == "verified"
-                if accepted and decision["done"] and not checkpoint["final"]:
-                    diagnostic = self.write_diagnostic("invalid_controller_decision", {
-                        "reason": "controller declared completion for a non-final stage",
-                        "checkpoint": checkpoint["number"], "attempt": active["number"],
-                        "evidence": self.state["current_evidence"],
-                        "intent_id": self.state["next_intent_id"] - 1})
-                    raise _m_errors.ControllerDecisionError("controller declared completion for a non-final stage",
-                                                  self.state["next_intent_id"] - 1, diagnostic)
-                self.state["pending_controller_decision"] = None
-                attempt = {"number": active["number"], "decision": "accepted" if accepted else "rejected",
-                           "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
-                           "tree_sha256": evidence["tree_sha256"],
-                           "review_summary": _m_history.attempt_review_summary(evidence)}
-                if accepted:
-                    next_state = copy.deepcopy(self.state)
-                    next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
-                    next_state["checkpoints"][-1]["attempts"].append(attempt)
-                    next_state.update({"pending_completion": decision["done"], "phase": "applying"})
-                    self.state = next_state
-                    self.event("checkpoint_accepted", checkpoint=checkpoint["number"], attempt=attempt["number"])
-                else:
-                    if decision["action"] == "fail":
-                        self.correction_for(evidence, decision)
-                    correction = self.correction_for(evidence, decision)
-                    self.record_product_rejection(checkpoint, evidence_sha256, correction, "controller_reject")
-                    continue
-                self.save()
-                continue
-            raise _m_errors.DeliveryError(f"unknown saved phase: {phase}")
+                    reviewer_lines.append(str(finding))
+            if reviewer_lines:
+                lines.append(f"Reviewer {review.get('id')}: {verdict.get('summary', '')}".rstrip())
+                lines.extend("- " + item for item in reviewer_lines)
+        if not lines:
+            lines = list(evidence.get("failures") or [])
+            lines.extend((evidence.get("deterministic_review") or {}).get("violations") or [])
+        if not lines:
+            lines.append(self.correction_for(evidence, {}))
+        bounded_lines = [_m_runtime.utf8_byte_prefix(str(line), 1200) for line in lines]
+        correction = _m_runtime.utf8_byte_prefix("\n".join(bounded_lines), 32000)
+        self.record_product_rejection(checkpoint, evidence_sha256, correction,
+                                      "reviewer_reject_aggregate")
+
+    def _evaluate_controller_decision(self, checkpoint, active, evidence, evidence_sha256, evidence_path, current):
+        decision = self.controller_decision("evaluate", evidence, evidence_sha256)
+        if _m_files.sha256_file(evidence_path) != evidence_sha256:
+            raise _m_errors.DeliveryError("evidence changed during controller evaluation; its decision was not applied")
+        self.verify_evidence_logs(evidence)
+        if decision["action"] == "needs_authorization":
+            required_action = decision["required_action"]
+            next_state = copy.deepcopy(self.state)
+            next_state["checkpoints"][-1]["attempts"].append(
+                {"number": active["number"], "decision": "awaiting_owner",
+                 "evidence": self.state["current_evidence"], "required_action": required_action})
+            next_state.update({"pending_owner_action": required_action, "pending_controller_decision": None,
+                               "phase": "awaiting_owner", "status": "awaiting_owner"})
+            self.state = next_state
+            self.event("owner_authorization_required", checkpoint=checkpoint["number"], action=required_action)
+            self.save()
+            return 5
+        accepted = decision["action"] == "accept" and evidence["deterministic_ok"] \
+            and (evidence.get("rollout_identity") or {}).get("status") == "verified"
+        if accepted and decision["done"] and not checkpoint["final"]:
+            diagnostic = self.write_diagnostic("invalid_controller_decision", {
+                "reason": "controller declared completion for a non-final stage",
+                "checkpoint": checkpoint["number"], "attempt": active["number"],
+                "evidence": self.state["current_evidence"],
+                "intent_id": self.state["next_intent_id"] - 1})
+            raise _m_errors.ControllerDecisionError("controller declared completion for a non-final stage",
+                                          self.state["next_intent_id"] - 1, diagnostic)
+        self.state["pending_controller_decision"] = None
+        attempt = {"number": active["number"], "decision": "accepted" if accepted else "rejected",
+                   "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
+                   "tree_sha256": evidence["tree_sha256"],
+                   "review_summary": _m_history.attempt_review_summary(evidence)}
+        if accepted:
+            next_state = copy.deepcopy(self.state)
+            next_state["active_attempt"]["accepted_records"] = copy.deepcopy(current)
+            next_state["checkpoints"][-1]["attempts"].append(attempt)
+            next_state.update({"pending_completion": decision["done"], "phase": "applying"})
+            self.state = next_state
+            self.event("checkpoint_accepted", checkpoint=checkpoint["number"], attempt=attempt["number"])
+        else:
+            if decision["action"] == "fail":
+                self.correction_for(evidence, decision)
+            correction = self.correction_for(evidence, decision)
+            self.record_product_rejection(checkpoint, evidence_sha256, correction, "controller_reject")
+            return None
+        self.save()
+        return None
 
     def verify_budget_amendment_safety(self, state):
         self.state = state

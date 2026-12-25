@@ -55,230 +55,304 @@ class SingleApplyMixin:
         self.event("apply_rollback_quarantined", path=path, retained=_m_files.relative_path(target, self.state_dir))
 
     def apply_path(self, path, current, applied, original):
-        active = self.state["active_attempt"]
-        source = os.path.join(self.repository, path)
-        destination = os.path.join(self.source_repository, path)
-        desired = current.get(path)
-        old = applied.get(path)
-        parent_fd, name = _m_snapshots.open_parent(self.source_repository, destination)
-        published_identity = None
-        prepared_identity = None
-        created_directory_identity = None
-        journal = None
-        backup_name = None
-        temporary = None
-        moved_original = False
-        original_in_backup = False
-        exchange_attempted = False
-        deletion_completed = False
+        ctx = {
+            "path": path, "current": current, "applied": applied, "original": original,
+            "active": self.state["active_attempt"],
+            "source": os.path.join(self.repository, path),
+            "destination": os.path.join(self.source_repository, path),
+            "desired": current.get(path), "old": applied.get(path),
+        }
+        parent_fd, name = _m_snapshots.open_parent(self.source_repository, ctx["destination"])
+        ctx["parent_fd"] = parent_fd
+        ctx["name"] = name
+        ctx.update({
+            "journal": None, "backup_name": None, "temporary": None,
+            "published_identity": None, "prepared_identity": None,
+            "created_directory_identity": None, "moved_original": False,
+            "original_in_backup": False, "exchange_attempted": False,
+            "deletion_completed": False,
+        })
         try:
-            if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
-                raise _m_errors.DeliveryError(f"accepted parent directory moved or was replaced before apply: {path}")
-            journal = active["apply_backups"].get(path)
-            backup_name = os.path.basename(journal["source"]) if journal else None
-            if journal:
-                retained = os.path.join(self.state_dir, journal["retained"])
-                if old is not None and not _m_snapshots.path_lexists(backup_name, parent_fd) and not os.path.lexists(retained) \
-                        and original.get(path) != old:
-                    raise _m_errors.DeliveryError(f"both apply backup copies are missing: {path}")
-                if not _m_snapshots.path_lexists(backup_name, parent_fd) and os.path.lexists(retained) \
-                        and _m_snapshots.path_record(retained) != old:
-                    raise _m_errors.DeliveryError(f"retained backup differs from the expected original version: {path}")
-                if _m_snapshots.path_lexists(backup_name, parent_fd) and _m_snapshots.path_record(backup_name, parent_fd) != old:
-                    if journal.get("exchange") and not _m_snapshots.path_lexists(name, parent_fd):
-                        raise _m_errors.DeliveryError(f"owner removed an exchanged target; its backup was preserved: {path}")
-                    if not _m_snapshots.path_lexists(name, parent_fd):
-                        _m_files.rename_noreplace(backup_name, name, parent_fd, parent_fd)
-                        raise _m_errors.DeliveryError(f"newer owner content was restored from the apply backup; accepted changes were not applied: {path}")
-                    raise _m_errors.DeliveryError(f"apply backup differs from the expected original version: {path}")
-            if journal and (original.get(path) not in (old, desired)
-                            or journal.get("publication_attempted") and original.get(path) != desired
-                            or journal.get("deletion_attempted") and desired is None and original.get(path) == old):
-                raise _m_errors.DeliveryError(f"original target contains a newer owner version; it was not replaced: {path}")
-            if original.get(path) != desired:
-                if original.get(path) != old and not journal:
+            self._apply_path_check_journal(ctx)
+            if original.get(path) != ctx["desired"]:
+                if original.get(path) != ctx["old"] and not ctx["journal"]:
                     raise _m_errors.DeliveryError(f"original path changed concurrently; it was not overwritten: {path}")
-                if desired is not None and desired["type"] == "dir":
-                    intent = active["directory_intents"].get(path)
-                    if intent is None:
-                        intent = {"temporary": ".supervised-delivery-" + uuid.uuid4().hex + ".directory",
-                                  "publication_attempted": False}
-                        active["directory_intents"][path] = intent
-                        self.save()
-                    temporary_directory = intent["temporary"]
-                    if not _m_snapshots.path_lexists(temporary_directory, parent_fd):
-                        os.mkdir(temporary_directory, 0o700, dir_fd=parent_fd)
-                    directory_fd = os.open(temporary_directory, os.O_RDONLY | os.O_DIRECTORY
-                                           | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
-                    try:
-                        os.fchmod(directory_fd, desired["mode"])
-                    finally:
-                        os.close(directory_fd)
-                    if _m_snapshots.path_record(temporary_directory, parent_fd) != desired:
-                        raise _m_errors.DeliveryError(f"prepared directory differs from the accepted version: {path}")
-                    if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
-                        raise _m_errors.DeliveryError(f"accepted parent directory moved before directory publication: {path}")
-                    self.remaining_seconds()
-                    directory_stat = os.stat(temporary_directory, dir_fd=parent_fd, follow_symlinks=False)
-                    intent["publication_attempted"] = True
-                    self.save()
-                    _m_files.rename_noreplace(temporary_directory, name, parent_fd, parent_fd)
-                    created_directory_identity = (directory_stat.st_dev, directory_stat.st_ino)
+                if ctx["desired"] is not None and ctx["desired"]["type"] == "dir":
+                    self._apply_path_apply_directory(ctx)
                 else:
-                    if journal is None:
-                        backup = os.path.join(os.path.dirname(path),
-                                              ".supervised-delivery-" + uuid.uuid4().hex + ".backup")
-                        retained = os.path.join("apply-history", uuid.uuid4().hex + ".backup")
-                        active["apply_backups"][path] = {"source": backup, "retained": retained, "old": old,
-                                                        "exchange": old is not None and desired is not None,
-                                                        "publication_attempted": False, "deletion_attempted": False}
-                        journal = active["apply_backups"][path]
-                        backup_name = os.path.basename(backup)
-                        self.save()
-                    temporary = backup_name + ".new"
-                    if desired is not None:
-                        if desired["type"] != "file":
-                            raise _m_errors.DeliveryError(f"only regular file changes can be applied: {path}")
-                        if _m_snapshots.path_lexists(temporary, parent_fd):
-                            self.quarantine_apply_path(parent_fd, temporary, path)
-                        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                                     0o600, dir_fd=parent_fd)
-                        prepared_stat = os.fstat(fd)
-                        prepared_identity = (prepared_stat.st_dev, prepared_stat.st_ino)
-                        with os.fdopen(fd, "wb") as output, open(source, "rb") as source_file:
-                            shutil.copyfileobj(source_file, output)
-                            os.fchmod(output.fileno(), desired["mode"])
-                            output.flush()
-                            os.fsync(output.fileno())
-                        prepared_stat = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
-                        prepared_identity = (prepared_stat.st_dev, prepared_stat.st_ino)
-                        if _m_snapshots.path_record(temporary, parent_fd) != desired:
-                            raise _m_errors.DeliveryError(f"prepared file differs from the accepted version; nothing was published: {path}")
-                    if not journal.get("exchange"):
-                        if old is not None and not _m_snapshots.path_lexists(name, parent_fd) and not _m_snapshots.path_lexists(backup_name, parent_fd):
-                            raise _m_errors.DeliveryError(f"original path disappeared before its backup was created: {path}")
-                        if _m_snapshots.path_lexists(name, parent_fd) and _m_snapshots.path_lexists(backup_name, parent_fd):
-                            destination_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                            backup_stat = os.stat(backup_name, dir_fd=parent_fd, follow_symlinks=False)
-                            if (destination_stat.st_dev, destination_stat.st_ino) == (backup_stat.st_dev, backup_stat.st_ino) \
-                                    and _m_snapshots.path_record(name, parent_fd) == old:
-                                self.quarantine_apply_path(parent_fd, backup_name, path)
-                            else:
-                                raise _m_errors.DeliveryError(f"refusing to replace an existing apply backup: {path}")
-                        self.remaining_seconds()
-                        actual_original = _m_snapshots.path_record(name, parent_fd)
-                        if old is None and actual_original is not None and actual_original["type"] != "file":
-                            raise _m_errors.DeliveryError(f"concurrent non-file path was not moved into a backup: {path}")
-                        if _m_snapshots.path_lexists(name, parent_fd) or (old is not None and not _m_snapshots.path_lexists(backup_name, parent_fd)):
-                            if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
-                                raise _m_errors.DeliveryError(f"accepted parent directory moved before backup: {path}")
-                            if desired is None:
-                                journal["deletion_target_fingerprint"] = _m_snapshots.path_fingerprint(name, parent_fd)
-                                journal["deletion_attempted"] = True
-                                self.save()
-                            moved_original = True
-                            original_in_backup = True
-                            _m_files.rename_noreplace(name, backup_name, parent_fd, parent_fd)
-                            deletion_completed = desired is None
-                            if _m_snapshots.path_record(backup_name, parent_fd) != old:
-                                try:
-                                    _m_files.rename_noreplace(backup_name, name, parent_fd, parent_fd)
-                                except FileExistsError:
-                                    pass
-                                raise _m_errors.DeliveryError(f"original path changed at apply time; its content was preserved: {path}")
-                        if desired is not None:
-                            if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
-                                raise _m_errors.DeliveryError(f"accepted parent directory moved before file publication: {path}")
-                            self.remaining_seconds()
-                            journal["publication_attempted"] = True
-                            self.save()
-                            _m_files.rename_noreplace(temporary, name, parent_fd, parent_fd)
-                            published_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                            published_identity = (published_stat.st_dev, published_stat.st_ino)
-                    elif _m_snapshots.path_lexists(name, parent_fd) and _m_snapshots.path_lexists(temporary, parent_fd):
-                        if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
-                            raise _m_errors.DeliveryError(f"accepted parent directory moved before file exchange: {path}")
-                        self.remaining_seconds()
-                        journal["exchange_target_identity"] = _m_snapshots.path_identity(name, parent_fd)
-                        journal["exchange_prepared_identity"] = _m_snapshots.path_identity(temporary, parent_fd)
-                        journal["publication_attempted"] = True
-                        self.save()
-                        moved_original = True
-                        exchange_attempted = True
-                        _m_files.rename_exchange(name, temporary, parent_fd, parent_fd)
-                        published_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                        published_identity = (published_stat.st_dev, published_stat.st_ino)
-                        if _m_snapshots.path_record(temporary, parent_fd) != old:
-                            if _m_snapshots.path_record(name, parent_fd) == desired:
-                                self.quarantine_apply_path(parent_fd, temporary, path)
-                            elif not _m_snapshots.path_lexists(backup_name, parent_fd):
-                                _m_files.rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
-                            raise _m_errors.DeliveryError(f"original path changed at apply time; concurrent content was preserved: {path}")
-                        _m_files.rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
-                    if _m_snapshots.path_record(name, parent_fd) != desired:
-                        raise _m_errors.DeliveryError(f"accepted path changed during apply; concurrent content was preserved: {path}")
-                    original_in_backup = False
-            if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
-                raise _m_errors.DeliveryError(f"accepted parent directory moved or was replaced during apply: {path}")
-            intent = active["directory_intents"].get(path)
-            if intent and _m_snapshots.path_lexists(intent["temporary"], parent_fd):
-                if _m_snapshots.path_record(intent["temporary"], parent_fd) != desired:
-                    raise _m_errors.DeliveryError(f"stale prepared directory has unexpected content: {path}")
-                self.quarantine_apply_path(parent_fd, intent["temporary"], path)
-            if desired is None:
-                applied.pop(path, None)
-            else:
-                applied[path] = desired
-            _m_files.atomic_json(os.path.join(self.state_dir, "applied.json"), applied)
-            if journal:
-                self.retain_backup(path, old)
-            active["directory_intents"].pop(path, None)
-            self.save()
+                    self._apply_path_apply_file(ctx)
+            self._apply_path_finish(ctx)
         except BaseException:
-            if journal and journal.get("deletion_attempted") and not deletion_completed \
-                    and _m_snapshots.path_record(name, parent_fd) == old \
-                    and journal.get("deletion_target_fingerprint") == _m_snapshots.path_fingerprint(name, parent_fd):
-                journal["deletion_attempted"] = False
-                journal.pop("deletion_target_fingerprint", None)
-                self.save()
+            self._apply_path_rollback(ctx)
+            raise
+        finally:
+            os.close(parent_fd)
+
+    def _apply_path_check_journal(self, ctx):
+        path = ctx["path"]
+        name = ctx["name"]
+        parent_fd = ctx["parent_fd"]
+        destination = ctx["destination"]
+        old = ctx["old"]
+        desired = ctx["desired"]
+        original = ctx["original"]
+        if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
+            raise _m_errors.DeliveryError(f"accepted parent directory moved or was replaced before apply: {path}")
+        journal = ctx["active"]["apply_backups"].get(path)
+        backup_name = os.path.basename(journal["source"]) if journal else None
+        ctx["journal"] = journal
+        ctx["backup_name"] = backup_name
+        if journal:
+            retained = os.path.join(self.state_dir, journal["retained"])
+            if old is not None and not _m_snapshots.path_lexists(backup_name, parent_fd) and not os.path.lexists(retained) \
+                    and original.get(path) != old:
+                raise _m_errors.DeliveryError(f"both apply backup copies are missing: {path}")
+            if not _m_snapshots.path_lexists(backup_name, parent_fd) and os.path.lexists(retained) \
+                    and _m_snapshots.path_record(retained) != old:
+                raise _m_errors.DeliveryError(f"retained backup differs from the expected original version: {path}")
+            if _m_snapshots.path_lexists(backup_name, parent_fd) and _m_snapshots.path_record(backup_name, parent_fd) != old:
+                if journal.get("exchange") and not _m_snapshots.path_lexists(name, parent_fd):
+                    raise _m_errors.DeliveryError(f"owner removed an exchanged target; its backup was preserved: {path}")
+                if not _m_snapshots.path_lexists(name, parent_fd):
+                    _m_files.rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                    raise _m_errors.DeliveryError(f"newer owner content was restored from the apply backup; accepted changes were not applied: {path}")
+                raise _m_errors.DeliveryError(f"apply backup differs from the expected original version: {path}")
+        if journal and (original.get(path) not in (old, desired)
+                        or journal.get("publication_attempted") and original.get(path) != desired
+                        or journal.get("deletion_attempted") and desired is None and original.get(path) == old):
+            raise _m_errors.DeliveryError(f"original target contains a newer owner version; it was not replaced: {path}")
+
+    def _apply_path_apply_directory(self, ctx):
+        path = ctx["path"]
+        desired = ctx["desired"]
+        active = ctx["active"]
+        parent_fd = ctx["parent_fd"]
+        name = ctx["name"]
+        destination = ctx["destination"]
+        intent = active["directory_intents"].get(path)
+        if intent is None:
+            intent = {"temporary": ".supervised-delivery-" + uuid.uuid4().hex + ".directory",
+                      "publication_attempted": False}
+            active["directory_intents"][path] = intent
+            self.save()
+        temporary_directory = intent["temporary"]
+        if not _m_snapshots.path_lexists(temporary_directory, parent_fd):
+            os.mkdir(temporary_directory, 0o700, dir_fd=parent_fd)
+        directory_fd = os.open(temporary_directory, os.O_RDONLY | os.O_DIRECTORY
+                               | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+        try:
+            os.fchmod(directory_fd, desired["mode"])
+        finally:
+            os.close(directory_fd)
+        if _m_snapshots.path_record(temporary_directory, parent_fd) != desired:
+            raise _m_errors.DeliveryError(f"prepared directory differs from the accepted version: {path}")
+        if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
+            raise _m_errors.DeliveryError(f"accepted parent directory moved before directory publication: {path}")
+        self.remaining_seconds()
+        directory_stat = os.stat(temporary_directory, dir_fd=parent_fd, follow_symlinks=False)
+        intent["publication_attempted"] = True
+        self.save()
+        _m_files.rename_noreplace(temporary_directory, name, parent_fd, parent_fd)
+        ctx["created_directory_identity"] = (directory_stat.st_dev, directory_stat.st_ino)
+
+    def _apply_path_apply_file(self, ctx):
+        path = ctx["path"]
+        desired = ctx["desired"]
+        parent_fd = ctx["parent_fd"]
+        name = ctx["name"]
+        self._apply_file_prepare(ctx)
+        journal = ctx["journal"]
+        backup_name = ctx["backup_name"]
+        temporary = ctx["temporary"]
+        if not journal.get("exchange"):
+            self._apply_file_nonexchange(ctx)
+        elif _m_snapshots.path_lexists(name, parent_fd) and _m_snapshots.path_lexists(temporary, parent_fd):
+            self._apply_file_exchange(ctx)
+        if _m_snapshots.path_record(name, parent_fd) != desired:
+            raise _m_errors.DeliveryError(f"accepted path changed during apply; concurrent content was preserved: {path}")
+        ctx["original_in_backup"] = False
+
+    def _apply_file_prepare(self, ctx):
+        path = ctx["path"]
+        desired = ctx["desired"]
+        old = ctx["old"]
+        active = ctx["active"]
+        source = ctx["source"]
+        parent_fd = ctx["parent_fd"]
+        journal = ctx["journal"]
+        if journal is None:
+            backup = os.path.join(os.path.dirname(path),
+                                  ".supervised-delivery-" + uuid.uuid4().hex + ".backup")
+            retained = os.path.join("apply-history", uuid.uuid4().hex + ".backup")
+            active["apply_backups"][path] = {"source": backup, "retained": retained, "old": old,
+                                            "exchange": old is not None and desired is not None,
+                                            "publication_attempted": False, "deletion_attempted": False}
+            journal = active["apply_backups"][path]
+            ctx["journal"] = journal
+            backup_name = os.path.basename(backup)
+            ctx["backup_name"] = backup_name
+            self.save()
+        backup_name = ctx["backup_name"]
+        temporary = backup_name + ".new"
+        ctx["temporary"] = temporary
+        if desired is not None:
+            if desired["type"] != "file":
+                raise _m_errors.DeliveryError(f"only regular file changes can be applied: {path}")
+            if _m_snapshots.path_lexists(temporary, parent_fd):
+                self.quarantine_apply_path(parent_fd, temporary, path)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                         0o600, dir_fd=parent_fd)
+            prepared_stat = os.fstat(fd)
+            ctx["prepared_identity"] = (prepared_stat.st_dev, prepared_stat.st_ino)
+            with os.fdopen(fd, "wb") as output, open(source, "rb") as source_file:
+                shutil.copyfileobj(source_file, output)
+                os.fchmod(output.fileno(), desired["mode"])
+                output.flush()
+                os.fsync(output.fileno())
+            prepared_stat = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+            ctx["prepared_identity"] = (prepared_stat.st_dev, prepared_stat.st_ino)
+            if _m_snapshots.path_record(temporary, parent_fd) != desired:
+                raise _m_errors.DeliveryError(f"prepared file differs from the accepted version; nothing was published: {path}")
+
+    def _apply_file_nonexchange(self, ctx):
+        path = ctx["path"]
+        old = ctx["old"]
+        desired = ctx["desired"]
+        parent_fd = ctx["parent_fd"]
+        name = ctx["name"]
+        destination = ctx["destination"]
+        journal = ctx["journal"]
+        backup_name = ctx["backup_name"]
+        temporary = ctx["temporary"]
+        if old is not None and not _m_snapshots.path_lexists(name, parent_fd) and not _m_snapshots.path_lexists(backup_name, parent_fd):
+            raise _m_errors.DeliveryError(f"original path disappeared before its backup was created: {path}")
+        if _m_snapshots.path_lexists(name, parent_fd) and _m_snapshots.path_lexists(backup_name, parent_fd):
+            destination_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            backup_stat = os.stat(backup_name, dir_fd=parent_fd, follow_symlinks=False)
+            if (destination_stat.st_dev, destination_stat.st_ino) == (backup_stat.st_dev, backup_stat.st_ino) \
+                    and _m_snapshots.path_record(name, parent_fd) == old:
+                self.quarantine_apply_path(parent_fd, backup_name, path)
+            else:
+                raise _m_errors.DeliveryError(f"refusing to replace an existing apply backup: {path}")
+        self.remaining_seconds()
+        actual_original = _m_snapshots.path_record(name, parent_fd)
+        if old is None and actual_original is not None and actual_original["type"] != "file":
+            raise _m_errors.DeliveryError(f"concurrent non-file path was not moved into a backup: {path}")
+        if _m_snapshots.path_lexists(name, parent_fd) or (old is not None and not _m_snapshots.path_lexists(backup_name, parent_fd)):
             if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
-                if published_identity is not None and _m_snapshots.path_lexists(name, parent_fd):
-                    current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                    if (current_stat.st_dev, current_stat.st_ino) == published_identity:
-                        self.quarantine_apply_path(parent_fd, name, path)
-                if created_directory_identity is not None and _m_snapshots.path_lexists(name, parent_fd):
-                    current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                    if (current_stat.st_dev, current_stat.st_ino) == created_directory_identity:
-                        self.quarantine_apply_path(parent_fd, name, path)
-                if moved_original and not _m_snapshots.path_lexists(name, parent_fd):
-                    if _m_snapshots.path_lexists(backup_name, parent_fd):
-                        _m_files.rename_noreplace(backup_name, name, parent_fd, parent_fd)
-                        if journal and journal.get("deletion_attempted") and desired is None \
-                                and _m_snapshots.path_record(name, parent_fd) == old:
-                            journal["deletion_attempted"] = False
-                            journal.pop("deletion_target_fingerprint", None)
-                            self.save()
-                    elif journal and journal.get("exchange") and _m_snapshots.path_lexists(temporary, parent_fd):
-                        _m_files.rename_noreplace(temporary, name, parent_fd, parent_fd)
-                    elif journal and os.path.lexists(os.path.join(self.state_dir, journal["retained"])) \
-                            and _m_snapshots.path_record(os.path.join(self.state_dir, journal["retained"])) == old:
-                        os.link(os.path.join(self.state_dir, journal["retained"]), name,
-                                dst_dir_fd=parent_fd, follow_symlinks=False)
-            if exchange_attempted and journal and _m_snapshots.path_lexists(temporary, parent_fd):
-                if _m_snapshots.path_record(temporary, parent_fd) != old and _m_snapshots.path_record(name, parent_fd) == desired:
-                    self.quarantine_apply_path(parent_fd, temporary, path)
-                elif _m_snapshots.path_record(name, parent_fd) != old and not _m_snapshots.path_lexists(backup_name, parent_fd):
-                    _m_files.rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
-            intent = active["directory_intents"].get(path)
-            if intent and _m_snapshots.path_lexists(intent["temporary"], parent_fd) \
-                    and not (intent.get("publication_attempted") and not _m_snapshots.path_lexists(name, parent_fd)):
-                self.quarantine_apply_path(parent_fd, intent["temporary"], path)
-            if prepared_identity is not None and _m_snapshots.path_lexists(temporary, parent_fd):
-                prepared_stat = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
-                if (prepared_stat.st_dev, prepared_stat.st_ino) == prepared_identity \
-                        and not (journal.get("publication_attempted") and _m_snapshots.path_record(name, parent_fd) == old):
-                    self.quarantine_apply_path(parent_fd, temporary, path)
-            if original_in_backup and not _m_snapshots.path_lexists(name, parent_fd):
+                raise _m_errors.DeliveryError(f"accepted parent directory moved before backup: {path}")
+            if desired is None:
+                journal["deletion_target_fingerprint"] = _m_snapshots.path_fingerprint(name, parent_fd)
+                journal["deletion_attempted"] = True
+                self.save()
+            ctx["moved_original"] = True
+            ctx["original_in_backup"] = True
+            _m_files.rename_noreplace(name, backup_name, parent_fd, parent_fd)
+            ctx["deletion_completed"] = desired is None
+            if _m_snapshots.path_record(backup_name, parent_fd) != old:
+                try:
+                    _m_files.rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                except FileExistsError:
+                    pass
+                raise _m_errors.DeliveryError(f"original path changed at apply time; its content was preserved: {path}")
+        if desired is not None:
+            if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
+                raise _m_errors.DeliveryError(f"accepted parent directory moved before file publication: {path}")
+            self.remaining_seconds()
+            journal["publication_attempted"] = True
+            self.save()
+            _m_files.rename_noreplace(temporary, name, parent_fd, parent_fd)
+            published_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            ctx["published_identity"] = (published_stat.st_dev, published_stat.st_ino)
+
+    def _apply_file_exchange(self, ctx):
+        path = ctx["path"]
+        old = ctx["old"]
+        desired = ctx["desired"]
+        parent_fd = ctx["parent_fd"]
+        name = ctx["name"]
+        destination = ctx["destination"]
+        journal = ctx["journal"]
+        backup_name = ctx["backup_name"]
+        temporary = ctx["temporary"]
+        if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
+            raise _m_errors.DeliveryError(f"accepted parent directory moved before file exchange: {path}")
+        self.remaining_seconds()
+        journal["exchange_target_identity"] = _m_snapshots.path_identity(name, parent_fd)
+        journal["exchange_prepared_identity"] = _m_snapshots.path_identity(temporary, parent_fd)
+        journal["publication_attempted"] = True
+        self.save()
+        ctx["moved_original"] = True
+        ctx["exchange_attempted"] = True
+        _m_files.rename_exchange(name, temporary, parent_fd, parent_fd)
+        published_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        ctx["published_identity"] = (published_stat.st_dev, published_stat.st_ino)
+        if _m_snapshots.path_record(temporary, parent_fd) != old:
+            if _m_snapshots.path_record(name, parent_fd) == desired:
+                self.quarantine_apply_path(parent_fd, temporary, path)
+            elif not _m_snapshots.path_lexists(backup_name, parent_fd):
+                _m_files.rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
+            raise _m_errors.DeliveryError(f"original path changed at apply time; concurrent content was preserved: {path}")
+        _m_files.rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
+
+    def _apply_path_finish(self, ctx):
+        path = ctx["path"]
+        desired = ctx["desired"]
+        applied = ctx["applied"]
+        active = ctx["active"]
+        parent_fd = ctx["parent_fd"]
+        destination = ctx["destination"]
+        if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
+            raise _m_errors.DeliveryError(f"accepted parent directory moved or was replaced during apply: {path}")
+        intent = active["directory_intents"].get(path)
+        if intent and _m_snapshots.path_lexists(intent["temporary"], parent_fd):
+            if _m_snapshots.path_record(intent["temporary"], parent_fd) != desired:
+                raise _m_errors.DeliveryError(f"stale prepared directory has unexpected content: {path}")
+            self.quarantine_apply_path(parent_fd, intent["temporary"], path)
+        if desired is None:
+            applied.pop(path, None)
+        else:
+            applied[path] = desired
+        _m_files.atomic_json(os.path.join(self.state_dir, "applied.json"), applied)
+        if ctx["journal"]:
+            self.retain_backup(path, ctx["old"])
+        active["directory_intents"].pop(path, None)
+        self.save()
+
+    def _apply_path_rollback(self, ctx):
+        path = ctx["path"]
+        desired = ctx["desired"]
+        old = ctx["old"]
+        active = ctx["active"]
+        parent_fd = ctx["parent_fd"]
+        name = ctx["name"]
+        destination = ctx["destination"]
+        journal = ctx["journal"]
+        backup_name = ctx["backup_name"]
+        temporary = ctx["temporary"]
+        published_identity = ctx["published_identity"]
+        prepared_identity = ctx["prepared_identity"]
+        created_directory_identity = ctx["created_directory_identity"]
+        moved_original = ctx["moved_original"]
+        original_in_backup = ctx["original_in_backup"]
+        exchange_attempted = ctx["exchange_attempted"]
+        deletion_completed = ctx["deletion_completed"]
+        if journal and journal.get("deletion_attempted") and not deletion_completed \
+                and _m_snapshots.path_record(name, parent_fd) == old \
+                and journal.get("deletion_target_fingerprint") == _m_snapshots.path_fingerprint(name, parent_fd):
+            journal["deletion_attempted"] = False
+            journal.pop("deletion_target_fingerprint", None)
+            self.save()
+        if not _m_snapshots.parent_is_current(self.source_repository, destination, parent_fd):
+            if published_identity is not None and _m_snapshots.path_lexists(name, parent_fd):
+                current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (current_stat.st_dev, current_stat.st_ino) == published_identity:
+                    self.quarantine_apply_path(parent_fd, name, path)
+            if created_directory_identity is not None and _m_snapshots.path_lexists(name, parent_fd):
+                current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (current_stat.st_dev, current_stat.st_ino) == created_directory_identity:
+                    self.quarantine_apply_path(parent_fd, name, path)
+            if moved_original and not _m_snapshots.path_lexists(name, parent_fd):
                 if _m_snapshots.path_lexists(backup_name, parent_fd):
                     _m_files.rename_noreplace(backup_name, name, parent_fd, parent_fd)
                     if journal and journal.get("deletion_attempted") and desired is None \
@@ -286,13 +360,38 @@ class SingleApplyMixin:
                         journal["deletion_attempted"] = False
                         journal.pop("deletion_target_fingerprint", None)
                         self.save()
+                elif journal and journal.get("exchange") and _m_snapshots.path_lexists(temporary, parent_fd):
+                    _m_files.rename_noreplace(temporary, name, parent_fd, parent_fd)
                 elif journal and os.path.lexists(os.path.join(self.state_dir, journal["retained"])) \
                         and _m_snapshots.path_record(os.path.join(self.state_dir, journal["retained"])) == old:
                     os.link(os.path.join(self.state_dir, journal["retained"]), name,
                             dst_dir_fd=parent_fd, follow_symlinks=False)
-            raise
-        finally:
-            os.close(parent_fd)
+        if exchange_attempted and journal and _m_snapshots.path_lexists(temporary, parent_fd):
+            if _m_snapshots.path_record(temporary, parent_fd) != old and _m_snapshots.path_record(name, parent_fd) == desired:
+                self.quarantine_apply_path(parent_fd, temporary, path)
+            elif _m_snapshots.path_record(name, parent_fd) != old and not _m_snapshots.path_lexists(backup_name, parent_fd):
+                _m_files.rename_noreplace(temporary, backup_name, parent_fd, parent_fd)
+        intent = active["directory_intents"].get(path)
+        if intent and _m_snapshots.path_lexists(intent["temporary"], parent_fd) \
+                and not (intent.get("publication_attempted") and not _m_snapshots.path_lexists(name, parent_fd)):
+            self.quarantine_apply_path(parent_fd, intent["temporary"], path)
+        if prepared_identity is not None and _m_snapshots.path_lexists(temporary, parent_fd):
+            prepared_stat = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+            if (prepared_stat.st_dev, prepared_stat.st_ino) == prepared_identity \
+                    and not (journal.get("publication_attempted") and _m_snapshots.path_record(name, parent_fd) == old):
+                self.quarantine_apply_path(parent_fd, temporary, path)
+        if original_in_backup and not _m_snapshots.path_lexists(name, parent_fd):
+            if _m_snapshots.path_lexists(backup_name, parent_fd):
+                _m_files.rename_noreplace(backup_name, name, parent_fd, parent_fd)
+                if journal and journal.get("deletion_attempted") and desired is None \
+                        and _m_snapshots.path_record(name, parent_fd) == old:
+                    journal["deletion_attempted"] = False
+                    journal.pop("deletion_target_fingerprint", None)
+                    self.save()
+            elif journal and os.path.lexists(os.path.join(self.state_dir, journal["retained"])) \
+                    and _m_snapshots.path_record(os.path.join(self.state_dir, journal["retained"])) == old:
+                os.link(os.path.join(self.state_dir, journal["retained"]), name,
+                        dst_dir_fd=parent_fd, follow_symlinks=False)
 
     def recover_apply_journal(self, applied):
         active = self.state["active_attempt"]

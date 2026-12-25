@@ -364,6 +364,95 @@ class SingleReviewMixin:
                         force_new=False, retry_feedback=None, mode_override=None):
         reviewer_id = reviewer["id"]
         mode = mode_override or reviewer.get("review_mode", "interactive")
+        evidence, base_text, base_hash, allowed_refs = self._review_turn_prepare_input(
+            reviewer_id, mode, evidence_path)
+        ctx = {"reviewer": reviewer, "reviewer_id": reviewer_id, "checkpoint": checkpoint, "attempt": attempt,
+               "mode": mode, "evidence": evidence, "allowed_refs": allowed_refs, "base_text": base_text,
+               "base_hash": base_hash, "retry_feedback": retry_feedback}
+        usage = self.state["reviewer_usage"][reviewer_id]
+        if usage and not force_new:
+            saved_result = self._review_turn_saved_result(ctx, evidence_path, usage)
+            if saved_result is not None:
+                return saved_result
+        self.guard_reviewer_interruptions(reviewer_id)
+        invocation = usage + 1
+        directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{invocation:02d}")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        input_path = os.path.join(directory, "evidence-input.json")
+        input_text = base_text
+        _m_files.secure_write(input_path, input_text)
+        evidence_digest = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+        current_evidence = _m_files.load_json(input_path)
+        ctx.update({"directory": directory, "input_path": input_path, "evidence_digest": evidence_digest,
+                    "current_evidence": current_evidence})
+        prompt, schema_path = self._review_turn_build_prompt(ctx)
+        ctx["schema_path"] = schema_path
+        prompt_path = os.path.join(directory, "prompt.txt")
+        _m_files.secure_write(prompt_path, prompt)
+        reviewer_cli, command, stdin_text, output_path, reviewer_pi_session_dir, reviewer_pi_session_id = \
+            self._review_turn_cli_command(ctx, prompt, prompt_path)
+        binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
+        intent = self.admit_call("reviewer", reviewer_id, directory, command, binding,
+                                 protocol_retry=bool(force_new))
+        self.state.setdefault("reviewer_intents", []).append(
+            {"id": reviewer_id, "intent_id": intent["intent_id"],
+             "directory": _m_files.relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
+        self.save()
+        before = self.snapshot_for(self.repository)
+        self.begin_read_only(f"reviewer {reviewer_id}", before)
+
+        def mark_started():
+            intent["status"] = "started"
+            self.save()
+
+        result = _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.log"),
+                             os.path.join(directory, "stderr.log"),
+                             min(reviewer.get("timeout_seconds", 600), self.remaining_seconds()), stdin_text=stdin_text,
+                             lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
+                             start_marker=os.path.join(directory, "started"),
+                             home=None if reviewer_cli == "pi" else reviewer["home"])
+        if not os.path.isfile(input_path) or _m_files.sha256_file(input_path) != evidence_digest:
+            raise _m_errors.DeliveryError(f"reviewer {reviewer_id} evidence input changed during the call; its verdict is discarded")
+        guard_at_end = bool(self.contract.get("workspace_root")) and bool(self.policy("external_guard_v2"))
+        if not guard_at_end:
+            self.guard_unchanged(before, f"reviewer {reviewer_id}")
+            self.end_read_only()
+        if reviewer_cli == "codex":
+            verdict, verdict_error = self._reviewer_codex_verdict(ctx, result)
+        elif reviewer_cli == "kimi":
+            verdict, verdict_error = self._reviewer_kimi_verdict(
+                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, mode,
+                allowed_refs=allowed_refs)
+        else:
+            verdict, verdict_error = self._reviewer_pi_verdict(
+                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest,
+                reviewer_pi_session_dir, reviewer_pi_session_id, mode, allowed_refs=allowed_refs)
+        result.update({"id": reviewer_id, "argv": command, "cwd": self.repository,
+                       "stdout": _m_files.relative_path(directory, self.state_dir) + "/stdout.log",
+                       "stderr": _m_files.relative_path(directory, self.state_dir) + "/stderr.log",
+                       "verdict": verdict, "verdict_error": verdict_error})
+        result["stdout_sha256"] = _m_files.sha256_file(os.path.join(directory, "stdout.log"))
+        result["stderr_sha256"] = _m_files.sha256_file(os.path.join(directory, "stderr.log"))
+        _m_files.atomic_json(os.path.join(directory, "process.json"), result)
+        self.complete_intent(intent, result, save=False)
+        self.event("reviewer_turn", reviewer=reviewer_id, exit_code=result["exit_code"],
+                   verdict=verdict["verdict"] if verdict else "invalid", log=_m_files.relative_path(directory, self.state_dir))
+        self.save()
+        if guard_at_end:
+            try:
+                self.guard_unchanged(before, f"reviewer {reviewer_id}")
+            except _m_errors.ScopeOwnerStop:
+                result["discarded"] = True
+                result["verdict"] = None
+                result["verdict_error"] = None
+                _m_files.atomic_json(os.path.join(directory, "process.json"), result)
+                self.save()
+                raise
+            finally:
+                self.end_read_only()
+        return result
+
+    def _review_turn_prepare_input(self, reviewer_id, mode, evidence_path):
         with open(evidence_path, "rb") as stream:
             evidence_bytes = stream.read()
         if hashlib.sha256(evidence_bytes).hexdigest() != self.state["active_attempt"]["evidence_sha256"]:
@@ -378,61 +467,75 @@ class SingleReviewMixin:
             if not previous.get("carried") and previous["verdict"] is not None \
                     and previous["verdict"].get("evidence_sha256") != base_hash:
                 raise _m_errors.DeliveryError("evidence content or log hashes changed between independent reviewers")
-        usage = self.state["reviewer_usage"][reviewer_id]
-        if usage and not force_new:
-            directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{usage:02d}")
-            process_path = os.path.join(directory, "process.json")
-            if os.path.isfile(process_path):
-                result = _m_files.load_json(process_path)
-            if os.path.isfile(process_path) and not result.get("discarded"):
-                verdict = result.get("verdict")
-                expected_hash = base_hash
-                input_path = os.path.join(directory, "evidence-input.json")
-                input_matches = os.path.isfile(input_path) and _m_files.sha256_file(input_path) == expected_hash
-                if not isinstance(result.get("stdout_sha256"), str) \
-                        or not isinstance(result.get("stderr_sha256"), str) \
-                        or _m_files.sha256_file(os.path.join(directory, "stdout.log")) != result["stdout_sha256"] \
-                        or _m_files.sha256_file(os.path.join(directory, "stderr.log")) != result["stderr_sha256"]:
-                    raise _m_errors.DeliveryError(f"saved reviewer {reviewer_id} log hashes are missing or changed")
-                self.verify_saved_reviewer_identity(result, reviewer)
-                if result.get("id") == reviewer_id and input_matches:
-                    if verdict is None and isinstance(result.get("verdict_error"), str):
-                        return result
-                    if isinstance(verdict, dict):
-                        try:
-                            validation_copy = {key: value for key, value in verdict.items()
-                                               if key not in ("thread_id", "identity_sha256")}
-                            saved_raw = result.get("raw_verdict")
-                            saved_late = result.get("late_findings")
-                            saved_repeats = result.get("dismissed_repeats")
-                            normalized = self.validate_reviewer_verdict(
-                                validation_copy, json.loads(base_text), checkpoint, attempt, expected_hash, mode,
-                                allowed_refs=allowed_refs, reviewer_id=reviewer_id)
-                            result["raw_verdict"] = saved_raw
-                            result["late_findings"] = saved_late
-                            result["dismissed_repeats"] = saved_repeats
-                            if "thread_id" in verdict:
-                                normalized["thread_id"] = verdict["thread_id"]
-                            if "identity_sha256" in verdict:
-                                normalized["identity_sha256"] = verdict["identity_sha256"]
-                            result["verdict"] = normalized
-                        except _m_errors.DeliveryError as exc:
-                            result["verdict"] = None
-                            result["verdict_error"] = str(exc)
-                        return result
-                bound_hash = verdict.get("evidence_sha256") if isinstance(verdict, dict) else None
-                if input_matches or not os.path.isfile(input_path) or not isinstance(bound_hash, str) \
-                        or bound_hash == base_hash:
-                    raise _m_errors.DeliveryError(f"saved reviewer {reviewer_id} process is invalid; refusing to repeat it")
-        self.guard_reviewer_interruptions(reviewer_id)
-        invocation = usage + 1
-        directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{invocation:02d}")
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        input_path = os.path.join(directory, "evidence-input.json")
-        input_text = base_text
-        _m_files.secure_write(input_path, input_text)
-        evidence_digest = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
-        current_evidence = _m_files.load_json(input_path)
+        return evidence, base_text, base_hash, allowed_refs
+
+    def _review_turn_saved_result(self, ctx, evidence_path, usage):
+        reviewer = ctx["reviewer"]
+        reviewer_id = ctx["reviewer_id"]
+        checkpoint = ctx["checkpoint"]
+        attempt = ctx["attempt"]
+        mode = ctx["mode"]
+        allowed_refs = ctx["allowed_refs"]
+        base_text = ctx["base_text"]
+        base_hash = ctx["base_hash"]
+        directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{usage:02d}")
+        process_path = os.path.join(directory, "process.json")
+        if os.path.isfile(process_path):
+            result = _m_files.load_json(process_path)
+        if os.path.isfile(process_path) and not result.get("discarded"):
+            verdict = result.get("verdict")
+            expected_hash = base_hash
+            input_path = os.path.join(directory, "evidence-input.json")
+            input_matches = os.path.isfile(input_path) and _m_files.sha256_file(input_path) == expected_hash
+            if not isinstance(result.get("stdout_sha256"), str) \
+                    or not isinstance(result.get("stderr_sha256"), str) \
+                    or _m_files.sha256_file(os.path.join(directory, "stdout.log")) != result["stdout_sha256"] \
+                    or _m_files.sha256_file(os.path.join(directory, "stderr.log")) != result["stderr_sha256"]:
+                raise _m_errors.DeliveryError(f"saved reviewer {reviewer_id} log hashes are missing or changed")
+            self.verify_saved_reviewer_identity(result, reviewer)
+            if result.get("id") == reviewer_id and input_matches:
+                if verdict is None and isinstance(result.get("verdict_error"), str):
+                    return result
+                if isinstance(verdict, dict):
+                    try:
+                        validation_copy = {key: value for key, value in verdict.items()
+                                           if key not in ("thread_id", "identity_sha256")}
+                        saved_raw = result.get("raw_verdict")
+                        saved_late = result.get("late_findings")
+                        saved_repeats = result.get("dismissed_repeats")
+                        normalized = self.validate_reviewer_verdict(
+                            validation_copy, json.loads(base_text), checkpoint, attempt, expected_hash, mode,
+                            allowed_refs=allowed_refs, reviewer_id=reviewer_id)
+                        result["raw_verdict"] = saved_raw
+                        result["late_findings"] = saved_late
+                        result["dismissed_repeats"] = saved_repeats
+                        if "thread_id" in verdict:
+                            normalized["thread_id"] = verdict["thread_id"]
+                        if "identity_sha256" in verdict:
+                            normalized["identity_sha256"] = verdict["identity_sha256"]
+                        result["verdict"] = normalized
+                    except _m_errors.DeliveryError as exc:
+                        result["verdict"] = None
+                        result["verdict_error"] = str(exc)
+                    return result
+            bound_hash = verdict.get("evidence_sha256") if isinstance(verdict, dict) else None
+            if input_matches or not os.path.isfile(input_path) or not isinstance(bound_hash, str) \
+                    or bound_hash == base_hash:
+                raise _m_errors.DeliveryError(f"saved reviewer {reviewer_id} process is invalid; refusing to repeat it")
+        return None
+
+    def _review_turn_build_prompt(self, ctx):
+        reviewer = ctx["reviewer"]
+        checkpoint = ctx["checkpoint"]
+        attempt = ctx["attempt"]
+        mode = ctx["mode"]
+        evidence = ctx["evidence"]
+        allowed_refs = ctx["allowed_refs"]
+        retry_feedback = ctx["retry_feedback"]
+        directory = ctx["directory"]
+        input_path = ctx["input_path"]
+        evidence_digest = ctx["evidence_digest"]
+        current_evidence = ctx["current_evidence"]
         schema_path = None
         if mode == "one_shot":
             if not evidence.get("review_bundle"):
@@ -467,6 +570,11 @@ class SingleReviewMixin:
                 "repair_review": _m_runtime.prompt_json_text(evidence.get("repair_review")),
                 "review_bundle": os.path.join(self.state_dir, evidence["review_bundle"]["path"])
                 if evidence.get("review_bundle") else "not present (legacy evidence)"})
+        prompt = self._reviewer_prompt_extras(prompt, allowed_refs, retry_feedback)
+        prompt = _m_secret_guard.redact_text(prompt)
+        return prompt, schema_path
+
+    def _reviewer_prompt_extras(self, prompt, allowed_refs, retry_feedback):
         spec_sources = self.state.get("spec_sources") or []
         if int(self.policy("verdict_format")) == 2 and spec_sources:
             spec_block = "\n\n".join(
@@ -498,9 +606,14 @@ class SingleReviewMixin:
             if retry_feedback:
                 prompt += ("\n\nPROTOCOL RETRY FEEDBACK (fix ONLY your verdict format/references or requestable "
                            "evidence, output ONE valid JSON object):\n" + str(retry_feedback))
-        prompt = _m_secret_guard.redact_text(prompt)
-        prompt_path = os.path.join(directory, "prompt.txt")
-        _m_files.secure_write(prompt_path, prompt)
+        return prompt
+
+    def _review_turn_cli_command(self, ctx, prompt, prompt_path):
+        reviewer = ctx["reviewer"]
+        reviewer_id = ctx["reviewer_id"]
+        mode = ctx["mode"]
+        directory = ctx["directory"]
+        schema_path = ctx["schema_path"]
         reviewer_cli = _m_adapters_common.role_cli(reviewer, f"reviewer {reviewer_id}")
         output_path = None
         stdin_text = None
@@ -543,130 +656,84 @@ class SingleReviewMixin:
                 command += ["--tools", "read,grep,find,ls", "--no-mcp"]
             command += ["--session-dir", reviewer_pi_session_dir, "--session-id", reviewer_pi_session_id]
             stdin_text = prompt
-        binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
-        intent = self.admit_call("reviewer", reviewer_id, directory, command, binding,
-                                 protocol_retry=bool(force_new))
-        self.state.setdefault("reviewer_intents", []).append(
-            {"id": reviewer_id, "intent_id": intent["intent_id"],
-             "directory": _m_files.relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
-        self.save()
-        before = self.snapshot_for(self.repository)
-        self.begin_read_only(f"reviewer {reviewer_id}", before)
+        return reviewer_cli, command, stdin_text, output_path, reviewer_pi_session_dir, reviewer_pi_session_id
 
-        def mark_started():
-            intent["status"] = "started"
-            self.save()
-
-        result = _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.log"),
-                             os.path.join(directory, "stderr.log"),
-                             min(reviewer.get("timeout_seconds", 600), self.remaining_seconds()), stdin_text=stdin_text,
-                             lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
-                             start_marker=os.path.join(directory, "started"),
-                             home=None if reviewer_cli == "pi" else reviewer["home"])
-        if not os.path.isfile(input_path) or _m_files.sha256_file(input_path) != evidence_digest:
-            raise _m_errors.DeliveryError(f"reviewer {reviewer_id} evidence input changed during the call; its verdict is discarded")
-        guard_at_end = bool(self.contract.get("workspace_root")) and bool(self.policy("external_guard_v2"))
-        if not guard_at_end:
-            self.guard_unchanged(before, f"reviewer {reviewer_id}")
-            self.end_read_only()
+    def _reviewer_codex_verdict(self, ctx, result):
+        reviewer = ctx["reviewer"]
+        reviewer_id = ctx["reviewer_id"]
+        checkpoint = ctx["checkpoint"]
+        attempt = ctx["attempt"]
+        current_evidence = ctx["current_evidence"]
+        evidence_digest = ctx["evidence_digest"]
+        mode = ctx["mode"]
+        allowed_refs = ctx["allowed_refs"]
+        directory = ctx["directory"]
         verdict = None
         verdict_error = None
-        if reviewer_cli == "codex":
-            aux_output = result.pop("aux_output", b"")
-            stage = "verdict"
-            try:
-                with open(os.path.join(directory, "stdout.log"), "rb") as stream:
-                    stdout_bytes = stream.read()
-                if result.get("output_truncated"):
-                    thread_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, b"")
-                    result["usage"] = response.get("usage")
-                    raise _m_errors.DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
-                try:
-                    thread_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, aux_output)
-                except _m_errors.DeliveryError:
-                    thread_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, b"")
-                    result["usage"] = response.get("usage")
-                    raise
+        aux_output = result.pop("aux_output", b"")
+        stage = "verdict"
+        try:
+            with open(os.path.join(directory, "stdout.log"), "rb") as stream:
+                stdout_bytes = stream.read()
+            if result.get("output_truncated"):
+                thread_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, b"")
                 result["usage"] = response.get("usage")
-                stage = "identity"
-                if thread_id in self.state["reviewer_thread_ids"] or thread_id == self.state.get("executor_session_id"):
-                    raise _m_errors.DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
-                identity = _m_adapters_codex.verify_codex_rollout(thread_id, reviewer, self.repository)
-                if identity.get("status") != "verified":
-                    raise _m_errors.DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
-                stage = "verdict"
-                if result["exit_code"] == 0 and (response["is_error"] or not response["completed"]):
-                    raise _m_errors.DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Codex turn")
-                aux_text = aux_output.decode("utf-8")
-                if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", aux_text):
-                    raise _m_errors.DeliveryError("reviewer verdict contains private key material and was discarded")
-                stage = "verdict"
-                candidate = self.parse_reviewer_candidate_text(aux_text, f"reviewer {reviewer_id}",
-                                                              checkpoint, attempt, evidence_digest)
-                candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt,
-                                                          evidence_digest, mode, allowed_refs=allowed_refs,
-                                                          reviewer_id=reviewer_id)
-                result["raw_verdict"] = copy.deepcopy(getattr(self, "_last_raw_verdict", None))
-                result["late_findings"] = copy.deepcopy(getattr(self, "_last_late_findings", []))
-                result["dismissed_repeats"] = copy.deepcopy(getattr(self, "_last_dismissed_repeats", []))
-                stage = "identity"
-                try:
-                    accepted_identity = _m_adapters_codex.verify_codex_rollout(thread_id, reviewer, self.repository)
-                except _m_errors.DeliveryError as exc:
-                    raise _m_errors.DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance") from exc
-                if accepted_identity.get("identity_sha256") != identity["identity_sha256"]:
-                    raise _m_errors.DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance")
-                candidate["thread_id"] = thread_id
-                candidate["identity_sha256"] = identity["identity_sha256"]
-                self.state["reviewer_thread_ids"].append(thread_id)
-                verdict = candidate
-                result["thread_id"] = thread_id
-                result["reviewer_identity"] = identity
-                result["delegation_metrics"] = _m_adapters_codex.codex_delegation_metrics(
-                    identity["path"], os.path.join(directory, "stdout.log"), response.get("usage"), result["duration_seconds"])
-                result["usage"] = response.get("usage")
-            except (_m_errors.DeliveryError, UnicodeDecodeError) as exc:
-                verdict = None
-                verdict_error = str(exc)
-                result["identity_error"] = stage == "identity"
-                if "thread_id" in locals() and isinstance(thread_id, str):
-                    result["thread_id"] = thread_id
-                    try:
-                        result["reviewer_identity"] = _m_adapters_codex.verify_codex_rollout(thread_id, reviewer, self.repository)
-                    except _m_errors.DeliveryError:
-                        pass
-        elif reviewer_cli == "kimi":
-            verdict, verdict_error = self._reviewer_kimi_verdict(
-                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest, mode,
-                allowed_refs=allowed_refs)
-        else:
-            verdict, verdict_error = self._reviewer_pi_verdict(
-                reviewer, reviewer_id, directory, result, current_evidence, checkpoint, attempt, evidence_digest,
-                reviewer_pi_session_dir, reviewer_pi_session_id, mode, allowed_refs=allowed_refs)
-        result.update({"id": reviewer_id, "argv": command, "cwd": self.repository,
-                       "stdout": _m_files.relative_path(directory, self.state_dir) + "/stdout.log",
-                       "stderr": _m_files.relative_path(directory, self.state_dir) + "/stderr.log",
-                       "verdict": verdict, "verdict_error": verdict_error})
-        result["stdout_sha256"] = _m_files.sha256_file(os.path.join(directory, "stdout.log"))
-        result["stderr_sha256"] = _m_files.sha256_file(os.path.join(directory, "stderr.log"))
-        _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-        self.complete_intent(intent, result, save=False)
-        self.event("reviewer_turn", reviewer=reviewer_id, exit_code=result["exit_code"],
-                   verdict=verdict["verdict"] if verdict else "invalid", log=_m_files.relative_path(directory, self.state_dir))
-        self.save()
-        if guard_at_end:
+                raise _m_errors.DeliveryError(f"reviewer {reviewer_id} output exceeded its bounded capture")
             try:
-                self.guard_unchanged(before, f"reviewer {reviewer_id}")
-            except _m_errors.ScopeOwnerStop:
-                result["discarded"] = True
-                result["verdict"] = None
-                result["verdict_error"] = None
-                _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-                self.save()
+                thread_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, aux_output)
+            except _m_errors.DeliveryError:
+                thread_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, b"")
+                result["usage"] = response.get("usage")
                 raise
-            finally:
-                self.end_read_only()
-        return result
+            result["usage"] = response.get("usage")
+            stage = "identity"
+            if thread_id in self.state["reviewer_thread_ids"] or thread_id == self.state.get("executor_session_id"):
+                raise _m_errors.DeliveryError(f"reviewer {reviewer_id} reused a previous or executor thread")
+            identity = _m_adapters_codex.verify_codex_rollout(thread_id, reviewer, self.repository)
+            if identity.get("status") != "verified":
+                raise _m_errors.DeliveryError(f"reviewer {reviewer_id} rollout identity is unavailable")
+            stage = "verdict"
+            if result["exit_code"] == 0 and (response["is_error"] or not response["completed"]):
+                raise _m_errors.DeliveryError(f"reviewer {reviewer_id} needs one successful terminal Codex turn")
+            aux_text = aux_output.decode("utf-8")
+            if re.search(r"-----BEGIN [^-]*PRIVATE KEY-----", aux_text):
+                raise _m_errors.DeliveryError("reviewer verdict contains private key material and was discarded")
+            stage = "verdict"
+            candidate = self.parse_reviewer_candidate_text(aux_text, f"reviewer {reviewer_id}",
+                                                          checkpoint, attempt, evidence_digest)
+            candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt,
+                                                      evidence_digest, mode, allowed_refs=allowed_refs,
+                                                      reviewer_id=reviewer_id)
+            result["raw_verdict"] = copy.deepcopy(getattr(self, "_last_raw_verdict", None))
+            result["late_findings"] = copy.deepcopy(getattr(self, "_last_late_findings", []))
+            result["dismissed_repeats"] = copy.deepcopy(getattr(self, "_last_dismissed_repeats", []))
+            stage = "identity"
+            try:
+                accepted_identity = _m_adapters_codex.verify_codex_rollout(thread_id, reviewer, self.repository)
+            except _m_errors.DeliveryError as exc:
+                raise _m_errors.DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance") from exc
+            if accepted_identity.get("identity_sha256") != identity["identity_sha256"]:
+                raise _m_errors.DeliveryError(f"reviewer {reviewer_id} identity changed between review and acceptance")
+            candidate["thread_id"] = thread_id
+            candidate["identity_sha256"] = identity["identity_sha256"]
+            self.state["reviewer_thread_ids"].append(thread_id)
+            verdict = candidate
+            result["thread_id"] = thread_id
+            result["reviewer_identity"] = identity
+            result["delegation_metrics"] = _m_adapters_codex.codex_delegation_metrics(
+                identity["path"], os.path.join(directory, "stdout.log"), response.get("usage"), result["duration_seconds"])
+            result["usage"] = response.get("usage")
+        except (_m_errors.DeliveryError, UnicodeDecodeError) as exc:
+            verdict = None
+            verdict_error = str(exc)
+            result["identity_error"] = stage == "identity"
+            if "thread_id" in locals() and isinstance(thread_id, str):
+                result["thread_id"] = thread_id
+                try:
+                    result["reviewer_identity"] = _m_adapters_codex.verify_codex_rollout(thread_id, reviewer, self.repository)
+                except _m_errors.DeliveryError:
+                    pass
+        return verdict, verdict_error
 
     def review_phase(self, checkpoint):
         active = self.state["active_attempt"]

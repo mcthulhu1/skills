@@ -24,14 +24,7 @@ EXPECTED_OVERRIDES = {
     "write_evidence", "write_review_bundle",
 }
 
-ALLOWED_OVER_200 = {
-    "commands/phase0:resolve_findings_action": "longer than 200 lines, to be shortened",
-    "phase0/ws_chief:Phase0WsChiefMixin.phase_discover_phase0": "longer than 200 lines, to be shortened",
-    "single/apply:SingleApplyMixin.apply_path": "longer than 200 lines, to be shortened",
-    "single/review:SingleReviewMixin.review_turn": "longer than 200 lines, to be shortened",
-    "single/run:SingleRunMixin.run_state_machine": "longer than 200 lines, to be shortened",
-    "workspace/executor:WorkspaceExecutorMixin.phase_executor_run": "longer than 200 lines, to be shortened",
-}
+ALLOWED_OVER_200 = {}
 
 
 def _module_name_for_path(path):

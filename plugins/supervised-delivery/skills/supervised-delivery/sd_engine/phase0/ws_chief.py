@@ -629,6 +629,7 @@ class Phase0WsChiefMixin:
             gen_map.setdefault(lid, 1)
         st.setdefault("analyst_lane_feedback", {})
         st.setdefault("phase0_correction_rounds", 0)
+        ctx = {"lane_ids": lane_ids, "shares": shares, "spec_blocks": spec_blocks, "max_retries": max_retries}
         outer_guard = 0
         while True:
             outer_guard += 1
@@ -636,318 +637,352 @@ class Phase0WsChiefMixin:
                 raise _m_errors.DeliveryError("Phase 0 exceeded safe iteration bound without owner decision")
             step = st.get("phase0_step") or "analysts"
             if step == "analysts":
-                lane_errors = self.run_analyst_lanes_wave(lane_ids, shares, spec_blocks)
-                if lane_errors:
-                    failures = st.setdefault("analyst_lane_protocol_failures", {})
-                    exhausted = [lid for lid in lane_errors if int(failures.get(lid) or 0) > max_retries]
-                    if exhausted:
-                        return self._phase0_discovery_blocked_stop(
-                            "; ".join(f"{lid}: {lane_errors[lid]}" for lid in sorted(lane_errors)), exhausted)
-                    self.save()
-                    continue
-                lane_results = {lid: st["analyst_lanes"][lid]["candidate"] for lid in lane_ids}
-                merged, merge_fb = _m_phase0_lanes.merge_analyst_lane_results(
-                    lane_results, lane_ids, shares, spec_blocks, st["inventory"], ws_cfg,
-                    task_size=self.contract.get("task_size", "M"))
-                if merge_fb is not None:
-                    merge_failures = st.setdefault("analyst_merge_protocol_failures", {})
-                    exhausted = [lid for lid in merge_fb
-                                 if int(merge_failures.get(lid) or 0) + 1 > max_retries]
-                    if exhausted:
-                        all_err = "; ".join(msg for msgs in merge_fb.values() for msg in msgs)
-                        return self._phase0_discovery_blocked_stop(all_err, exhausted)
-                    bumped_fb = {}
-                    for lid, msgs in merge_fb.items():
-                        merge_failures[lid] = int(merge_failures.get(lid) or 0) + 1
-                        bumped_fb[lid] = "Merged Phase 0 validation feedback for your lane: " + "; ".join(msgs) \
-                            + ". Correct your lane output and return complete lane JSON."
-                    self._schedule_phase0_lane_feedback(bumped_fb, lane_ids)
-                    continue
-                st["analyst_merge_protocol_failures"] = {}
-                prev_confirmed = {(_m_files.canonical_digest(e["inputs"]), _m_files.canonical_digest(e["expected"])): bool(e.get("confirmed"))
-                                  for e in (st.get("phase0_examples") or [])}
-                examples = []
-                for ex in merged["examples"]:
-                    item = copy.deepcopy(ex)
-                    item["confirmed"] = prev_confirmed.get(
-                        (_m_files.canonical_digest(item["inputs"]), _m_files.canonical_digest(item["expected"])), False)
-                    examples.append(item)
-                st["impact_map"] = merged["impact_map"]
-                st["contract_matrix"] = merged["matrix"]
-                st["spec_gaps"] = merged["impact_map"]["spec_gaps"]
-                st["phase0_gaps_detail"] = merged["gaps_detail"]
-                st["phase0_examples"] = examples
-                if st.get("example_corrections_disagreement"):
-                    self._apply_owner_example_corrections(
-                        st, st["example_corrections_disagreement"].get("corrections") or [])
-                st["unselected_examples"] = merged.get("unselected_examples") or []
-                st["not_implemented_blocks"] = merged["not_implemented_blocks"]
-                st["cross_lane_notes"] = merged["cross_lane_notes"]
-                st["spec_item_coverage"] = merged["impact_map"]["spec_item_coverage"]
-                _m_files.atomic_json(os.path.join(self.state_dir, "impact-map.json"), merged["impact_map"])
-                _m_files.atomic_json(os.path.join(self.state_dir, "contract-matrix.json"), merged["matrix"])
-                st["phase0_step"] = "architect_t2" if st.get("architect_turn1") else "architect_t1"
+                rc = self._phase0_step_analysts(ctx)
+            elif step == "architect_t1":
+                rc = self._phase0_step_architect_t1(ctx)
+            elif step == "architect_t2":
+                rc = self._phase0_step_architect_t2(ctx)
+            elif step == "chief":
+                rc = self._phase0_step_chief(ctx)
+            elif step == "owner_return_chief":
+                rc = self._phase0_step_owner_return_chief(ctx)
+            elif step == "await_owner":
+                rc = self._phase0_step_await_owner(ctx)
+            else:
+                raise _m_errors.DeliveryError(f"unknown Phase 0 step: {step}")
+            if rc is not None:
+                return rc
+
+    def _phase0_step_analysts(self, ctx):
+        st = self.state
+        ws_cfg = self.contract["workspace_config"]
+        max_retries = ctx["max_retries"]
+        spec_blocks = ctx["spec_blocks"]
+        shares = ctx["shares"]
+        lane_ids = ctx["lane_ids"]
+        lane_errors = self.run_analyst_lanes_wave(lane_ids, shares, spec_blocks)
+        if lane_errors:
+            failures = st.setdefault("analyst_lane_protocol_failures", {})
+            exhausted = [lid for lid in lane_errors if int(failures.get(lid) or 0) > max_retries]
+            if exhausted:
+                return self._phase0_discovery_blocked_stop(
+                    "; ".join(f"{lid}: {lane_errors[lid]}" for lid in sorted(lane_errors)), exhausted)
+            self.save()
+            return None
+        lane_results = {lid: st["analyst_lanes"][lid]["candidate"] for lid in lane_ids}
+        merged, merge_fb = _m_phase0_lanes.merge_analyst_lane_results(
+            lane_results, lane_ids, shares, spec_blocks, st["inventory"], ws_cfg,
+            task_size=self.contract.get("task_size", "M"))
+        if merge_fb is not None:
+            merge_failures = st.setdefault("analyst_merge_protocol_failures", {})
+            exhausted = [lid for lid in merge_fb
+                         if int(merge_failures.get(lid) or 0) + 1 > max_retries]
+            if exhausted:
+                all_err = "; ".join(msg for msgs in merge_fb.values() for msg in msgs)
+                return self._phase0_discovery_blocked_stop(all_err, exhausted)
+            bumped_fb = {}
+            for lid, msgs in merge_fb.items():
+                merge_failures[lid] = int(merge_failures.get(lid) or 0) + 1
+                bumped_fb[lid] = "Merged Phase 0 validation feedback for your lane: " + "; ".join(msgs) \
+                    + ". Correct your lane output and return complete lane JSON."
+            self._schedule_phase0_lane_feedback(bumped_fb, lane_ids)
+            return None
+        st["analyst_merge_protocol_failures"] = {}
+        prev_confirmed = {(_m_files.canonical_digest(e["inputs"]), _m_files.canonical_digest(e["expected"])): bool(e.get("confirmed"))
+                          for e in (st.get("phase0_examples") or [])}
+        examples = []
+        for ex in merged["examples"]:
+            item = copy.deepcopy(ex)
+            item["confirmed"] = prev_confirmed.get(
+                (_m_files.canonical_digest(item["inputs"]), _m_files.canonical_digest(item["expected"])), False)
+            examples.append(item)
+        st["impact_map"] = merged["impact_map"]
+        st["contract_matrix"] = merged["matrix"]
+        st["spec_gaps"] = merged["impact_map"]["spec_gaps"]
+        st["phase0_gaps_detail"] = merged["gaps_detail"]
+        st["phase0_examples"] = examples
+        if st.get("example_corrections_disagreement"):
+            self._apply_owner_example_corrections(
+                st, st["example_corrections_disagreement"].get("corrections") or [])
+        st["unselected_examples"] = merged.get("unselected_examples") or []
+        st["not_implemented_blocks"] = merged["not_implemented_blocks"]
+        st["cross_lane_notes"] = merged["cross_lane_notes"]
+        st["spec_item_coverage"] = merged["impact_map"]["spec_item_coverage"]
+        _m_files.atomic_json(os.path.join(self.state_dir, "impact-map.json"), merged["impact_map"])
+        _m_files.atomic_json(os.path.join(self.state_dir, "contract-matrix.json"), merged["matrix"])
+        st["phase0_step"] = "architect_t2" if st.get("architect_turn1") else "architect_t1"
+        self.save()
+        return None
+
+    def _phase0_step_architect_t1(self, ctx):
+        st = self.state
+        max_retries = ctx["max_retries"]
+        if st.get("architect_turn1"):
+            st["phase0_step"] = "architect_t2"
+            self.save()
+            return None
+        t1_attempts = st.setdefault("architect_t1_protocol_failures", 0)
+        fb = None
+        while True:
+            cand, err = self.architect_turn(self._architect_phase0_turn1_prompt(feedback=fb))
+            if err is None:
+                err = _m_phase0_brief.validate_architect_turn1(cand)
+            if err is None:
+                t1_cand = copy.deepcopy(cand)
+                t1_cand["expected_change_repos"] = _m_phase0_brief.architect_repo_list(cand)
+                st["architect_turn1"] = {"candidate": t1_cand,
+                                         "sha256": _m_files.canonical_digest(t1_cand), "at": _m_runtime.utcnow()}
+                st["architect_t1_protocol_failures"] = 0
+                st["phase0_step"] = "architect_t2"
                 self.save()
-                continue
+                break
+            t1_attempts += 1
+            st["architect_t1_protocol_failures"] = t1_attempts
+            self.save()
+            if t1_attempts > max_retries:
+                return self._phase0_blocked_stop(last_error=f"architect turn 1 invalid: {err}",
+                                                 extra={"source": "architect_t1"})
+            fb = err
+        return None
 
-            if step == "architect_t1":
-                if st.get("architect_turn1"):
-                    st["phase0_step"] = "architect_t2"
+    def _phase0_step_architect_t2(self, ctx):
+        st = self.state
+        lane_ids = ctx["lane_ids"]
+        shares = ctx["shares"]
+        max_retries = ctx["max_retries"]
+        repo_diffs = self._architect_repo_differences()
+        base_prompt = self._architect_phase0_turn2_prompt(repo_diffs)
+        input_digest = _m_files.canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
+                                         "round": st.get("phase0_correction_rounds", 0)})
+        attempts_map = st.setdefault("architect_t2_protocol_attempts", {})
+        used = int(attempts_map.get(input_digest) or 0)
+        fb = st.get("architect_t2_last_feedback")
+        t2_outcome = None
+        t2_last_err = None
+        while True:
+            prompt = self._architect_phase0_turn2_prompt(repo_diffs, feedback=fb)
+            cand, err = self.architect_turn(prompt)
+            if err is None and isinstance(cand, dict):
+                for res in cand.get("repo_resolutions") or []:
+                    if isinstance(res, dict) and isinstance(res.get("repo"), str):
+                        res["repo"] = _m_runtime.resolve_repo_name(res["repo"], st["inventory"]) or res["repo"]
+                err = _m_phase0_brief.validate_architect_turn2(cand, repo_diffs)
+            if err is None:
+                st.setdefault("phase0_architect_history", []).append(
+                    {"round": len(st.get("phase0_architect_history") or []) + 1, "kind": "architect_review",
+                     "decision": cand["decision"], "findings": copy.deepcopy(cand.get("findings") or []),
+                     "notes": copy.deepcopy(cand.get("notes") or []),
+                     "repo_resolutions": copy.deepcopy(cand.get("repo_resolutions") or []),
+                     "input_digest": input_digest, "at": _m_runtime.utcnow()})
+                st["phase0_rereview_note"] = None
+                self.save()
+                if cand["decision"] == "approve":
+                    st["phase0_step"] = "chief"
+                    st["architect_t2_last_feedback"] = None
                     self.save()
-                    continue
-                t1_attempts = st.setdefault("architect_t1_protocol_failures", 0)
-                fb = None
-                while True:
-                    cand, err = self.architect_turn(self._architect_phase0_turn1_prompt(feedback=fb))
-                    if err is None:
-                        err = _m_phase0_brief.validate_architect_turn1(cand)
-                    if err is None:
-                        t1_cand = copy.deepcopy(cand)
-                        t1_cand["expected_change_repos"] = _m_phase0_brief.architect_repo_list(cand)
-                        st["architect_turn1"] = {"candidate": t1_cand,
-                                                 "sha256": _m_files.canonical_digest(t1_cand), "at": _m_runtime.utcnow()}
-                        st["architect_t1_protocol_failures"] = 0
-                        st["phase0_step"] = "architect_t2"
-                        self.save()
-                        break
-                    t1_attempts += 1
-                    st["architect_t1_protocol_failures"] = t1_attempts
-                    self.save()
-                    if t1_attempts > max_retries:
-                        return self._phase0_blocked_stop(last_error=f"architect turn 1 invalid: {err}",
-                                                         extra={"source": "architect_t1"})
-                    fb = err
-                continue
+                    t2_outcome = "approved"
+                    break
+                rounds = int(st.get("phase0_correction_rounds") or 0)
+                if rounds >= 2:
+                    t2_outcome = "round_limit"
+                    break
+                st["phase0_correction_rounds"] = rounds + 1
+                st["architect_t2_last_feedback"] = None
+                routed = self._route_phase0_findings(cand.get("findings") or [], lane_ids, shares,
+                                                    st.get("contract_matrix") or [])
+                prior_findings = [f.get("id") for f in cand.get("findings") or []]
+                st["phase0_rereview_note"] = (
+                    f"Re-check only prior findings {prior_findings} and rows changed by lanes "
+                    f"{sorted(routed.keys())}.")
+                self._schedule_phase0_lane_feedback(routed, lane_ids)
+                t2_outcome = "rerun"
+                break
+            used += 1
+            attempts_map[input_digest] = used
+            st["architect_t2_last_feedback"] = err
+            t2_last_err = err
+            self.save()
+            if used > max_retries:
+                t2_outcome = "protocol_exhausted"
+                break
+            fb = err
+        if t2_outcome in ("approved", "rerun"):
+            return None
+        if t2_outcome == "protocol_exhausted":
+            return self._phase0_blocked_stop(last_error=f"architect review invalid: {t2_last_err}",
+                                             extra={"source": "architect_protocol",
+                                                    "repo_differences": repo_diffs})
+        cand_last = (st.get("phase0_architect_history") or [{}])[-1]
+        return self._phase0_blocked_stop(
+            cand_last.get("findings") or [{"id": "architect-limit", "severity": "P1",
+                                           "repo": "", "spec_ref": "", "problem": "Architect still rejects after 2 correction rounds",
+                                           "evidence": "phase0_architect_history", "required_change": "Owner decision"}],
+            extra={"source": "architect"})
 
-            if step == "architect_t2":
-                repo_diffs = self._architect_repo_differences()
-                base_prompt = self._architect_phase0_turn2_prompt(repo_diffs)
-                input_digest = _m_files.canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
-                                                 "round": st.get("phase0_correction_rounds", 0)})
-                attempts_map = st.setdefault("architect_t2_protocol_attempts", {})
-                used = int(attempts_map.get(input_digest) or 0)
-                fb = st.get("architect_t2_last_feedback")
-                t2_outcome = None
-                t2_last_err = None
-                while True:
-                    prompt = self._architect_phase0_turn2_prompt(repo_diffs, feedback=fb)
-                    cand, err = self.architect_turn(prompt)
-                    if err is None and isinstance(cand, dict):
-                        for res in cand.get("repo_resolutions") or []:
-                            if isinstance(res, dict) and isinstance(res.get("repo"), str):
-                                res["repo"] = _m_runtime.resolve_repo_name(res["repo"], st["inventory"]) or res["repo"]
-                        err = _m_phase0_brief.validate_architect_turn2(cand, repo_diffs)
-                    if err is None:
-                        st.setdefault("phase0_architect_history", []).append(
-                            {"round": len(st.get("phase0_architect_history") or []) + 1, "kind": "architect_review",
-                             "decision": cand["decision"], "findings": copy.deepcopy(cand.get("findings") or []),
-                             "notes": copy.deepcopy(cand.get("notes") or []),
-                             "repo_resolutions": copy.deepcopy(cand.get("repo_resolutions") or []),
-                             "input_digest": input_digest, "at": _m_runtime.utcnow()})
-                        st["phase0_rereview_note"] = None
-                        self.save()
-                        if cand["decision"] == "approve":
-                            st["phase0_step"] = "chief"
-                            st["architect_t2_last_feedback"] = None
-                            self.save()
-                            t2_outcome = "approved"
-                            break
-                        rounds = int(st.get("phase0_correction_rounds") or 0)
-                        if rounds >= 2:
-                            t2_outcome = "round_limit"
-                            break
-                        st["phase0_correction_rounds"] = rounds + 1
-                        st["architect_t2_last_feedback"] = None
-                        routed = self._route_phase0_findings(cand.get("findings") or [], lane_ids, shares,
-                                                            st.get("contract_matrix") or [])
-                        prior_findings = [f.get("id") for f in cand.get("findings") or []]
-                        st["phase0_rereview_note"] = (
-                            f"Re-check only prior findings {prior_findings} and rows changed by lanes "
-                            f"{sorted(routed.keys())}.")
-                        self._schedule_phase0_lane_feedback(routed, lane_ids)
-                        t2_outcome = "rerun"
-                        break
-                    used += 1
-                    attempts_map[input_digest] = used
-                    st["architect_t2_last_feedback"] = err
-                    t2_last_err = err
+    def _phase0_step_chief(self, ctx):
+        st = self.state
+        lane_ids = ctx["lane_ids"]
+        max_retries = ctx["max_retries"]
+        digest = _m_files.canonical_digest({"impact_map": st.get("impact_map"), "contract_matrix": st.get("contract_matrix")})
+        base_prompt = self._chief_phase0_prompt(digest, "review")
+        input_digest = _m_files.canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
+                                         "round": st.get("phase0_correction_rounds", 0)})
+        attempts_map = st.setdefault("chief_protocol_attempts", {})
+        used = int(attempts_map.get(input_digest) or 0)
+        fb = None
+        outcome = None
+        while True:
+            prompt = self._chief_phase0_prompt(digest, "review")
+            if fb:
+                prompt += f"\nCHIEF PROTOCOL FORMAT FEEDBACK:\n{fb}\n"
+            cand, err = self.chief_phase0_turn(prompt)
+            if err is None:
+                norm, err = self._validate_chief_phase0_candidate(cand, digest)
+            if err is None:
+                st.setdefault("phase0_chief_decisions", []).append(norm)
+                self.save()
+                if norm["decision"] == "accept":
+                    st["chief_acceptance"] = {
+                        "digest": digest, "map_sha256": _m_files.canonical_digest(st.get("impact_map")),
+                        "matrix_sha256": _m_files.canonical_digest(st.get("contract_matrix")),
+                        "reasons": norm["reasons"], "conclusion": norm["conclusion"],
+                        "risks": norm["risks"], "accepted_matrix": copy.deepcopy(st.get("contract_matrix") or []),
+                        "accepted_map": copy.deepcopy(st.get("impact_map")), "at": _m_runtime.utcnow()}
+                    st["chief_protocol_attempts"] = {}
                     self.save()
-                    if used > max_retries:
-                        t2_outcome = "protocol_exhausted"
-                        break
-                    fb = err
-                if t2_outcome in ("approved", "rerun"):
-                    continue
-                if t2_outcome == "protocol_exhausted":
-                    return self._phase0_blocked_stop(last_error=f"architect review invalid: {t2_last_err}",
-                                                     extra={"source": "architect_protocol",
-                                                            "repo_differences": repo_diffs})
-                cand_last = (st.get("phase0_architect_history") or [{}])[-1]
-                return self._phase0_blocked_stop(
-                    cand_last.get("findings") or [{"id": "architect-limit", "severity": "P1",
-                                                   "repo": "", "spec_ref": "", "problem": "Architect still rejects after 2 correction rounds",
-                                                   "evidence": "phase0_architect_history", "required_change": "Owner decision"}],
-                    extra={"source": "architect"})
-
-            if step == "chief":
-                digest = _m_files.canonical_digest({"impact_map": st.get("impact_map"), "contract_matrix": st.get("contract_matrix")})
-                base_prompt = self._chief_phase0_prompt(digest, "review")
-                input_digest = _m_files.canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
-                                                 "round": st.get("phase0_correction_rounds", 0)})
-                attempts_map = st.setdefault("chief_protocol_attempts", {})
-                used = int(attempts_map.get(input_digest) or 0)
-                fb = None
-                outcome = None
-                while True:
-                    prompt = self._chief_phase0_prompt(digest, "review")
-                    if fb:
-                        prompt += f"\nCHIEF PROTOCOL FORMAT FEEDBACK:\n{fb}\n"
-                    cand, err = self.chief_phase0_turn(prompt)
-                    if err is None:
-                        norm, err = self._validate_chief_phase0_candidate(cand, digest)
-                    if err is None:
-                        st.setdefault("phase0_chief_decisions", []).append(norm)
-                        self.save()
-                        if norm["decision"] == "accept":
-                            st["chief_acceptance"] = {
-                                "digest": digest, "map_sha256": _m_files.canonical_digest(st.get("impact_map")),
-                                "matrix_sha256": _m_files.canonical_digest(st.get("contract_matrix")),
-                                "reasons": norm["reasons"], "conclusion": norm["conclusion"],
-                                "risks": norm["risks"], "accepted_matrix": copy.deepcopy(st.get("contract_matrix") or []),
-                                "accepted_map": copy.deepcopy(st.get("impact_map")), "at": _m_runtime.utcnow()}
-                            st["chief_protocol_attempts"] = {}
-                            self.save()
-                            outcome = "accepted"
-                            break
-                        rounds = int(st.get("phase0_correction_rounds") or 0)
-                        if rounds >= 2:
-                            st["chief_acceptance"] = None
-                            self.save()
-                            return self._phase0_blocked_stop(
-                                [{"id": f"chief-r{rounds + 1}", "severity": "P1", "repo": "", "spec_ref": "task",
-                                  "problem": norm["correction"] or norm["reasons"],
-                                  "evidence": "chief decision after 2 correction rounds",
-                                  "required_change": norm["correction"] or norm["reasons"]}],
-                                extra={"source": "chief"})
-                        st["phase0_correction_rounds"] = rounds + 1
-                        chosen_lanes = [l for l in (norm.get("lanes") or []) if l in lane_ids] or list(lane_ids)
-                        corr_payload = {"kind": "chief_correction", "round": rounds + 1,
-                                        "correction": norm["correction"] or norm["reasons"],
-                                        "reasons": norm["reasons"]}
-                        self._schedule_phase0_lane_feedback({lid: corr_payload for lid in chosen_lanes}, lane_ids)
-                        st["phase0_rereview_note"] = f"Re-check changes from chief correction round {rounds + 1} in lanes {chosen_lanes}."
-                        st["phase0_step"] = "analysts"
-                        self.save()
-                        outcome = "rerun"
-                        break
-                    used += 1
-                    attempts_map[input_digest] = used
+                    outcome = "accepted"
+                    break
+                rounds = int(st.get("phase0_correction_rounds") or 0)
+                if rounds >= 2:
+                    st["chief_acceptance"] = None
                     self.save()
-                    if used > max_retries:
-                        outcome = "protocol_exhausted"
-                        break
-                    fb = err
-                if outcome == "accepted":
-                    return self.write_phase0_owner_stop()
-                if outcome == "protocol_exhausted":
-                    return self._phase0_blocked_stop(last_error="chief output invalid after protocol retries",
-                                                     extra={"source": "chief_protocol"})
-                continue
-
-            if step == "owner_return_chief":
-                last_ret = (st.get("phase0_owner_returns") or [{}])[-1]
-                last_notes = last_ret.get("notes") or {}
-                has_ex_corr = bool(last_notes.get("example_corrections"))
-                from_blocked = bool(st.get("phase0_return_from_blocked"))
-                allow_chief_accept = not from_blocked
-                allow_chief_no_change = not has_ex_corr
-                if has_ex_corr and st.get("example_corrections_applied_seq") != last_ret.get("return_seq"):
-                    self._apply_owner_example_corrections(st, last_notes["example_corrections"])
-                    st["example_corrections_applied_seq"] = last_ret.get("return_seq")
-                    self.save()
-                digest = _m_files.canonical_digest({"impact_map": st.get("impact_map"), "contract_matrix": st.get("contract_matrix")})
-                base_prompt = self._chief_phase0_prompt(digest, "owner_return", include_owner_returns=True,
-                                                       allow_accept=allow_chief_accept,
-                                                       allow_no_change=allow_chief_no_change)
-                input_digest = _m_files.canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
-                                                 "kind": "owner_return_chief"})
-                attempts_map = st.setdefault("chief_protocol_attempts", {})
-                used = int(attempts_map.get(input_digest) or 0)
-                fb = None
-                decision_norm = None
-                while True:
-                    prompt = self._chief_phase0_prompt(digest, "owner_return", include_owner_returns=True,
-                                                      allow_accept=allow_chief_accept,
-                                                      allow_no_change=allow_chief_no_change)
-                    if fb:
-                        prompt += f"\nCHIEF PROTOCOL FORMAT FEEDBACK:\n{fb}\n"
-                    cand, err = self.chief_phase0_turn(prompt)
-                    if err is None:
-                        norm, err = self._validate_chief_phase0_candidate(cand, digest, allow_no_change=allow_chief_no_change,
-                                                                         allow_accept=allow_chief_accept)
-                        if err is None and norm["decision"] == "accept" and norm.get("digest") != digest:
-                            err = "accept on owner return must bind current digest"
-                    if err is None:
-                        decision_norm = norm
-                        break
-                    used += 1
-                    attempts_map[input_digest] = used
-                    self.save()
-                    if used > max_retries:
-                        break
-                    fb = err
-                if decision_norm is None:
-                    return self._phase0_blocked_stop(last_error="chief owner-return decision invalid",
-                                                     extra={"source": "chief_owner_return"})
-                st.setdefault("phase0_chief_decisions", []).append(decision_norm)
-                if st.get("phase0_owner_returns"):
-                    st["phase0_owner_returns"][-1]["chief_decision"] = copy.deepcopy(decision_norm)
-                if has_ex_corr and decision_norm["decision"] == "reject":
-                    st["example_corrections_disagreement"] = {
-                        "corrections": copy.deepcopy(last_notes["example_corrections"]),
-                        "chief_reason": decision_norm["reasons"] or decision_norm["correction"]}
-                if decision_norm["decision"] in ("no_change", "accept"):
-                    st["phase0_return_from_blocked"] = False
-                    st["phase0_return_notes"] = None
-                    st["phase0_resume_mode"] = None
-                    if from_blocked:
-                        st["architect_t2_protocol_attempts"] = {}
-                        st["architect_t2_last_feedback"] = None
-                        st["phase0_rereview_note"] = (
-                            "Owner return from phase0_blocked; architect must approve again before chief may accept. "
-                            f"Chief owner-return position: {decision_norm.get('reasons') or ''}. "
-                            f"Owner return notes JSON: {_m_runtime.prompt_json_text(last_notes)[:4000]}")
-                        st["phase0_step"] = "architect_t2"
-                        self.save()
-                        continue
-                    if not st.get("chief_acceptance"):
-                        st["chief_acceptance"] = {
-                            "digest": digest, "map_sha256": _m_files.canonical_digest(st.get("impact_map")),
-                            "matrix_sha256": _m_files.canonical_digest(st.get("contract_matrix")),
-                            "reasons": decision_norm["reasons"], "conclusion": decision_norm["reasons"],
-                            "risks": [], "accepted_matrix": copy.deepcopy(st.get("contract_matrix") or []),
-                            "accepted_map": copy.deepcopy(st.get("impact_map")), "at": _m_runtime.utcnow()}
-                    st["phase0_step"] = "await_owner"
-                    self.save()
-                    return self.write_phase0_owner_stop()
-                chosen_lanes = [l for l in (decision_norm.get("lanes") or []) if l in lane_ids] or list(lane_ids)
-                corr_payload = {"kind": "owner_return_correction",
-                                "correction": decision_norm["correction"] or decision_norm["reasons"],
-                                "reasons": decision_norm["reasons"], "owner_notes_verbatim": copy.deepcopy(last_notes)}
+                    return self._phase0_blocked_stop(
+                        [{"id": f"chief-r{rounds + 1}", "severity": "P1", "repo": "", "spec_ref": "task",
+                          "problem": norm["correction"] or norm["reasons"],
+                          "evidence": "chief decision after 2 correction rounds",
+                          "required_change": norm["correction"] or norm["reasons"]}],
+                        extra={"source": "chief"})
+                st["phase0_correction_rounds"] = rounds + 1
+                chosen_lanes = [l for l in (norm.get("lanes") or []) if l in lane_ids] or list(lane_ids)
+                corr_payload = {"kind": "chief_correction", "round": rounds + 1,
+                                "correction": norm["correction"] or norm["reasons"],
+                                "reasons": norm["reasons"]}
                 self._schedule_phase0_lane_feedback({lid: corr_payload for lid in chosen_lanes}, lane_ids)
-                st["phase0_return_from_blocked"] = False
-                st["phase0_return_notes"] = None
-                st["phase0_resume_mode"] = None
+                st["phase0_rereview_note"] = f"Re-check changes from chief correction round {rounds + 1} in lanes {chosen_lanes}."
                 st["phase0_step"] = "analysts"
-                st["phase0_rereview_note"] = f"Owner return correction applied to lanes {chosen_lanes}; re-check changed rows only."
                 self.save()
-                continue
+                outcome = "rerun"
+                break
+            used += 1
+            attempts_map[input_digest] = used
+            self.save()
+            if used > max_retries:
+                outcome = "protocol_exhausted"
+                break
+            fb = err
+        if outcome == "accepted":
+            return self.write_phase0_owner_stop()
+        if outcome == "protocol_exhausted":
+            return self._phase0_blocked_stop(last_error="chief output invalid after protocol retries",
+                                             extra={"source": "chief_protocol"})
+        return None
 
-            if step == "await_owner":
-                st["phase0_step"] = "analysts"
+    def _phase0_step_owner_return_chief(self, ctx):
+        st = self.state
+        lane_ids = ctx["lane_ids"]
+        max_retries = ctx["max_retries"]
+        last_ret = (st.get("phase0_owner_returns") or [{}])[-1]
+        last_notes = last_ret.get("notes") or {}
+        has_ex_corr = bool(last_notes.get("example_corrections"))
+        from_blocked = bool(st.get("phase0_return_from_blocked"))
+        allow_chief_accept = not from_blocked
+        allow_chief_no_change = not has_ex_corr
+        if has_ex_corr and st.get("example_corrections_applied_seq") != last_ret.get("return_seq"):
+            self._apply_owner_example_corrections(st, last_notes["example_corrections"])
+            st["example_corrections_applied_seq"] = last_ret.get("return_seq")
+            self.save()
+        digest = _m_files.canonical_digest({"impact_map": st.get("impact_map"), "contract_matrix": st.get("contract_matrix")})
+        base_prompt = self._chief_phase0_prompt(digest, "owner_return", include_owner_returns=True,
+                                               allow_accept=allow_chief_accept,
+                                               allow_no_change=allow_chief_no_change)
+        input_digest = _m_files.canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
+                                         "kind": "owner_return_chief"})
+        attempts_map = st.setdefault("chief_protocol_attempts", {})
+        used = int(attempts_map.get(input_digest) or 0)
+        fb = None
+        decision_norm = None
+        while True:
+            prompt = self._chief_phase0_prompt(digest, "owner_return", include_owner_returns=True,
+                                              allow_accept=allow_chief_accept,
+                                              allow_no_change=allow_chief_no_change)
+            if fb:
+                prompt += f"\nCHIEF PROTOCOL FORMAT FEEDBACK:\n{fb}\n"
+            cand, err = self.chief_phase0_turn(prompt)
+            if err is None:
+                norm, err = self._validate_chief_phase0_candidate(cand, digest, allow_no_change=allow_chief_no_change,
+                                                                 allow_accept=allow_chief_accept)
+                if err is None and norm["decision"] == "accept" and norm.get("digest") != digest:
+                    err = "accept on owner return must bind current digest"
+            if err is None:
+                decision_norm = norm
+                break
+            used += 1
+            attempts_map[input_digest] = used
+            self.save()
+            if used > max_retries:
+                break
+            fb = err
+        if decision_norm is None:
+            return self._phase0_blocked_stop(last_error="chief owner-return decision invalid",
+                                             extra={"source": "chief_owner_return"})
+        st.setdefault("phase0_chief_decisions", []).append(decision_norm)
+        if st.get("phase0_owner_returns"):
+            st["phase0_owner_returns"][-1]["chief_decision"] = copy.deepcopy(decision_norm)
+        if has_ex_corr and decision_norm["decision"] == "reject":
+            st["example_corrections_disagreement"] = {
+                "corrections": copy.deepcopy(last_notes["example_corrections"]),
+                "chief_reason": decision_norm["reasons"] or decision_norm["correction"]}
+        if decision_norm["decision"] in ("no_change", "accept"):
+            st["phase0_return_from_blocked"] = False
+            st["phase0_return_notes"] = None
+            st["phase0_resume_mode"] = None
+            if from_blocked:
+                st["architect_t2_protocol_attempts"] = {}
+                st["architect_t2_last_feedback"] = None
+                st["phase0_rereview_note"] = (
+                    "Owner return from phase0_blocked; architect must approve again before chief may accept. "
+                    f"Chief owner-return position: {decision_norm.get('reasons') or ''}. "
+                    f"Owner return notes JSON: {_m_runtime.prompt_json_text(last_notes)[:4000]}")
+                st["phase0_step"] = "architect_t2"
                 self.save()
-                continue
-            raise _m_errors.DeliveryError(f"unknown Phase 0 step: {step}")
+                return None
+            if not st.get("chief_acceptance"):
+                st["chief_acceptance"] = {
+                    "digest": digest, "map_sha256": _m_files.canonical_digest(st.get("impact_map")),
+                    "matrix_sha256": _m_files.canonical_digest(st.get("contract_matrix")),
+                    "reasons": decision_norm["reasons"], "conclusion": decision_norm["reasons"],
+                    "risks": [], "accepted_matrix": copy.deepcopy(st.get("contract_matrix") or []),
+                    "accepted_map": copy.deepcopy(st.get("impact_map")), "at": _m_runtime.utcnow()}
+            st["phase0_step"] = "await_owner"
+            self.save()
+            return self.write_phase0_owner_stop()
+        chosen_lanes = [l for l in (decision_norm.get("lanes") or []) if l in lane_ids] or list(lane_ids)
+        corr_payload = {"kind": "owner_return_correction",
+                        "correction": decision_norm["correction"] or decision_norm["reasons"],
+                        "reasons": decision_norm["reasons"], "owner_notes_verbatim": copy.deepcopy(last_notes)}
+        self._schedule_phase0_lane_feedback({lid: corr_payload for lid in chosen_lanes}, lane_ids)
+        st["phase0_return_from_blocked"] = False
+        st["phase0_return_notes"] = None
+        st["phase0_resume_mode"] = None
+        st["phase0_step"] = "analysts"
+        st["phase0_rereview_note"] = f"Owner return correction applied to lanes {chosen_lanes}; re-check changed rows only."
+        self.save()
+        return None
+
+    def _phase0_step_await_owner(self, ctx):
+        self.state["phase0_step"] = "analysts"
+        self.save()
+        return None
 
     def phase_discover(self):
         if self.policy("phase0_flow") == "pipeline":

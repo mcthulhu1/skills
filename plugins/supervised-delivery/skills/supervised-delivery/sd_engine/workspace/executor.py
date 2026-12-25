@@ -386,26 +386,7 @@ class WorkspaceExecutorMixin:
             return 5
         scope_map = {r["repo"]: r for r in self.state["scope"]["repos"]}
         mode = checkpoint.get("run_mode") or checkpoint.get("base_run_mode") or "wave"
-        if mode == "targeted":
-            remaining_corr = self.state.get("correction_repos")
-            if remaining_corr:
-                targets_all = set(remaining_corr)
-                targets = []
-                for wave in _m_scope.topological_waves(list(scope_map.values())):
-                    ready_wave = sorted(r for r in wave if r in targets_all and all(
-                        dep not in targets_all for dep in (scope_map[r].get("depends_on") or [])))
-                    if ready_wave:
-                        targets = ready_wave
-                        break
-                if not targets:
-                    targets = sorted(targets_all)
-            else:
-                targets = [r for r in checkpoint["repos"]
-                           if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
-        else:
-            targets = [r for r in checkpoint["repos"]
-                       if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
-        targets = sorted(set(targets))
+        targets = self._executor_run_select_targets(checkpoint, scope_map, mode)
         if not targets:
             self.state["phase"] = "plan"
             self.state["status"] = "running"
@@ -431,6 +412,63 @@ class WorkspaceExecutorMixin:
             return None
         targets = exec_targets
 
+        active, lanes, prepared = self._executor_run_prepare_lanes(checkpoint, targets, verify_repos, mode, scope_map)
+        lane_out, expansions, failures, turn_guard = self._executor_run_execute_lanes(
+            checkpoint, active, lanes, prepared, targets)
+        active["lanes"] = lane_out
+        active["lanes_finished"] = True
+        self.state["last_executor_lanes"] = copy.deepcopy(lane_out)
+        active["executor_failure"] = "; ".join(failures) if failures else None
+        active["executor_log"] = lane_out[0]["executor_log"] if lane_out else None
+        if lane_out:
+            active["executor_stdout_sha256"] = lane_out[0].get("executor_stdout_sha256")
+            active["executor_stderr_sha256"] = lane_out[0].get("executor_stderr_sha256")
+            active["executor_process_sha256"] = lane_out[0].get("executor_process_sha256")
+        violations = self.enforce_scope_and_quarantine("executor", turn_guard=turn_guard)
+        active["scope_violations_this_attempt"] = violations
+        clean_map = self.state.setdefault("repo_clean_executor_tree", {})
+        for lane in lane_out:
+            if not lane.get("executor_failure"):
+                clean_map[lane["repo"]] = self.repo_tree_hashes_map().get(lane["repo"])
+        self.guard_git()
+        self.guard_secret_files("executor")
+        self.save()
+
+        if self._executor_run_spec_gap_stop(lane_out, targets):
+            return 5
+        if self._executor_run_dispute_stop(active, lane_out):
+            return 5
+        if expansions:
+            return self._executor_run_scope_expansion_stop(expansions)
+
+        self.state["phase"] = "checks"
+        self.state["status"] = "running"
+        self.save()
+        return None
+
+    def _executor_run_select_targets(self, checkpoint, scope_map, mode):
+        if mode == "targeted":
+            remaining_corr = self.state.get("correction_repos")
+            if remaining_corr:
+                targets_all = set(remaining_corr)
+                targets = []
+                for wave in _m_scope.topological_waves(list(scope_map.values())):
+                    ready_wave = sorted(r for r in wave if r in targets_all and all(
+                        dep not in targets_all for dep in (scope_map[r].get("depends_on") or [])))
+                    if ready_wave:
+                        targets = ready_wave
+                        break
+                if not targets:
+                    targets = sorted(targets_all)
+            else:
+                targets = [r for r in checkpoint["repos"]
+                           if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
+        else:
+            targets = [r for r in checkpoint["repos"]
+                       if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
+        return sorted(set(targets))
+
+    def _executor_run_prepare_lanes(self, checkpoint, targets, verify_repos, mode, scope_map):
         active = self.state.get("active_attempt")
         prepared = active is not None and active.get("lanes_prepared") and not active.get("lanes_finished")
         if active is None or not prepared:
@@ -474,7 +512,9 @@ class WorkspaceExecutorMixin:
                 lane["aux_path"] = priv[index]["aux_path"]
                 lane["argv"] = [x for x in lane.get("argv") or []] or self._reload_lane_argv(meta)
                 lanes.append(lane)
+        return active, lanes, prepared
 
+    def _executor_run_execute_lanes(self, checkpoint, active, lanes, prepared, targets):
         executor = self.contract["executor"]
         cli = _m_adapters_common.role_cli(executor, "executor")
         max_workers = min(self.contract.get("max_parallel_executors", 2), len(lanes))
@@ -510,7 +550,20 @@ class WorkspaceExecutorMixin:
             turn_guard = self._prepare_turn_isolation_guard(targets)
         active["turn_isolation_guard"] = turn_guard
         self.save()
+        lane_public_by_index, expansions_by_index = self._executor_run_collect_and_run(
+            checkpoint, active, lanes, intents, prepared, max_workers, run_lane)
 
+        lane_out = [lane_public_by_index[i] for i in sorted(lane_public_by_index)]
+        expansions = []
+        failures = []
+        for index in sorted(lane_public_by_index):
+            lane_public = lane_public_by_index[index]
+            expansions.extend(expansions_by_index.get(index) or [])
+            if lane_public.get("executor_failure"):
+                failures.append(f"{lane_public['repo']}: {lane_public['executor_failure']}")
+        return lane_out, expansions, failures, turn_guard
+
+    def _executor_run_collect_and_run(self, checkpoint, active, lanes, intents, prepared, max_workers, run_lane):
         lane_public_by_index = {}
         expansions_by_index = {}
         for index, lane in enumerate(lanes):
@@ -567,35 +620,9 @@ class WorkspaceExecutorMixin:
                         expansions_by_index[index] = req
                         active["lanes"][index] = lane_public
                         self.save()
+        return lane_public_by_index, expansions_by_index
 
-        lane_out = [lane_public_by_index[i] for i in sorted(lane_public_by_index)]
-        expansions = []
-        failures = []
-        for index in sorted(lane_public_by_index):
-            lane_public = lane_public_by_index[index]
-            expansions.extend(expansions_by_index.get(index) or [])
-            if lane_public.get("executor_failure"):
-                failures.append(f"{lane_public['repo']}: {lane_public['executor_failure']}")
-
-        active["lanes"] = lane_out
-        active["lanes_finished"] = True
-        self.state["last_executor_lanes"] = copy.deepcopy(lane_out)
-        active["executor_failure"] = "; ".join(failures) if failures else None
-        active["executor_log"] = lane_out[0]["executor_log"] if lane_out else None
-        if lane_out:
-            active["executor_stdout_sha256"] = lane_out[0].get("executor_stdout_sha256")
-            active["executor_stderr_sha256"] = lane_out[0].get("executor_stderr_sha256")
-            active["executor_process_sha256"] = lane_out[0].get("executor_process_sha256")
-        violations = self.enforce_scope_and_quarantine("executor", turn_guard=turn_guard)
-        active["scope_violations_this_attempt"] = violations
-        clean_map = self.state.setdefault("repo_clean_executor_tree", {})
-        for lane in lane_out:
-            if not lane.get("executor_failure"):
-                clean_map[lane["repo"]] = self.repo_tree_hashes_map().get(lane["repo"])
-        self.guard_git()
-        self.guard_secret_files("executor")
-        self.save()
-
+    def _executor_run_spec_gap_stop(self, lane_out, targets):
         if self.policy("spec_gap_stop"):
             all_gaps = []
             gap_malformed = []
@@ -625,8 +652,10 @@ class WorkspaceExecutorMixin:
                     self.state["status"] = "awaiting_owner"
                     self.event("spec_gap_stop", count=len(unanswered), repos=sorted(targets))
                     self.save()
-                    return 5
+                    return True
+        return False
 
+    def _executor_run_dispute_stop(self, active, lane_out):
         if self.policy("review_convergence"):
             texts = []
             for lane_public in lane_out:
@@ -637,43 +666,39 @@ class WorkspaceExecutorMixin:
             if self._dispute_and_unchanged_check(
                     self.workspace_root, "\n".join(texts),
                     bool(active.get("executor_failure")), active):
-                return 5
+                return True
+        return False
 
-        if expansions:
-            suggested_repos = []
-            first_branch = next((r["expected_branch"] for r in self.state["scope"]["repos"]), "feature/change")
-            default_base = self.contract["workspace_config"].get("default_base_branch") or "main"
-            for cand in expansions:
-                existing = next((r for r in self.state["scope"]["repos"] if r["repo"] == cand["repo"]), None)
-                entry = {"repo": cand["repo"],
-                         "expected_branch": cand.get("expected_branch") or (existing or {}).get("expected_branch") or first_branch,
-                         "base_branch": cand.get("base_branch") or (existing or {}).get("base_branch") or default_base,
-                         "allowed_writes": (existing or {}).get("allowed_writes") or [],
-                         "checks": (existing or {}).get("checks") or sorted(
-                             c["id"] for c in self.effective_checks()
-                             if c.get("repo") not in _m_check_templates.WORKSPACE_CHECK_REPO_VALUES
-                             and (_m_runtime.resolve_repo_name(c.get("repo"), self.state["inventory"]) or c.get("repo")) == cand["repo"]),
-                         "depends_on": (existing or {}).get("depends_on") or [], "notes": cand["reason"]}
-                ev_inner = os.path.relpath(os.path.join(self.workspace_root, cand["evidence"][0]["path"]),
-                                          os.path.join(self.workspace_root, cand["repo"]))
-                if not entry["allowed_writes"]:
-                    entry["allowed_writes"] = [ev_inner]
-                suggested_repos.append(entry)
-            sug_path = os.path.join(self.state_dir, "suggested-expansion.json")
-            _m_files.atomic_json(sug_path, {"repos": suggested_repos, "assumptions": []})
-            exp_action = {"kind": "scope_expansion", "candidates": expansions,
-                          "suggested_scope_path": sug_path,
-                          "scope_version": self.state.get("scope_version", 1)}
-            exp_action["request_id"] = _m_scope._expansion_request_id(exp_action)
-            self.state.update({"status": "awaiting_owner", "pending_owner_action": exp_action})
-            self.event("scope_expansion_requested", repos=[c["repo"] for c in expansions])
-            self.save()
-            return 5
-
-        self.state["phase"] = "checks"
-        self.state["status"] = "running"
+    def _executor_run_scope_expansion_stop(self, expansions):
+        suggested_repos = []
+        first_branch = next((r["expected_branch"] for r in self.state["scope"]["repos"]), "feature/change")
+        default_base = self.contract["workspace_config"].get("default_base_branch") or "main"
+        for cand in expansions:
+            existing = next((r for r in self.state["scope"]["repos"] if r["repo"] == cand["repo"]), None)
+            entry = {"repo": cand["repo"],
+                     "expected_branch": cand.get("expected_branch") or (existing or {}).get("expected_branch") or first_branch,
+                     "base_branch": cand.get("base_branch") or (existing or {}).get("base_branch") or default_base,
+                     "allowed_writes": (existing or {}).get("allowed_writes") or [],
+                     "checks": (existing or {}).get("checks") or sorted(
+                         c["id"] for c in self.effective_checks()
+                         if c.get("repo") not in _m_check_templates.WORKSPACE_CHECK_REPO_VALUES
+                         and (_m_runtime.resolve_repo_name(c.get("repo"), self.state["inventory"]) or c.get("repo")) == cand["repo"]),
+                     "depends_on": (existing or {}).get("depends_on") or [], "notes": cand["reason"]}
+            ev_inner = os.path.relpath(os.path.join(self.workspace_root, cand["evidence"][0]["path"]),
+                                      os.path.join(self.workspace_root, cand["repo"]))
+            if not entry["allowed_writes"]:
+                entry["allowed_writes"] = [ev_inner]
+            suggested_repos.append(entry)
+        sug_path = os.path.join(self.state_dir, "suggested-expansion.json")
+        _m_files.atomic_json(sug_path, {"repos": suggested_repos, "assumptions": []})
+        exp_action = {"kind": "scope_expansion", "candidates": expansions,
+                      "suggested_scope_path": sug_path,
+                      "scope_version": self.state.get("scope_version", 1)}
+        exp_action["request_id"] = _m_scope._expansion_request_id(exp_action)
+        self.state.update({"status": "awaiting_owner", "pending_owner_action": exp_action})
+        self.event("scope_expansion_requested", repos=[c["repo"] for c in expansions])
         self.save()
-        return None
+        return 5
 
     def _reload_lane_argv(self, meta):
         lane_abs = os.path.join(self.state_dir, meta["directory"])
