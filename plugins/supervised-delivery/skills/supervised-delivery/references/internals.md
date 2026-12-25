@@ -25,6 +25,7 @@ Read when debugging adapter flags, home config identity, parallel waves, guard f
 | `factory.py` | `make_delivery` dispatch between `Delivery` and `WorkspaceDelivery` |
 | `single/` | `Delivery` phase mixins (`init`, `budgets`, `apply`, `controller`, `executor`, `checks`, `evidence`, `review`, `correction`, `run`), assembled in `single/__init__.py` |
 | `phase0/ws_lanes.py`, `phase0/ws_chief.py` | Workspace Phase 0 methods (lanes/baseline and architect/chief/brief/discovery) as mixins |
+| `read_only.py` | Shared command/plan builder, subprocess runner, stream/identity parsing and turn lifecycle for read-only roles (analyst lane, architect and chief); per-role differences passed explicitly |
 | `workspace/` | `WorkspaceDelivery` mixins (`init`, `baseline`, `scope_guard`, `executor`, `checks`, `review`, `run`) plus `Delivery`, assembled in `workspace/__init__.py` |
 | `commands/` (`dryrun`, `scope`, `phase0`, `publish`, `budgets`, `migrate`, `reconcile`, `doctor`) | Owner write/dry-run commands (`approve-scope`, `return-phase0`, `resolve-findings`, `publish`, `amend`, `migrate`, `reconcile`, `doctor`) |
 | `cli.py` | Argument parsing, `main` and `status` output |

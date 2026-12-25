@@ -16,6 +16,7 @@ from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
 from sd_engine.phase0 import lanes as _m_phase0_lanes
 from sd_engine import process as _m_process
+from sd_engine import read_only as _m_read_only
 from sd_engine import runtime as _m_runtime
 from sd_engine import secret_guard as _m_secret_guard
 from sd_engine import usage as _m_usage
@@ -293,129 +294,45 @@ class Phase0WsLanesMixin:
         number = self.state.get("discovery_turns", 0) + 1
         rel_dir = os.path.join("discovery", f"turn-{number:04d}-{lane_id}")
         directory = os.path.join(self.state_dir, rel_dir)
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        prompt_path = os.path.join(directory, "prompt.txt")
-        _m_files.secure_write(prompt_path, prompt)
         spec = self.contract["discovery"]
         cli = _m_adapters_common.role_cli(spec, "discovery")
         prev_session = (self.state.get("analyst_sessions") or {}).get(lane_id)
-        stdin_text = None
-        aux_path = None
-        pi_session_dir = None
-        if cli == "kimi":
-            _m_adapters_kimi.ensure_kimi_thinking_effort(spec["home"], spec["effort"])
-            command = list(spec["command"])
-            if prev_session:
-                command += ["-S", prev_session]
-            else:
-                profile_path = os.path.join(self.state_dir, "analyst-agent.md")
-                _m_files.secure_write(profile_path, "---\nname: supervised-delivery-analyst\n"
-                             "description: Read-only discovery analyst\ntools:\n  - Read\n  - Grep\n  - Glob\n"
-                             "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
-                             "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
-                command += ["--agent-file", profile_path]
-            command += ["-p", _m_runtime.prompt_argument(prompt, prompt_path, "discovery"),
-                        "--output-format", "stream-json", "--add-dir", self.state_dir,
-                        "--model", spec.get("model_alias") or spec["model"]]
-        elif cli == "pi":
-            pi_session_dir = os.path.join(self.state_dir, "pi-sessions", f"analyst-{lane_id}")
-            os.makedirs(pi_session_dir, mode=0o700, exist_ok=True)
-            pi_sid = prev_session or str(uuid.uuid4())
-            command = list(spec["command"]) + _m_adapters_pi._pi_common_flags(spec) + [
-                "--tools", "read,grep,find,ls", "--no-mcp", "--session-dir", pi_session_dir,
-                "--session-id", pi_sid, "--", _m_runtime.prompt_argument(prompt, prompt_path, "discovery")]
-        else:
-            aux_path = os.path.join(directory, "last-message.fifo")
-            stdin_text = prompt
-            command = list(spec["command"])
-            if prev_session:
-                command += ["resume", prev_session]
-            command += ["--model", spec["model"], "-c", f'model_reasoning_effort="{spec["effort"]}"',
-                        "-c", f'model_provider="{spec["provider"]}"',
-                        "-c", 'cli_auth_credentials_store="auto"',
-                        "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
-                        "--strict-config"]
-            if prev_session:
-                command += ["-c", 'sandbox_mode="read-only"']
-            else:
-                command += ["--sandbox", "read-only", "-C", self.workspace_root, "--color", "never"]
-            command += ["--json", "--output-last-message", aux_path, "-"]
-        input_digest = self._analyst_lane_input_digest(lane_id, share, gen, spec_blocks)
-        return {"lane_id": lane_id, "directory": directory, "rel_dir": rel_dir, "argv": command,
-                "stdin_text": stdin_text, "aux_path": aux_path, "pi_session_dir": pi_session_dir, "cli": cli,
-                "timeout": min(spec.get("timeout_seconds", 3600), self.remaining_seconds()),
-                "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-                "input_digest": input_digest, "prev_session": prev_session}
+        plan = _m_read_only.prepare_read_only_call(
+            spec, cli, directory, rel_dir, self.state_dir, self.workspace_root, prompt, "discovery",
+            prev_session, ("analyst-agent.md", "supervised-delivery-analyst", "Read-only discovery analyst"),
+            os.path.join(self.state_dir, "pi-sessions", f"analyst-{lane_id}"), 3600, self.remaining_seconds,
+            compute_timeout_now=True)
+        plan["lane_id"] = lane_id
+        plan["input_digest"] = self._analyst_lane_input_digest(lane_id, share, gen, spec_blocks)
+        return plan
 
     def _run_one_analyst_lane(self, plan):
         spec = self.contract["discovery"]
         cli = plan["cli"]
         directory = plan["directory"]
-        timeout = plan["timeout"]
 
         def mark_started_no_save():
             plan["_intent"]["status"] = "started"
 
+        progress = {}
+        result_box = []
         try:
-            result = _m_process.run_process(plan["argv"], self.workspace_root, os.path.join(directory, "stdout.json"),
-                                 os.path.join(directory, "stderr.log"), timeout,
-                                 stdin_text=plan.get("stdin_text"),
-                                 lock_fd=self.repository_lock.stream.fileno()
-                                 if self.repository_lock is not None else None, aux_path=plan.get("aux_path"),
-                                 on_start=mark_started_no_save,
-                                 start_marker=os.path.join(directory, "started"),
-                                 home=None if cli == "pi" else spec["home"])
-            result.update({"argv": plan["argv"], "cwd": self.workspace_root,
-                           "stdout": plan["rel_dir"] + "/stdout.json",
-                           "stderr": plan["rel_dir"] + "/stderr.log"})
-            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
-                stdout_bytes = stream.read()
-            session_id = None
-            raw_text = ""
-            failure = None
-            identity = None
-            if cli == "codex":
-                aux_bytes = result.pop("aux_output", b"")
-                msg = _m_secret_guard.redact_malformed_text(aux_bytes.decode("utf-8", errors="replace"))
-                _m_files.secure_write(os.path.join(directory, "last-message.txt"), msg)
-                session_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, msg.encode("utf-8"))
-                raw_text = response["result"]
-                result["usage"] = response.get("usage")
-                identity = _m_adapters_identity.verify_role_identity(spec, session_id, self.workspace_root)
-                result["delegation_metrics"] = _m_adapters_codex.codex_delegation_metrics(
-                    identity.get("path"), os.path.join(directory, "stdout.json"),
-                    result.get("usage"), result.get("duration_seconds"))
-                if not response["completed"] or response["is_error"]:
-                    failure = "Codex analyst lane stream did not complete cleanly"
-            elif cli == "kimi":
-                session_id, raw_text = _m_adapters_kimi.parse_kimi_stream(stdout_bytes, expect_json=False)
-                identity, usage = _m_adapters_kimi.verify_kimi_session(session_id, spec)
-                result["usage"] = usage
-                result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
-                                                 "duration_seconds": result.get("duration_seconds"),
-                                                 "reconciliation": "unavailable"}
-            else:
-                session_id, raw_text, usage, meta = _m_adapters_pi.parse_pi_bytes(stdout_bytes)
-                identity = _m_adapters_pi.verify_pi_session(session_id, spec, plan["pi_session_dir"], self.workspace_root)
-                result["usage"] = usage
-                result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
-                                                 "duration_seconds": result.get("duration_seconds"),
-                                                 "reconciliation": "unavailable"}
-                if not meta["completed"] or meta["is_error"]:
-                    failure = "Pi analyst lane stream did not settle cleanly"
-            if not isinstance(identity, dict) or identity.get("status") != "verified":
-                failure = failure or f"{cli} analyst lane session identity not verified"
-            result["discovery_text"] = _m_secret_guard.redact_text(raw_text)
-            if session_id:
-                result["discovery_session_id"] = session_id
+            lock_fd = self.repository_lock.stream.fileno() if self.repository_lock is not None else None
+            result = _m_read_only.run_read_only_role(
+                plan, spec, self.workspace_root, self.state_dir, lock_fd, mark_started_no_save,
+                "stdout.json", False, "file_only", result_box)
+            session_id, raw_text, identity, failure = _m_read_only.parse_read_only_stream(
+                "lane", cli, spec, self.workspace_root, directory, result, plan["pi_session_dir"],
+                "stdout.json", progress)
             verified_sid = session_id if (isinstance(identity, dict)
                                           and identity.get("status") == "verified") else None
             if result.get("exit_code") != 0 or result.get("timed_out") or failure:
                 return plan, result, verified_sid, raw_text, failure or f"{cli} analyst lane exit={result.get('exit_code')}"
             return plan, result, verified_sid, raw_text, None
         except Exception as exc:
-            result = locals().get("result") or {"exit_code": 1, "duration_seconds": 0}
-            return plan, result, None, locals().get("raw_text"), f"{type(exc).__name__}: {exc}"
+            result = locals().get("result") or (result_box[0] if result_box
+                                                else {"exit_code": 1, "duration_seconds": 0})
+            return plan, result, None, progress.get("raw_text"), f"{type(exc).__name__}: {exc}"
 
     def _reconcile_lane_intent_not_billed(self, intent, reason):
         idir = os.path.join(self.state_dir, intent["directory"])

@@ -4,19 +4,14 @@ import copy
 import hashlib
 import json
 import os
-import uuid
 
-from sd_engine.adapters import codex as _m_adapters_codex
 from sd_engine.adapters import common as _m_adapters_common
-from sd_engine.adapters import identity as _m_adapters_identity
-from sd_engine.adapters import kimi as _m_adapters_kimi
-from sd_engine.adapters import pi as _m_adapters_pi
 from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
 from sd_engine import matrix as _m_matrix
 from sd_engine.phase0 import brief as _m_phase0_brief
 from sd_engine.phase0 import lanes as _m_phase0_lanes
-from sd_engine import process as _m_process
+from sd_engine import read_only as _m_read_only
 from sd_engine import runtime as _m_runtime
 from sd_engine import scope as _m_scope
 from sd_engine import secret_guard as _m_secret_guard
@@ -25,93 +20,7 @@ from sd_engine import secret_guard as _m_secret_guard
 
 class Phase0WsChiefMixin:
     def architect_turn(self, prompt):
-        spec = self.contract.get("architect")
-        if not isinstance(spec, dict):
-            raise _m_errors.ContractError("architect role spec is required in contract.architect")
-        if _m_adapters_common.role_cli(spec, "architect") != "kimi":
-            raise _m_errors.ContractError("architect role must use the kimi adapter")
-        number = self.state.get("architect_turns", 0) + 1
-        directory = os.path.join(self.state_dir, "architect", f"turn-{number:04d}")
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        prompt_path = os.path.join(directory, "prompt.txt")
-        _m_files.secure_write(prompt_path, prompt)
-        _m_adapters_kimi.ensure_kimi_thinking_effort(spec["home"], spec["effort"])
-        command = list(spec["command"])
-        if self.state.get("architect_session_id"):
-            command += ["-S", self.state["architect_session_id"]]
-        else:
-            profile_path = os.path.join(self.state_dir, "architect-agent.md")
-            _m_files.secure_write(profile_path, "---\nname: supervised-delivery-architect\n"
-                         "description: Read-only architect reviewer\ntools:\n  - Read\n  - Grep\n  - Glob\n"
-                         "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
-                         "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
-            command += ["--agent-file", profile_path]
-        command += ["-p", _m_runtime.prompt_argument(prompt, prompt_path, "architect"),
-                    "--output-format", "stream-json", "--add-dir", self.state_dir,
-                    "--model", spec.get("model_alias") or spec["model"]]
-        binding = {"architect_turn": number, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
-        intent = self.admit_call("architect", "", directory, command, binding)
-        self.state["status"] = "running"
-        self.save()
-        before = self._workspace_guard_snapshot(strict_all=True)
-        self.begin_read_only("discovery-architect", before)
-        result = None
-        failure = None
-        identity = None
-        session_id = None
-        raw_text = ""
-        try:
-            result = _m_process.run_process(command, self.workspace_root, os.path.join(directory, "stdout.json"),
-                                 os.path.join(directory, "stderr.log"),
-                                 min(spec.get("timeout_seconds", 1800), self.remaining_seconds()),
-                                 lock_fd=self.repository_lock.stream.fileno()
-                                 if self.repository_lock is not None else None,
-                                 start_marker=os.path.join(directory, "started"), home=spec["home"])
-            result.update({"argv": command, "cwd": self.workspace_root,
-                           "stdout": _m_files.relative_path(directory, self.state_dir) + "/stdout.json",
-                           "stderr": _m_files.relative_path(directory, self.state_dir) + "/stderr.log"})
-            result["stdout_sha256"] = _m_files.sha256_file(os.path.join(directory, "stdout.json"))
-            result["stderr_sha256"] = _m_files.sha256_file(os.path.join(directory, "stderr.log"))
-            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
-                stdout_bytes = stream.read()
-            session_id, raw_text = _m_adapters_kimi.parse_kimi_stream(stdout_bytes, expect_json=False)
-            identity, usage = _m_adapters_kimi.verify_kimi_session(session_id, spec)
-            if identity.get("status") != "verified":
-                raise _m_errors.DeliveryError("architect session identity not verified")
-            result["usage"] = usage
-            result["architect_session_id"] = session_id
-            result["delegation_metrics"] = {"model_calls": 1, "tool_calls": 0,
-                                             "duration_seconds": result.get("duration_seconds"),
-                                             "reconciliation": "unavailable"}
-            if result["exit_code"] != 0 or result.get("timed_out"):
-                failure = f"architect CLI failed with exit {result['exit_code']}"
-        except (_m_errors.DeliveryError, OSError) as exc:
-            failure = str(exc)
-        guard_error = None
-        try:
-            self.guard_unchanged(before, "discovery-architect")
-        except (_m_errors.DeliveryError, _m_errors.ScopeOwnerStop) as exc:
-            guard_error = exc
-        finally:
-            self.end_read_only()
-        if result is None:
-            result = {"exit_code": 1, "duration_seconds": 0}
-        _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-        self.complete_intent(intent, result, save=False)
-        self.save()
-        if guard_error is not None:
-            raise guard_error
-        if failure is not None or identity is None or session_id is None:
-            return None, f"architect turn failed: {failure or 'identity not verified'}"
-        self.state["architect_session_id"] = session_id
-        self.save()
-        try:
-            candidate = _m_runtime.parse_json_document(raw_text, "architect response")
-        except _m_errors.DeliveryError as exc:
-            return None, f"architect response is not valid JSON: {exc}"
-        if not isinstance(candidate, dict):
-            return None, "architect response must be a JSON object"
-        return candidate, None
+        return _m_read_only.architect_turn(self, prompt, workspace=True)
 
     def chief_phase0_turn(self, prompt):
         spec = self.contract.get("controller")
@@ -119,136 +28,17 @@ class Phase0WsChiefMixin:
             raise _m_errors.ContractError("controller (chief) role spec is required for Phase 0")
         number = self.state.get("controller_turns", 0) + 1
         directory = os.path.join(self.state_dir, "chief", f"turn-{number:04d}")
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        prompt_path = os.path.join(directory, "prompt.txt")
-        _m_files.secure_write(prompt_path, prompt)
         cli = _m_adapters_common.role_cli(spec, "controller")
-        stdin_text = None
-        aux_path = None
-        pi_session_dir = None
-        prev_session = self.state.get("chief_session_id")
-        if cli == "kimi":
-            _m_adapters_kimi.ensure_kimi_thinking_effort(spec["home"], spec["effort"])
-            command = list(spec["command"])
-            if prev_session:
-                command += ["-S", prev_session]
-            else:
-                profile_path = os.path.join(self.state_dir, "chief-agent.md")
-                _m_files.secure_write(profile_path, "---\nname: supervised-delivery-chief\n"
-                             "description: Read-only Phase 0 chief\ntools:\n  - Read\n  - Grep\n  - Glob\n"
-                             "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
-                             "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
-                command += ["--agent-file", profile_path]
-            command += ["-p", _m_runtime.prompt_argument(prompt, prompt_path, "chief"),
-                        "--output-format", "stream-json", "--add-dir", self.state_dir,
-                        "--model", spec.get("model_alias") or spec["model"]]
-        elif cli == "pi":
-            pi_session_dir = os.path.join(self.state_dir, "pi-sessions", "chief")
-            os.makedirs(pi_session_dir, mode=0o700, exist_ok=True)
-            pi_sid = prev_session or str(uuid.uuid4())
-            command = list(spec["command"]) + _m_adapters_pi._pi_common_flags(spec) + [
-                "--tools", "read,grep,find,ls", "--no-mcp", "--session-dir", pi_session_dir,
-                "--session-id", pi_sid, "--", _m_runtime.prompt_argument(prompt, prompt_path, "chief")]
-        else:
-            aux_path = os.path.join(directory, "last-message.fifo")
-            stdin_text = prompt
-            command = list(spec["command"])
-            if prev_session:
-                command += ["resume", prev_session]
-            command += ["--model", spec["model"], "-c", f'model_reasoning_effort="{spec["effort"]}"',
-                        "-c", f'model_provider="{spec["provider"]}"',
-                        "-c", 'cli_auth_credentials_store="auto"',
-                        "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
-                        "--strict-config"]
-            if prev_session:
-                command += ["-c", 'sandbox_mode="read-only"']
-            else:
-                command += ["--sandbox", "read-only", "-C", self.workspace_root, "--color", "never"]
-            command += ["--json", "--output-last-message", aux_path, "-"]
-        binding = {"kind": "phase0_chief", "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
-        intent = self.admit_call("controller", "", directory, command, binding)
-        self.state["status"] = "running"
-        self.save()
-        before = self._workspace_guard_snapshot(strict_all=True)
-        self.begin_read_only("discovery-chief", before)
-        failure = None
-        session_id = None
-        raw_text = ""
-        try:
-            result = _m_process.run_process(command, self.workspace_root, os.path.join(directory, "stdout.jsonl"),
-                                 os.path.join(directory, "stderr.log"),
-                                 min(spec.get("timeout_seconds", 1800), self.remaining_seconds()),
-                                 stdin_text=stdin_text,
-                                 lock_fd=self.repository_lock.stream.fileno()
-                                 if self.repository_lock is not None else None,
-                                 aux_path=aux_path, start_marker=os.path.join(directory, "started"),
-                                 home=None if cli == "pi" else spec["home"])
-            result.update({"argv": command, "cwd": self.workspace_root,
-                           "stdout": _m_files.relative_path(directory, self.state_dir) + "/stdout.jsonl",
-                           "stderr": _m_files.relative_path(directory, self.state_dir) + "/stderr.log"})
-            if cli == "codex":
-                message = _m_secret_guard.redact_malformed_text(result.pop("aux_output", b"").decode("utf-8", errors="replace"))
-                last_path = os.path.join(directory, "last-message.txt")
-                _m_files.secure_write(last_path, message)
-                result["last_message"] = _m_files.relative_path(last_path, self.state_dir)
-                result["last_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
-            result["stdout_sha256"] = _m_files.sha256_file(os.path.join(directory, "stdout.jsonl"))
-            result["stderr_sha256"] = _m_files.sha256_file(os.path.join(directory, "stderr.log"))
-            with open(os.path.join(directory, "stdout.jsonl"), "rb") as stream:
-                stdout_bytes = stream.read()
-            if cli == "kimi":
-                session_id, raw_text = _m_adapters_kimi.parse_kimi_stream(stdout_bytes, expect_json=False)
-                identity, usage = _m_adapters_kimi.verify_kimi_session(session_id, spec)
-                if identity.get("status") != "verified":
-                    failure = "chief session identity not verified"
-            elif cli == "pi":
-                session_id, raw_text, usage, meta = _m_adapters_pi.parse_pi_bytes(stdout_bytes)
-                identity = _m_adapters_pi.verify_pi_session(session_id, spec, pi_session_dir, self.workspace_root)
-                if not meta["completed"] or meta["is_error"]:
-                    failure = "Pi chief stream did not settle cleanly"
-            else:
-                with open(os.path.join(directory, "last-message.txt"), "rb") as stream:
-                    msg_bytes = stream.read()
-                session_id, response = _m_adapters_codex.parse_codex_bytes(stdout_bytes, msg_bytes)
-                raw_text = response["result"]
-                identity = _m_adapters_identity.verify_role_identity(spec, session_id, self.workspace_root)
-                usage = response.get("usage")
-                if not response["completed"] or response["is_error"]:
-                    failure = "Codex chief stream did not complete cleanly"
-            result["usage"] = usage
-            result["chief_session_id"] = session_id
-            result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
-                                             "duration_seconds": result.get("duration_seconds"),
-                                             "reconciliation": "unavailable"}
-            if result["exit_code"] != 0 or result.get("timed_out"):
-                failure = failure or f"chief CLI failed with exit {result['exit_code']}"
-        except (_m_errors.DeliveryError, OSError) as exc:
-            failure = str(exc)
-            result = locals().get("result") or {"exit_code": 1, "duration_seconds": 0}
-        guard_error = None
-        try:
-            self.guard_unchanged(before, "discovery-chief")
-        except (_m_errors.DeliveryError, _m_errors.ScopeOwnerStop) as exc:
-            guard_error = exc
-        finally:
-            self.end_read_only()
-        _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-        self.complete_intent(intent, result, save=False)
-        self.save()
-        if guard_error is not None:
-            raise guard_error
-        if failure is not None:
-            self.save()
-            return None, failure
-        self.state["chief_session_id"] = session_id
-        self.save()
-        try:
-            candidate = _m_runtime.parse_json_document(raw_text, "chief phase0 response")
-        except _m_errors.DeliveryError as exc:
-            return None, f"chief response is not valid JSON: {exc}"
-        if not isinstance(candidate, dict):
-            return None, "chief response must be a JSON object"
-        return candidate, None
+        return _m_read_only.run_read_only_turn(
+            self, prompt, spec=spec, cli=cli, cwd=self.workspace_root, directory=directory,
+            prompt_label="chief",
+            agent_profile=("chief-agent.md", "supervised-delivery-chief", "Read-only Phase 0 chief"),
+            pi_session_dir=os.path.join(self.state_dir, "pi-sessions", "chief"),
+            timeout_default=1800, intent_kind="controller",
+            binding_base={"kind": "phase0_chief"}, session_key="chief_session_id",
+            actor="discovery-chief", role_style="chief", guard_lifecycle="workspace_strict",
+            stdout_name="stdout.jsonl", codex_message_mode="fields",
+            json_label="chief phase0 response", json_error_prefix="chief response")
 
     def _architect_phase0_turn1_prompt(self, feedback=None):
         inv_brief = [{k: e[k] for k in ("path", "branch", "head_sha", "excluded") if k in e}

@@ -13,6 +13,7 @@ from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
 from sd_engine import matrix as _m_matrix
 from sd_engine import process as _m_process
+from sd_engine import read_only as _m_read_only
 from sd_engine import runtime as _m_runtime
 from sd_engine import secret_guard as _m_secret_guard
 from sd_engine import snapshots as _m_snapshots
@@ -255,84 +256,7 @@ def _controller_validate_single_stage(response, state, check_ids, artifacts, all
 
 class SingleControllerMixin:
     def architect_turn(self, prompt):
-        spec = self.contract.get("architect")
-        if not isinstance(spec, dict):
-            raise _m_errors.ContractError("architect role spec is required in contract.architect")
-        if _m_adapters_common.role_cli(spec, "architect") != "kimi":
-            raise _m_errors.ContractError("architect role must use the kimi adapter")
-        number = self.state.get("architect_turns", 0) + 1
-        directory = os.path.join(self.state_dir, "architect", f"turn-{number:04d}")
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        prompt_path = os.path.join(directory, "prompt.txt")
-        _m_files.secure_write(prompt_path, prompt)
-        _m_adapters_kimi.ensure_kimi_thinking_effort(spec["home"], spec["effort"])
-        command = list(spec["command"])
-        resumed = bool(self.state.get("architect_session_id"))
-        if resumed:
-            command += ["-S", self.state["architect_session_id"]]
-        else:
-            profile_path = os.path.join(self.state_dir, "architect-agent.md")
-            _m_files.secure_write(profile_path, "---\nname: supervised-delivery-architect\n"
-                         "description: Read-only architect reviewer\ntools:\n  - Read\n  - Grep\n  - Glob\n"
-                         "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
-                         "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
-            command += ["--agent-file", profile_path]
-        command += ["-p", _m_runtime.prompt_argument(prompt, prompt_path, "architect"),
-                    "--output-format", "stream-json", "--add-dir", self.state_dir,
-                    "--model", spec.get("model_alias") or spec["model"]]
-        binding = {"architect_turn": number, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
-        intent = self.admit_call("architect", "", directory, command, binding)
-        self.state["status"] = "running"
-        self.save()
-        before = self.snapshot_for(self.repository)
-
-        def mark_started():
-            intent["status"] = "started"
-            self.save()
-
-        result = _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.json"),
-                             os.path.join(directory, "stderr.log"),
-                             min(spec.get("timeout_seconds", 1800), self.remaining_seconds()),
-                             lock_fd=self.repository_lock.stream.fileno(), on_start=mark_started,
-                             start_marker=os.path.join(directory, "started"), home=spec["home"])
-        result.update({"argv": command, "cwd": self.repository,
-                       "stdout": _m_files.relative_path(directory, self.state_dir) + "/stdout.json",
-                       "stderr": _m_files.relative_path(directory, self.state_dir) + "/stderr.log"})
-        result["stdout_sha256"] = _m_files.sha256_file(os.path.join(directory, "stdout.json"))
-        result["stderr_sha256"] = _m_files.sha256_file(os.path.join(directory, "stderr.log"))
-        self.begin_read_only("architect", before)
-        try:
-            if result["exit_code"] != 0 or result.get("timed_out"):
-                _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-                self.complete_intent(intent, result, save=False)
-                self.save()
-                raise _m_errors.DeliveryError(f"architect CLI failed with exit {result['exit_code']} (dir={directory})")
-            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
-                stdout_bytes = stream.read()
-            session_id, raw_text = _m_adapters_kimi.parse_kimi_stream(stdout_bytes, expect_json=False)
-            identity, usage = _m_adapters_kimi.verify_kimi_session(session_id, spec)
-            if identity.get("status") != "verified":
-                raise _m_errors.DeliveryError("architect session identity not verified")
-            result["usage"] = usage
-            result["architect_session_id"] = session_id
-            result["architect_identity"] = identity
-            result["delegation_metrics"] = {"model_calls": 1, "tool_calls": 0,
-                                             "duration_seconds": result.get("duration_seconds"),
-                                             "reconciliation": "unavailable"}
-            _m_files.atomic_json(os.path.join(directory, "process.json"), result)
-            self.complete_intent(intent, result, save=False)
-            self.state["architect_session_id"] = session_id
-            self.save()
-            self.guard_unchanged(before, "architect")
-        finally:
-            self.end_read_only()
-        try:
-            candidate = _m_runtime.parse_json_document(raw_text, "architect response")
-        except _m_errors.DeliveryError as exc:
-            return None, f"architect response is not valid JSON: {exc}"
-        if not isinstance(candidate, dict):
-            return None, "architect response must be a JSON object"
-        return candidate, None
+        return _m_read_only.architect_turn(self, prompt, workspace=False)
 
     def _single_repo_matrix_review_prompt(self, matrix_rows):
         spec_sources = self.state.get("spec_sources") or []

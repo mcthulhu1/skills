@@ -1,13 +1,18 @@
 """Regression tests for Part A findings A1, A4, A10 and A17 (exact role output, no fixture auto-help)."""
 import copy
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import unittest
+import unittest.mock
 
 from test_supervised_delivery import delivery
 from test_v010_discovery_scope import run_git
+from sd_engine import files as sd_files
+from sd_engine import process as sd_process
+from sd_engine import read_only as sd_read_only
 from v011_common import WsV011Case, matrix_row
 from test_v011_part_a_lanes import exact_lane
 
@@ -401,3 +406,64 @@ class BriefA23Tests(unittest.TestCase):
         self.assertIn("value=10", text)
         self.assertIn("Future mode stays out", text)
         self.assertIn("[impact-map.json](impact-map.json)", text)
+
+
+class ReadOnlyProcessResultTests(WsV011Case):
+    def test_oserror_after_process_keeps_real_result_for_ws_roles_and_codex_lane(self):
+        f = self.f
+        cases = [("ws_architect", "ws", "architect"),
+                 ("ws_chief", "ws", "chief"),
+                 ("codex_lane", "lane", None)]
+        for label, owner_kind, role in cases:
+            with self.subTest(case=label), unittest.mock.patch.dict(os.environ, f.env()):
+                state_dir = str(f.directory / f"state-{label}")
+                owner = delivery.WorkspaceDelivery(str(f.contract_path), state_dir)
+                owner.confirmed_sha256 = owner.contract_sha256
+                owner.initialize()
+                expected = {}
+
+                def capture_run(command, cwd, stdout_path, stderr_path, timeout, **kwargs):
+                    expected["argv"] = list(command)
+                    out = {"exit_code": 7, "duration_seconds": 12.5, "timed_out": False}
+                    if kwargs.get("aux_path"):
+                        out["aux_output"] = b"{}"
+                    return out
+
+                real_secure_write = sd_files.secure_write
+
+                def fail_last_message_write(path, text):
+                    if os.path.basename(path) == "last-message.txt":
+                        raise OSError("simulated last-message write failure")
+                    return real_secure_write(path, text)
+
+                with unittest.mock.patch.object(sd_process, "run_process", side_effect=capture_run), \
+                        unittest.mock.patch.object(sd_files, "secure_write", side_effect=fail_last_message_write):
+                    if owner_kind == "lane":
+                        lane_spec = owner.contract["discovery"]
+                        self.assertEqual(lane_spec.get("cli"), "codex")
+                        directory = os.path.join(owner.state_dir, "discovery", "turn-0001-lane-0")
+                        plan = sd_read_only.prepare_read_only_call(
+                            lane_spec, "codex", directory, os.path.relpath(directory, owner.state_dir),
+                            owner.state_dir, owner.workspace_root, "lane prompt", "discovery",
+                            None, None, None, 3600, owner.remaining_seconds, compute_timeout_now=True)
+                        _plan, recorded, _sid, _text, _err = owner._run_one_analyst_lane(plan)
+                        intent = None
+                    else:
+                        if role == "architect":
+                            result, error = owner.architect_turn("architect prompt")
+                        else:
+                            owner.contract["controller"] = dict(owner.contract["controller"], cli="codex")
+                            result, error = owner.chief_phase0_turn("chief prompt")
+                        self.assertIsNone(result)
+                        self.assertIsNotNone(error)
+                        turn_dir = pathlib.Path(owner.state_dir) / role / "turn-0001"
+                        recorded = json.loads((turn_dir / "process.json").read_text(encoding="utf-8"))
+                        rel_turn = os.path.relpath(str(turn_dir), owner.state_dir)
+                        intent = next(i for i in owner.state["intents"] if i["directory"] == rel_turn)
+
+                self.assertEqual(recorded["exit_code"], 7)
+                self.assertEqual(recorded["duration_seconds"], 12.5)
+                self.assertEqual(recorded["argv"], expected["argv"])
+                if intent is not None:
+                    self.assertEqual(intent["exit_code"], 7)
+                    self.assertEqual(intent["argv"], expected["argv"])
