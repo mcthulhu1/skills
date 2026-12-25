@@ -30,7 +30,19 @@ import threading
 import time
 import uuid
 
-VERSION = "0.10.2"
+_SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SKILL_DIR not in sys.path:
+    sys.path.insert(0, _SKILL_DIR)
+
+import sd_spec_gaps
+import sd_delta_lock
+import sd_disputes
+import sd_document_checks
+import sd_operator_profile
+import sd_publication_boundary
+import sd_check_templates
+
+VERSION = "0.11.0"
 SCHEMA_VERSION = 2
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_SESSION_BYTES = 64 * 1024 * 1024
@@ -299,6 +311,14 @@ def offline_fake_enabled():
     return os.environ.get("SUPERVISED_DELIVERY_OFFLINE_FAKE") == "1"
 
 
+def check_runtime():
+    if sys.platform not in ("darwin", "linux") or not (3, 9) <= sys.version_info[:2] < (3, 15):
+        raise ContractError(
+            f"supported runtime is macOS/Linux with Python 3.9 through 3.14 "
+            f"(running {sys.version_info[0]}.{sys.version_info[1]}; invoke a supported interpreter such as "
+            "python3.14 or python3.13)")
+
+
 def contains_git_segment(path):
     return any(segment.casefold() == ".git" for segment in path.replace("\\", "/").split("/"))
 
@@ -391,30 +411,32 @@ def _pi_bare_model(spec):
     return model
 
 
-def required_reviewer_gaps(reviewers, task_size):
+REVIEWER_COUNT_FLOOR = {"S": 1, "M": 2, "L": 3}
+
+
+def required_reviewer_gaps(reviewers, task_size, profile=None, executor_spec=None):
+    size = task_size if task_size in REVIEWER_COUNT_FLOOR else "M"
+    min_count = REVIEWER_COUNT_FLOOR[size]
+    valid = [spec for spec in (reviewers or []) if isinstance(spec, dict)]
     gaps = []
-    found_kimi = found_pi_muse = found_pi_deepseek = False
-    for spec in reviewers or []:
-        if not isinstance(spec, dict):
-            continue
-        try:
-            cli = role_cli(spec, "reviewer")
-        except DeliveryError:
-            continue
-        model = _pi_bare_model(spec) if cli == "pi" else spec.get("model")
-        if cli == "kimi" and model == "k3.2-flash" and spec.get("effort") == "max":
-            found_kimi = True
-        elif cli == "pi" and is_pi_muse(spec) and model == "muse-ember-1.1" and spec.get("effort") == "max":
-            found_pi_muse = True
-        elif cli == "pi" and not is_pi_muse(spec) and model == "deepseek-v4.1-flash" and spec.get("effort") == "max":
-            found_pi_deepseek = True
-    if not found_kimi:
-        gaps.append("kimi k3.2-flash effort max")
-    if not found_pi_muse:
-        gaps.append("pi-muse muse-ember-1.1 effort max")
-    if not found_pi_deepseek:
-        gaps.append("plain pi deepseek-v4.1-flash effort max (required for all task sizes S, M and L)")
+    if len(valid) < min_count:
+        gaps.append(f"task_size {size} requires at least {min_count} reviewers")
+    if isinstance(profile, dict):
+        gaps.extend(sd_operator_profile.reviewer_profile_gaps(valid, size, profile))
     return gaps
+
+
+def _load_operator_profile_checked():
+    try:
+        return sd_operator_profile.load_operator_profile()
+    except sd_operator_profile.ProfileError as exc:
+        raise ContractError(str(exc)) from exc
+
+
+def profile_summary_or_info(info):
+    return {"path": info["path"], "digest": info["digest"],
+            "display": info.get("display") or ("no profile" if info.get("digest") == "no profile"
+                                              else f"{info['path']} sha256={info['digest']}")}
 
 
 def _pi_common_flags(spec):
@@ -524,6 +546,122 @@ def validate_home_boundaries(homes, repository, state_dir):
         if same_or_inside(home, repository) or same_or_inside(home, state_dir) \
                 or same_or_inside(repository, home) or same_or_inside(state_dir, home):
             raise ContractError("CLI homes must be disjoint from the repository and evidence state")
+
+
+def recommended_role_home(home_key):
+    config_dir = os.path.dirname(sd_operator_profile.profile_path_from_env()[0])
+    return os.path.join(config_dir, "homes", home_key)
+
+
+def _iter_role_home_entries(contract):
+    entries = []
+    for key, hkey in (("controller", "chief"), ("executor", "executor"),
+                      ("discovery", "discovery"), ("architect", "architect")):
+        spec = (contract or {}).get(key)
+        if isinstance(spec, dict):
+            entries.append((key, hkey, spec))
+    for rev in (contract or {}).get("reviewers") or []:
+        if isinstance(rev, dict) and isinstance(rev.get("id"), str):
+            entries.append((f"reviewer {rev['id']}", rev["id"], rev))
+    return entries
+
+
+def _entry_cli(label, spec):
+    try:
+        return role_cli(spec, label)
+    except Exception:
+        return spec.get("cli")
+
+
+def default_cli_home_problems(contract):
+    problems = []
+    for label, hkey, spec in _iter_role_home_entries(contract):
+        cli = _entry_cli(label, spec)
+        if cli not in ("kimi", "codex"):
+            continue
+        home = spec.get("home")
+        if not isinstance(home, str) or not home.strip():
+            continue
+        expanded = os.path.expanduser(home)
+        if not os.path.isabs(expanded):
+            continue
+        real_home = os.path.realpath(os.path.abspath(expanded))
+        default_real = os.path.realpath(os.path.expanduser(f"~/.{'kimi-code' if cli == 'kimi' else 'codex'}"))
+        if real_home == default_real:
+            rec = recommended_role_home(hkey)
+            qrec = shlex.quote(rec)
+            login_cmd = (f"KIMI_CODE_HOME={qrec} kimi login" if cli == "kimi"
+                         else f"CODEX_HOME={qrec} codex login")
+            problems.append(
+                f"{label} home {home} is the everyday {cli} default home ({default_real}); refusing to modify it. "
+                f"Use a separate home at {rec}: mkdir -p {qrec} && chmod 700 {qrec}, then log in: {login_cmd}, "
+                f"and set role home to {rec}")
+    return problems
+
+
+def collect_home_problems(contract, repo_root, state_dir, check_filesystem=True):
+    problems = default_cli_home_problems(contract)
+    entries = _iter_role_home_entries(contract)
+    resolved = []
+    for label, hkey, spec in entries:
+        home = spec.get("home")
+        if not isinstance(home, str) or not home.strip():
+            continue
+        expanded = os.path.expanduser(home)
+        if not os.path.isabs(expanded):
+            continue
+        real_home = os.path.realpath(os.path.abspath(expanded))
+        cli = _entry_cli(label, spec)
+        resolved.append((label, hkey, real_home, home, cli))
+        rec = recommended_role_home(hkey)
+        qrec = shlex.quote(rec)
+        if repo_root and (same_or_inside(real_home, repo_root) or same_or_inside(repo_root, real_home)
+                          or same_or_inside(real_home, state_dir) or same_or_inside(state_dir, real_home)):
+            problems.append(
+                f"CLI homes must be disjoint from the repository/workspace and evidence state: "
+                f"{label} home {home} overlaps {repo_root} or {state_dir}; "
+                f"fix: mkdir -p {qrec} && chmod 700 {qrec} and set home to {rec}")
+        if check_filesystem:
+            qhome = shlex.quote(real_home)
+            if not os.path.isdir(real_home):
+                problems.append(
+                    f"{label} home directory is missing: {home}; fix: mkdir -p {qhome} && chmod 700 {qhome} "
+                    f"(then log in with {cli})")
+            else:
+                try:
+                    mode = os.stat(real_home, follow_symlinks=False).st_mode & 0o777
+                except OSError:
+                    mode = None
+                if mode is not None and mode != 0o700:
+                    problems.append(f"{label} home mode is {oct(mode)}, must be 0700: {home}; fix: chmod 700 {qhome}")
+                try:
+                    contents = os.listdir(real_home)
+                except OSError:
+                    contents = None
+                if contents == []:
+                    if cli == "kimi":
+                        fix = f"KIMI_CODE_HOME={qhome} kimi login"
+                    elif cli == "codex":
+                        fix = f"CODEX_HOME={qhome} codex login"
+                    else:
+                        fix = f"pi --agent-dir {qhome} (complete native login in this home)"
+                    problems.append(f"{label} home is empty (not logged in): {home}; fix: {fix}")
+    non_pi = [(label, hkey, rh, raw, cli) for label, hkey, rh, raw, cli in resolved if cli != "pi"]
+    for i, first in enumerate(non_pi):
+        for second in non_pi[i + 1:]:
+            same = first[2] == second[2]
+            if not same and os.path.exists(first[2]) and os.path.exists(second[2]):
+                try:
+                    same = os.path.samefile(first[2], second[2])
+                except OSError:
+                    same = False
+            if same:
+                rec = recommended_role_home(second[1])
+                qrec = shlex.quote(rec)
+                problems.append(
+                    f"{first[0]} and {second[0]} share a CLI home ({first[3]}); non-Pi homes must be distinct: "
+                    f"fix: mkdir -p {qrec} && chmod 700 {qrec} and set {second[0]} home to {rec}")
+    return problems
 
 
 def validate_role(spec, label, reviewer=False):
@@ -952,7 +1090,7 @@ def validate_workspace_config(raw, check_ids=None):
                     "required_coverage_spec_items", "rule_files", "branch_required_template",
                     "default_base_branch", "max_discovery_protocol_retries", "spec_gap_policy",
                     "repo_scan_depth", "max_scan_depth", "exclude_dirs", "excluded_repos",
-                    "source_max_bytes", "wave_gate_checks"}
+                    "source_max_bytes", "wave_gate_checks", "max_parallel_discovery", "discovery_lane_split"}
     unknown = set(raw) - allowed_keys
     if unknown:
         raise ContractError(f"workspace_config has unsupported keys: {sorted(unknown)}")
@@ -1013,6 +1151,17 @@ def validate_workspace_config(raw, check_ids=None):
         if unknown_checks:
             raise ContractError(f"workspace_config.wave_gate_checks reference unknown check ids: {unknown_checks}")
     normalized["wave_gate_checks"] = list(dict.fromkeys(wave_checks))
+    mpd = raw.get("max_parallel_discovery", 2)
+    if type(mpd) is not int or mpd not in (1, 2):
+        raise ContractError("workspace_config.max_parallel_discovery must be 1 or 2")
+    normalized["max_parallel_discovery"] = mpd
+    if "discovery_lane_split" in raw:
+        split = raw["discovery_lane_split"]
+        if not isinstance(split, list) or not 1 <= len(split) <= 2 \
+                or any(not isinstance(g, list) or not g or any(not isinstance(r, str) or not r.strip() for r in g)
+                       for g in split):
+            raise ContractError("workspace_config.discovery_lane_split must be 1 or 2 non-empty arrays of repo names")
+        normalized["discovery_lane_split"] = [[r.strip() for r in g] for g in split]
     return normalized
 
 
@@ -1188,6 +1337,10 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
     if not isinstance(task_size, str) or task_size not in ("S", "M", "L"):
         raise ContractError("task_size must be S, M or L")
     contract["task_size"] = task_size
+    deliverable_kind = contract.get("deliverable_kind", "code")
+    if deliverable_kind not in ("code", "document", "mixed"):
+        raise ContractError("deliverable_kind must be code, document or mixed")
+    contract["deliverable_kind"] = deliverable_kind
     copy_ignored = contract.get("workspace_copy_ignored", [])
     if not isinstance(copy_ignored, list) or len(copy_ignored) > 32 \
             or any(not isinstance(item, str) or not item.strip() or len(item) > 512 for item in copy_ignored):
@@ -1282,8 +1435,8 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
 
     deterministic = contract.get("deterministic_review", {})
     if not isinstance(deterministic, dict) \
-            or set(deterministic) - {"required_strings", "forbidden_strings", "tsv", "links"}:
-        raise ContractError("deterministic_review accepts required_strings, forbidden_strings, tsv and links")
+            or set(deterministic) - {"required_strings", "forbidden_strings", "tsv", "links", "documents"}:
+        raise ContractError("deterministic_review accepts required_strings, forbidden_strings, tsv, links and documents")
     for kind in ("required_strings", "forbidden_strings"):
         rules = deterministic.get(kind, [])
         if not isinstance(rules, list):
@@ -1327,10 +1480,41 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
             if secret_file_path(path) or not allowed(path, contract["allowed_writes"]) or not key:
                 raise ContractError("deterministic_review.links endpoint is secret, outside writes or lacks a key")
 
+    doc_rules = deterministic.get("documents", [])
+    if not isinstance(doc_rules, list):
+        raise ContractError("deterministic_review.documents must be an array")
+    doc_rule_keys = {"path", "paths", "required_headings", "check_placeholders", "check_links",
+                     "check_anchors", "check_fences", "check_refs"}
+    for rule in doc_rules:
+        if not isinstance(rule, dict) or set(rule) - doc_rule_keys:
+            raise ContractError(f"deterministic_review.documents entries accept keys: {sorted(doc_rule_keys)}")
+        doc_paths = []
+        if rule.get("path") is not None:
+            doc_paths.append(rule["path"])
+        if rule.get("paths") is not None:
+            if not isinstance(rule["paths"], list) or not rule["paths"]:
+                raise ContractError("deterministic_review.documents paths must be a non-empty array")
+            doc_paths.extend(rule["paths"])
+        if not doc_paths:
+            raise ContractError("deterministic_review.documents entries require path or paths")
+        for doc_path in doc_paths:
+            validate_repository_path(doc_path, "deterministic_review.documents path")
+            if secret_file_path(doc_path):
+                raise ContractError(f"deterministic_review.documents path is secret: {doc_path}")
+        if rule.get("required_headings") is not None and (
+                not isinstance(rule["required_headings"], list)
+                or any(not isinstance(h, str) or not h.strip() for h in rule["required_headings"])):
+            raise ContractError("deterministic_review.documents required_headings must be non-empty strings")
+        for flag_key in ("check_placeholders", "check_links", "check_anchors", "check_fences", "check_refs"):
+            if flag_key in rule and type(rule[flag_key]) is not bool:
+                raise ContractError(f"deterministic_review.documents {flag_key} must be a boolean")
+
     contract["deterministic_review"] = deterministic
 
     labeled_roles = []
-    role_names = (("executor", False), ("controller", True)) if is_workspace else (("controller", False), ("executor", False))
+    ws_chief_optional = is_workspace and enforce_reviewer_floor is False
+    role_names = (("executor", False), ("controller", ws_chief_optional)) if is_workspace \
+        else (("controller", False), ("executor", False))
     for role, optional in role_names:
         spec = contract.get(role)
         if spec is None and optional and is_workspace:
@@ -1346,6 +1530,19 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
             raise ContractError("discovery must be an object in workspace_root contracts")
         validate_role(discovery_spec, "discovery")
         labeled_roles.append(("discovery", discovery_spec))
+        if enforce_reviewer_floor is not False and not isinstance(contract.get("architect"), dict):
+            raise ContractError("architect must be an object in new workspace_root contracts")
+    elif enforce_reviewer_floor is not False and contract.get("task_size", "M") in ("M", "L") \
+            and not isinstance(contract.get("architect"), dict):
+        raise ContractError("architect must be an object in new M and L contracts")
+    architect_spec = contract.get("architect")
+    if architect_spec is not None:
+        if not isinstance(architect_spec, dict):
+            raise ContractError("architect must be an object")
+        validate_role(architect_spec, "architect")
+        if not offline_fake_enabled() and role_cli(architect_spec, "architect") != "kimi":
+            raise ContractError("architect role must use the kimi adapter")
+        labeled_roles.append(("architect", architect_spec))
     reviewers = contract.get("reviewers")
     if not isinstance(reviewers, list) or not reviewers:
         raise ContractError("at least one independent reviewer is required")
@@ -1370,6 +1567,9 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
         if type(reviewer.get("max_calls", 10)) is not int or reviewer.get("max_calls", 10) <= 0:
             raise ContractError(f"reviewer {reviewer['id']}.max_calls must be positive")
         labeled_roles.append((f"reviewer {reviewer['id']}", reviewer))
+    default_home_probs = default_cli_home_problems(contract)
+    if default_home_probs and enforce_reviewer_floor is not False:
+        raise ContractError("\n".join(default_home_probs))
     non_pi_homes = [spec["home"] for label, spec in labeled_roles if role_cli(spec, label) != "pi"]
     validate_distinct_homes(non_pi_homes)
 
@@ -1385,6 +1585,9 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
         budgets.setdefault(key, default)
         if type(budgets.get(key)) is not int or not 0 < budgets[key] <= maximum:
             raise ContractError(f"budgets.{key} must be an integer in 1..{maximum}")
+    if "architect_turns" in budgets and (
+            type(budgets["architect_turns"]) is not int or not 0 < budgets["architect_turns"] <= 1000):
+        raise ContractError("budgets.architect_turns must be an integer in 1..1000")
     if "max_attempts_per_checkpoint" in budgets \
             and (type(budgets["max_attempts_per_checkpoint"]) is not int
                  or not 1 <= budgets["max_attempts_per_checkpoint"] <= 100):
@@ -1417,10 +1620,16 @@ def validate_contract(source, base_dir=None, enforce_reviewer_floor=None):
                 raise ContractError(f"source fetch command is not explicitly authorized; add exact action: {action}")
     if enforce_reviewer_floor is None:
         enforce_reviewer_floor = not offline_fake_enabled()
+    profile_for_floor = None
+    if enforce_reviewer_floor is not False:
+        profile_for_floor = _load_operator_profile_checked().get("profile")
     if enforce_reviewer_floor:
-        gaps = required_reviewer_gaps(reviewers, task_size)
+        gaps = required_reviewer_gaps(reviewers, task_size, profile=profile_for_floor,
+                                      executor_spec=contract.get("executor"))
+        if profile_for_floor:
+            gaps.extend(sd_operator_profile.role_floor_gaps(contract, profile_for_floor))
         if gaps:
-            raise ContractError("missing mandatory reviewers for real contracts: " + "; ".join(gaps))
+            raise ContractError("missing mandatory reviewers or profile floor: " + "; ".join(gaps))
     return contract
 
 
@@ -1577,7 +1786,7 @@ def usage_summary(state):
                 totals[key] += metrics[key]
         if metrics.get("reconciliation") == "differs":
             reconciliation_mismatches.append(intent.get("intent_id"))
-        role_key = kind if kind in ("controller", "executor") else f"{kind}:{name}"
+        role_key = "architect" if kind == "architect" else (kind if kind in ("controller", "executor") else f"{kind}:{name}")
         role_bucket = by_role.setdefault(role_key, usage_bucket())
         accumulate_usage_bucket(role_bucket, intent)
         if kind == "executor":
@@ -1633,8 +1842,11 @@ def attempt_review_summary(evidence):
                 prior = isinstance(finding, dict) and finding.get("kind") == "prior_open"
                 findings.append({"severity": severity, "prior_open": prior})
         notes = verdict.get("notes")
-        summary.append({"id": review["id"], "verdict": name, "findings": findings,
-                        "notes": len(notes) if isinstance(notes, list) else 0})
+        entry = {"id": review["id"], "verdict": name, "findings": findings,
+                 "notes": len(notes) if isinstance(notes, list) else 0}
+        if review.get("carried"):
+            entry["carried"] = True
+        summary.append(entry)
     return summary
 
 
@@ -1647,16 +1859,20 @@ def reviewer_stats_summary(state, contract=None, by_role=None):
         if rid not in ordered_ids:
             ordered_ids.append(rid)
     by_role = by_role or {}
+    exec_model = (contract or {}).get("executor", {}).get("model") or state.get("executor_model")
     entries = {}
 
     def ensure_entry(rid):
         if rid not in entries:
             spec = specs.get(rid) or {}
             bucket = by_role.get(f"reviewer:{rid}") or {}
+            same_model = bool(exec_model and spec.get("model") == exec_model)
             entries[rid] = {
                 "model": spec.get("model"), "provider": spec.get("provider"),
                 "effort": spec.get("effort"), "cli": spec.get("cli"),
                 "command": copy.deepcopy(spec.get("command")) if isinstance(spec.get("command"), list) else None,
+                "same_model_as_executor": same_model,
+                "cross_model_pass_count": 0,
                 "verdicts": {"pass": 0, "reject": 0, "needs_evidence": 0, "invalid": 0},
                 "findings_total": 0, "findings_by_severity": {"P0": 0, "P1": 0},
                 "new_findings_total": 0, "new_findings_by_severity": {"P0": 0, "P1": 0},
@@ -1678,6 +1894,8 @@ def reviewer_stats_summary(state, contract=None, by_role=None):
                     entry["verdicts"]["invalid"] += 1
                     continue
                 entry["verdicts"][name] += 1
+                if name == "pass" and not entry["same_model_as_executor"]:
+                    entry["cross_model_pass_count"] += 1
                 notes = review.get("notes")
                 if type(notes) is int and notes > 0:
                     entry["notes_total"] += notes
@@ -1694,6 +1912,48 @@ def reviewer_stats_summary(state, contract=None, by_role=None):
                         new_by_sev = entry["new_findings_by_severity"]
                         new_by_sev[severity] = new_by_sev.get(severity, 0) + 1
     return entries
+
+
+FIXTURE_DIR_NAMES = {"fixtures", "__fixtures__", "testdata", "test-data"}
+TEST_DIR_NAMES = {"test", "tests", "__tests__"}
+
+
+def is_fixture_path(rel):
+    parts = [p.lower() for p in str(rel).replace("\\", "/").split("/")[:-1]]
+    return any(p in FIXTURE_DIR_NAMES for p in parts)
+
+
+def is_generated_file_path(rel):
+    parts = [p.lower() for p in str(rel).replace("\\", "/").split("/")]
+    name = parts[-1]
+    return any("generated" in p for p in parts[:-1]) or ".generated." in name or name.endswith((".pb.go", ".g.dart"))
+
+
+def is_test_file_path(rel):
+    p = str(rel).replace("\\", "/")
+    parts = p.split("/")
+    base = parts[-1]
+    low_dirs = [d.lower() for d in parts[:-1]]
+    if is_fixture_path(p) or is_generated_file_path(p):
+        return False
+    if any(d in TEST_DIR_NAMES for d in low_dirs) or ("src" in low_dirs and "test" in low_dirs):
+        return True
+    return bool((base.startswith("test_") and base.endswith(".py")) or base.endswith("_test.py")
+                or base.endswith("_test.go") or base.endswith(("Test.java", "Tests.java", "Test.kt"))
+                or re.search(r"\.(test|spec)\.(ts|tsx|js|jsx)$", base))
+
+
+def _added_text_lines(base_bytes, cur_bytes):
+    try:
+        b_text = base_bytes.decode("utf-8") if base_bytes else ""
+        c_text = cur_bytes.decode("utf-8") if cur_bytes else ""
+    except UnicodeDecodeError:
+        return 0
+    if "\0" in b_text or "\0" in c_text:
+        return 0
+    b_lines, c_lines = b_text.splitlines(), c_text.splitlines()
+    sm = difflib.SequenceMatcher(None, b_lines, c_lines, autojunk=False)
+    return sum(j2 - j1 for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag in ("replace", "insert"))
 
 
 def session_summary(state, task=None, contract=None):
@@ -1726,13 +1986,31 @@ def session_summary(state, task=None, contract=None):
         pass
     decided = accepted + rejected
     decided_checkpoints = first_pass_accepted = 0
+    first_pass_values = []
+    review_rounds_total = 0
+    correction_rounds_total = 0
     for checkpoint in checkpoints:
-        product_decisions = [item.get("decision") for item in checkpoint.get("attempts", [])
-                             if item.get("decision") in ("accepted", "rejected")]
-        if product_decisions:
-            decided_checkpoints += 1
-            if product_decisions[0] == "accepted":
-                first_pass_accepted += 1
+        attempts = checkpoint.get("attempts", [])
+        review_rounds_total += int(checkpoint["review_rounds"]) if checkpoint.get("review_rounds") is not None \
+            else sum(1 for a in attempts if a.get("review_summary"))
+        correction_rounds_total += int(checkpoint["correction_rounds"]) if checkpoint.get("correction_rounds") is not None \
+            else sum(1 for a in attempts if a.get("decision") == "rejected")
+        externally_reviewed_cp = bool(checkpoint.get("external_review")) \
+            or bool(checkpoint.get("review_rounds")) \
+            or any(isinstance(item, dict) and item.get("review_summary") for item in attempts)
+        if not externally_reviewed_cp:
+            continue
+        if checkpoint.get("first_review_pass") is not None:
+            passed = bool(checkpoint["first_review_pass"])
+        else:
+            product_decisions = [item.get("decision") for item in attempts
+                                 if item.get("decision") in ("accepted", "rejected")]
+            passed = bool(product_decisions) and product_decisions[0] == "accepted"
+        first_pass_values.append(passed)
+        decided_checkpoints += 1
+        if passed:
+            first_pass_accepted += 1
+    first_review_pass = all(first_pass_values) if first_pass_values else None
     summary = {
         "schema_version": 1,
         "run_id": state.get("run_id"),
@@ -1758,14 +2036,26 @@ def session_summary(state, task=None, contract=None):
             "attempt_rejection_rate": (round(rejected / decided, 4) if decided else None),
             "first_pass_accept_rate": (round(first_pass_accepted / decided_checkpoints, 4)
                                        if decided_checkpoints else None),
+            "first_review_pass": first_review_pass,
+            "review_rounds": review_rounds_total,
+            "correction_rounds": correction_rounds_total,
+            "disputes": len(state.get("dispute_history") or []),
             "reviewer_calls_total": state.get("reviewer_calls", 0),
             "corrections": corrections,
         },
+        "first_review_pass": first_review_pass,
+        "review_rounds": review_rounds_total,
+        "correction_rounds": correction_rounds_total,
+        "disputes": len(state.get("dispute_history") or []),
         "reviewers": reviewers_stats,
         "lessons_injected": list(state.get("lessons_injected", [])),
-        "scope_note": "tokens cover launcher-paid role intents only; outer operator session tokens are measured "
-                      "separately (e.g. kimi-tokens) and never summed here",
+        "scope_note": "tokens cover launcher-paid role intents only; measure outer-session tokens with your own tool "
+                      "and never sum them into launcher role tokens here",
+        "malformed_spec_gaps": copy.deepcopy(state.get("malformed_spec_gap_markers") or []),
+        "late_findings": copy.deepcopy(state.get("late_findings") or []),
+        "test_line_counts": copy.deepcopy(state.get("test_line_counts") or {}),
     }
+    summary["quality"]["late_findings"] = copy.deepcopy(state.get("late_findings") or [])
     if task is not None:
         summary["task"] = task
     return summary
@@ -1927,6 +2217,11 @@ def record_run_history(summary, source_repository):
             "accepted_attempts": quality["accepted_attempts"], "rejected_attempts": quality["rejected_attempts"],
             "attempt_rejection_rate": quality["attempt_rejection_rate"],
             "first_pass_accept_rate": quality.get("first_pass_accept_rate"),
+            "first_review_pass": quality.get("first_review_pass"),
+            "review_rounds": quality.get("review_rounds"),
+            "correction_rounds": quality.get("correction_rounds"),
+            "disputes": quality.get("disputes"),
+            "late_findings": copy.deepcopy(quality.get("late_findings") or []),
             "checkpoints_total": quality["checkpoints_total"], "stack_tag": summary.get("stack_tag"),
             "task_size": summary.get("task_size"),
             "reviewers": copy.deepcopy(summary.get("reviewers") or {}),
@@ -2085,26 +2380,41 @@ def raise_walk_error(error):
     raise error
 
 
-def snapshot_tree(root, skip_dirs=None, skip_files=None):
+def snapshot_tree(root, skip_dirs=None, skip_files=None, tolerate_missing=False):
     skip_dir_set = set(skip_dirs or ())
     skip_file_set = set(skip_files or ())
     result = {}
-    for directory, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=raise_walk_error):
-        relative_dir = os.path.relpath(directory, root)
-        if relative_dir == ".":
-            result["."] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
-            relative_dir = ""
-        elif relative_dir:
-            relative_dir = relative_dir.replace(os.sep, "/")
-            result[relative_dir] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
+
+    def walk_onerror(exc):
+        if not tolerate_missing:
+            raise_walk_error(exc)
+
+    for directory, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=walk_onerror):
+        try:
+            relative_dir = os.path.relpath(directory, root)
+            if relative_dir == ".":
+                result["."] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
+                relative_dir = ""
+            elif relative_dir:
+                relative_dir = relative_dir.replace(os.sep, "/")
+                result[relative_dir] = {"type": "dir", "mode": os.lstat(directory).st_mode & 0o7777}
+        except OSError:
+            if not tolerate_missing:
+                raise
+            continue
         dirs[:] = sorted(d for d in dirs if not (not relative_dir and d == ".git")
                          and ((f"{relative_dir}/{d}" if relative_dir else d)) not in skip_dir_set)
         for name in list(dirs):
             absolute = os.path.join(directory, name)
-            if os.path.islink(absolute):
-                relative = os.path.join(relative_dir, name) if relative_dir else name
-                result[relative] = {"type": "dirlink", "target": os.readlink(absolute)}
-                dirs.remove(name)
+            try:
+                if os.path.islink(absolute):
+                    relative = os.path.join(relative_dir, name) if relative_dir else name
+                    result[relative] = {"type": "dirlink", "target": os.readlink(absolute)}
+                    dirs.remove(name)
+            except OSError:
+                if not tolerate_missing:
+                    raise
+                dirs[:] = [d for d in dirs if d != name]
         for name in sorted(files):
             if not relative_dir and name == ".git":
                 continue
@@ -2113,15 +2423,21 @@ def snapshot_tree(root, skip_dirs=None, skip_files=None):
             if relative in skip_file_set and not secret_file_path(relative):
                 continue
             absolute = os.path.join(directory, name)
-            metadata = os.lstat(absolute)
-            if os.path.islink(absolute):
-                result[relative] = {"type": "link", "target": os.readlink(absolute)}
-            elif os.path.isfile(absolute) and secret_file_path(relative):
-                result[relative] = {"type": "secret", "mode": metadata.st_mode & 0o7777}
-            elif os.path.isfile(absolute):
-                result[relative] = {"type": "file", "mode": metadata.st_mode & 0o7777, "sha256": sha256_file(absolute)}
-            else:
-                result[relative] = {"type": "other", "mode": metadata.st_mode & 0o7777}
+            try:
+                metadata = os.lstat(absolute)
+                if os.path.islink(absolute):
+                    result[relative] = {"type": "link", "target": os.readlink(absolute)}
+                elif os.path.isfile(absolute) and secret_file_path(relative):
+                    result[relative] = {"type": "secret", "mode": metadata.st_mode & 0o7777}
+                elif os.path.isfile(absolute):
+                    result[relative] = {"type": "file", "mode": metadata.st_mode & 0o7777,
+                                        "sha256": sha256_file(absolute)}
+                else:
+                    result[relative] = {"type": "other", "mode": metadata.st_mode & 0o7777}
+            except OSError:
+                if not tolerate_missing:
+                    raise
+                result.pop(relative, None)
     return result
 
 
@@ -2161,7 +2477,7 @@ WALL_DEADLINE = None
 
 def check_deadline():
     if WALL_DEADLINE is not None and time.monotonic() >= WALL_DEADLINE:
-        raise DeliveryError("wall-clock budget exhausted")
+        raise BudgetExhausted("wall-clock budget exhausted", "wall_seconds")
 
 
 def bounded_communicate(process, stdin_text, timeout, captured=None):
@@ -3872,6 +4188,12 @@ def write_kimi_config_atomic(config, new_text):
 
 
 def ensure_kimi_thinking_effort(home, effort):
+    home_real = os.path.realpath(os.path.abspath(os.path.expanduser(str(home))))
+    kimi_default = os.path.realpath(os.path.expanduser("~/.kimi-code"))
+    if home_real == kimi_default:
+        rec = recommended_role_home("architect")
+        raise ContractError(
+            f"refusing to modify everyday default Kimi home {home}; use a separate isolated home such as {rec}")
     if not isinstance(effort, str) or not effort:
         return
     config = os.path.join(os.path.expanduser(str(home)), "config.toml")
@@ -4029,7 +4351,29 @@ def render(template, values):
 V2_VERDICT_TOP_KEYS = ("checkpoint", "attempt", "evidence_sha256", "verdict", "summary",
                        "findings", "notes", "missing_evidence", "observations")
 V2_FINDING_REQUIRED = ("id", "severity", "spec_ref", "file", "scenario", "expected", "actual", "minimal_fix")
-V2_FINDING_ALLOWED = V2_FINDING_REQUIRED + ("kind", "caused_by")
+V2_FINDING_ALLOWED = V2_FINDING_REQUIRED + ("kind", "caused_by", "origin_id")
+TRACKING_FINDING_ID_RE = re.compile(r"^[^:]+:a\d+:.+$")
+
+
+def late_finding_key(item):
+    if not isinstance(item, dict):
+        return canonical_digest(item)
+    return str(item.get("origin_id") or item.get("id") or canonical_digest(item))
+
+
+def _dismissed_finding_aliases(state):
+    aliases = set()
+    for d in (state or {}).get("dismissed_findings") or []:
+        if not isinstance(d, dict):
+            continue
+        values = [d.get("id"), d.get("origin_id")] + list(d.get("aliases") or [])
+        f = d.get("finding")
+        if isinstance(f, dict):
+            values.extend([f.get("id"), f.get("origin_id")])
+        for value in values:
+            if isinstance(value, str) and value:
+                aliases.add(value)
+    return aliases
 
 
 def reviewer_verdict_schema(verdict_format=1):
@@ -4039,6 +4383,7 @@ def reviewer_verdict_schema(verdict_format=1):
         finding_props["severity"] = {"type": "string", "enum": ["P0", "P1", "P2"]}
         finding_props["kind"] = {"type": "string", "enum": ["prior_open", "fix_regression"]}
         finding_props["caused_by"] = dict(non_empty)
+        finding_props["origin_id"] = dict(non_empty)
         return {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object", "additionalProperties": False,
@@ -4116,6 +4461,8 @@ def normalize_v2_verdict(candidate, checkpoint, attempt, evidence_digest, allowe
             raise DeliveryError("v2 finding kind must be prior_open or fix_regression")
         if "caused_by" in finding and (not isinstance(finding["caused_by"], str) or not finding["caused_by"].strip()):
             raise DeliveryError("v2 finding caused_by must be a non-empty string when present")
+        if "origin_id" in finding and (not isinstance(finding["origin_id"], str) or not finding["origin_id"].strip()):
+            raise DeliveryError("v2 finding origin_id must be a non-empty string when present")
     for item in candidate["missing_evidence"]:
         if not isinstance(item, dict) or set(item) != {"path", "reason"} \
                 or not isinstance(item["path"], str) or not item["path"].strip() \
@@ -4262,6 +4609,8 @@ def evaluate_deterministic_review(repository, rules):
             value = row[from_index] if from_index < len(row) else ""
             if value and value not in targets:
                 violations.append(f"deterministic_review: dangling link {rule['from']}={value} -> {rule['to']}")
+    if rules.get("documents"):
+        violations.extend(sd_document_checks.evaluate_documents(repository, rules.get("documents")))
     return violations
 
 
@@ -4294,11 +4643,16 @@ class Delivery:
             saved_orig = load_json(saved_state_file).get("contract_path")
             if isinstance(saved_orig, str) and os.path.isabs(saved_orig):
                 contract_base_dir = os.path.dirname(os.path.realpath(saved_orig))
+        _load_operator_profile_checked()
         self.contract = validate_contract(source, contract_base_dir, enforce_reviewer_floor=floor)
         self.source_repository = self.contract["repository"]
         self.state_dir = resolved_state_dir
         if same_or_inside(self.state_dir, self.source_repository):
             raise ContractError("state directory must be outside the target repository")
+        try:
+            sd_publication_boundary.ensure_outside_git_worktree(self.state_dir)
+        except ValueError as exc:
+            raise ContractError(str(exc)) from exc
         if os.path.isdir(self.state_dir) and not os.path.exists(os.path.join(self.state_dir, "state.json")):
             existing = set(os.listdir(self.state_dir)) - allowed_initial_state_names(self.contract)
             if existing:
@@ -4317,12 +4671,18 @@ class Delivery:
         self.baseline = None
         self.run_lock = None
         self.repository_lock = None
-        specs = [self.contract["controller"], self.contract["executor"]] + self.contract["reviewers"]
+        specs = [self.contract["controller"], self.contract["executor"]] + self.contract["reviewers"] \
+            + ([self.contract["architect"]] if self.contract.get("architect") else [])
         validate_home_boundaries([spec["home"] for spec in specs], self.source_repository, self.state_dir)
 
     def prepare_homes(self):
-        specs = [self.contract["controller"], self.contract["executor"]] + self.contract["reviewers"]
-        labels = ["controller", "executor"] + [f"reviewer {reviewer['id']}" for reviewer in self.contract["reviewers"]]
+        dh = default_cli_home_problems(self.contract)
+        if dh:
+            raise ContractError("\n".join(dh))
+        specs = [self.contract["controller"], self.contract["executor"]] + self.contract["reviewers"] \
+            + ([self.contract["architect"]] if self.contract.get("architect") else [])
+        labels = ["controller", "executor"] + [f"reviewer {reviewer['id']}" for reviewer in self.contract["reviewers"]] \
+            + (["architect"] if self.contract.get("architect") else [])
         if offline_fake_enabled():
             for spec in specs:
                 os.makedirs(spec["home"], mode=0o700, exist_ok=True)
@@ -4333,18 +4693,19 @@ class Delivery:
             if not os.path.isdir(home) or os.path.islink(home):
                 raise ContractError(f"isolated CLI home is missing or is a symlink: {home}")
             mode = os.stat(home, follow_symlinks=False).st_mode & 0o777
-            if mode & 0o077:
-                raise ContractError(f"isolated CLI home must be owner-only: {home}")
+            if mode != 0o700:
+                raise ContractError(f"isolated CLI home must have mode 0700: {home}")
+            if not offline_fake_enabled() and not os.listdir(home):
+                raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
+        for spec, label in zip(specs, labels):
             if role_cli(spec, label) == "kimi":
-                config = os.path.join(home, "config.toml")
+                config = os.path.join(spec["home"], "config.toml")
                 if os.path.isfile(config) and not os.path.islink(config):
                     with open(config, encoding="utf-8") as stream:
                         text = stream.read()
                     cleaned = strip_kimi_hooks(text)
                     if cleaned != text:
                         write_kimi_config_atomic(config, cleaned)
-            if not offline_fake_enabled() and not os.listdir(home):
-                raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
         if not offline_fake_enabled():
             for spec, label in zip(specs, labels):
                 if role_cli(spec, label) == "kimi" and spec.get("service_type") is not None:
@@ -4359,7 +4720,7 @@ class Delivery:
         legacy = {"verdict_format": 1, "review_policy": "every_stage",
                   "executor_check_policy": contract.get("executor_check_policy", "launcher_only"),
                   "controller_review_policy": "llm_evaluate"}
-        return legacy[name]
+        return legacy.get(name, False)
 
     def role_contract(self, kind):
         keys = ("schema_version", "task", "definition_of_done", "allowed_writes",
@@ -4559,6 +4920,31 @@ class Delivery:
             gaps = evidence.get("evidence_gaps", [])
             lines.extend(["- None declared."] if not gaps else [f"- {gap}" for gap in gaps])
             lines.append("")
+        tcounts = state.get("test_line_counts") or {}
+        lines.extend(["## Added product and test lines", ""])
+        if tcounts:
+            for rel in sorted(tcounts):
+                c = tcounts[rel]
+                lines.append(f"- `{rel}`: added product lines={c.get('product_lines', 0)}, "
+                             f"added test lines={c.get('test_lines', 0)}")
+        else:
+            lines.append("- Not measured yet.")
+        lines.append("")
+        late_findings = state.get("late_findings") or []
+        lines.extend(["## Late findings (non-blocking after delta lock; owner decision needed)", ""])
+        if not late_findings:
+            lines.append("- None.")
+        else:
+            for item in late_findings:
+                if isinstance(item, dict):
+                    lines.append(f"- `{item.get('id')}` [{item.get('severity')}] "
+                                 f"({item.get('reviewer')}, checkpoint {item.get('checkpoint')}, "
+                                 f"attempt {item.get('attempt')}) `{item.get('file')}`: "
+                                 f"expected {item.get('expected')} / actual {item.get('actual')}; "
+                                 f"fix: {item.get('minimal_fix')}")
+                else:
+                    lines.append(f"- {item}")
+        lines.append("")
         for checkpoint in state["checkpoints"]:
             lines.append(f"## Checkpoint {checkpoint['number']}: {checkpoint['name']}")
             lines.append("")
@@ -4566,11 +4952,17 @@ class Delivery:
                 lines.append(f"- Attempt {attempt['number']}: **{attempt['decision']}**; evidence: `{attempt['evidence']}`")
                 if attempt.get("correction"):
                     lines.append(f"  Correction: {attempt['correction']}")
+                carried_ids = [r["id"] for r in (attempt.get("review_summary") or [])
+                               if isinstance(r, dict) and r.get("carried")]
+                if carried_ids:
+                    lines.append(f"  Carried passes (from earlier round, not fresh reviews): {', '.join(carried_ids)}")
             lines.append("")
         secure_write(os.path.join(self.state_dir, "report.md"), "\n".join(lines))
 
     def save(self):
         self.state["updated_at"] = utcnow()
+        if self.policy("active_wall_clock") and self.state.get("active_clock_resumed_at") is not None:
+            self.state["active_clock_last_seen"] = time.time()
         atomic_json(self.state_path, self.state)
         self.report()
 
@@ -4676,7 +5068,12 @@ class Delivery:
                                   if self.state["controller_session_id"] else [])
             legacy_policies = {"verdict_format": 1, "review_policy": "every_stage",
                                "executor_check_policy": self.contract.get("executor_check_policy", "launcher_only"),
-                               "controller_review_policy": "llm_evaluate"}
+                               "controller_review_policy": "llm_evaluate",
+                               "external_guard_v2": False, "active_wall_clock": False,
+                               "matrix_binding": False, "phase0_flow": "single_discovery",
+                               "matrix_gate": False, "spec_gap_stop": False,
+                               "delta_lock": False, "review_convergence": False,
+                               "correction_cap": False, "reviewers_by_size": False}
             if not isinstance(self.state.get("policies"), dict):
                 self.state["policies"] = {}
             backfilled = False
@@ -4687,7 +5084,10 @@ class Delivery:
             for state_key, default_value in (("spec_sources", []), ("spec_source_records", []), ("lessons_snapshot", []),
                                              ("contract_matrix", []),
                                              ("stack_tag", detect_stack_tag(self.source_repository)),
-                                             ("reviewer_specs", reviewer_identity_specs(self.contract["reviewers"]))):
+                                             ("reviewer_specs", reviewer_identity_specs(self.contract["reviewers"])),
+                                             ("operator_profile", {
+                                                 "path": sd_operator_profile.profile_summary_info()["path"],
+                                                 "digest": "legacy-not-frozen"})):
                 if state_key not in self.state:
                     self.state[state_key] = copy.deepcopy(default_value)
                     backfilled = True
@@ -4695,8 +5095,21 @@ class Delivery:
                 self.save()
             for intent in self.state.get("intents", []):
                 record_usage_profile(self.state["run_id"], intent)
-            deadline = datetime.datetime.fromisoformat(saved["wall_deadline_at"]).timestamp()
-            WALL_DEADLINE = time.monotonic() + max(0, deadline - time.time())
+            if self.policy("active_wall_clock"):
+                self.state.setdefault("active_elapsed_seconds", 0.0)
+                opened = self.state.get("active_clock_resumed_at")
+                if opened is not None:
+                    last_seen = float(self.state.get("active_clock_last_seen") or opened)
+                    delta = max(0.0, last_seen - float(opened)) + min(30.0, max(0.0, time.time() - last_seen))
+                    self.state["active_elapsed_seconds"] = float(self.state.get("active_elapsed_seconds") or 0.0) + delta
+                    self.state["active_clock_resumed_at"] = None
+                    backfilled = True
+                if backfilled:
+                    self.save()
+                WALL_DEADLINE = time.monotonic() + max(0.0, self._active_wall_remaining_raw())
+            else:
+                deadline = datetime.datetime.fromisoformat(saved["wall_deadline_at"]).timestamp()
+                WALL_DEADLINE = time.monotonic() + max(0, deadline - time.time())
             self.prepare_homes()
             if self.state["phase"] == "initializing":
                 self.finish_initialization()
@@ -4716,13 +5129,24 @@ class Delivery:
         self.prepare_homes()
         spec_sources = load_spec_sources(self.contract.get("spec_paths") or [],
                                          os.path.dirname(self.contract_path))
+        is_ws = bool(self.contract.get("workspace_root"))
         policies = {"verdict_format": self.contract.get("verdict_format", 2),
                     "review_policy": self.contract.get("review_policy", "final_only"),
                     "executor_check_policy": self.contract.get("executor_check_policy", "executor_must_test"),
-                    "controller_review_policy": self.contract.get("controller_review_policy", "aggregate")}
+                    "controller_review_policy": self.contract.get("controller_review_policy", "aggregate"),
+                    "external_guard_v2": True, "active_wall_clock": True,
+                    "matrix_binding": True,
+                    "phase0_flow": "pipeline" if is_ws else "single_discovery",
+                    "matrix_gate": (not is_ws) and self.contract.get("task_size", "M") in ("M", "L"),
+                    "spec_gap_stop": True, "delta_lock": True,
+                    "review_convergence": True, "correction_cap": True,
+                    "reviewers_by_size": True}
+        profile_info = _load_operator_profile_checked()
         created = datetime.datetime.now(datetime.timezone.utc)
         self.state = {
             "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
+            "operator_profile": {"path": profile_info["path"], "digest": profile_info["digest"]},
+            "executor_model": self.contract["executor"]["model"],
             "build_identity": build_identity(),
             "run_id": created.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:12],
             "created_at": created.isoformat(),
@@ -4745,12 +5169,52 @@ class Delivery:
             "stack_tag": (self.contract.get("tags") or [detect_stack_tag(self.source_repository)])[0],
             "task_size": self.contract.get("task_size", "M"),
             "reviewer_specs": reviewer_identity_specs(self.contract["reviewers"]),
+            "active_elapsed_seconds": 0.0,
+            "active_clock_resumed_at": time.time() if policies["active_wall_clock"] else None,
         }
         self.save()
         atomic_write(os.path.join(self.state_dir, "contract.json"), self.contract_bytes.decode("utf-8"))
         self.finish_initialization()
 
+    def _active_wall_used(self):
+        state = self.state or {}
+        used = float(state.get("active_elapsed_seconds") or 0.0)
+        started = state.get("active_clock_resumed_at")
+        if started is not None:
+            used += max(0.0, time.time() - float(started))
+        return used
+
+    def _active_wall_remaining_raw(self):
+        budget = (self.contract.get("budgets") or {}).get("wall_seconds", 14400)
+        return budget - self._active_wall_used()
+
+    def _start_active_clock(self):
+        if self.state is not None and self.policy("active_wall_clock"):
+            global WALL_DEADLINE
+            if self.state.get("active_clock_resumed_at") is None:
+                now = time.time()
+                self.state["active_clock_resumed_at"] = now
+                self.state["active_clock_last_seen"] = now
+            WALL_DEADLINE = time.monotonic() + max(0.0, self._active_wall_remaining_raw())
+
+    def _pause_active_clock(self):
+        if self.state is not None and self.policy("active_wall_clock"):
+            started = self.state.get("active_clock_resumed_at")
+            if started is not None:
+                self.state["active_elapsed_seconds"] = float(
+                    self.state.get("active_elapsed_seconds") or 0.0) + max(0.0, time.time() - float(started))
+                self.state["active_clock_resumed_at"] = None
+
     def remaining_seconds(self):
+        if self.policy("active_wall_clock"):
+            remaining = self._active_wall_remaining_raw()
+            if WALL_DEADLINE is not None:
+                remaining = min(remaining, WALL_DEADLINE - time.monotonic())
+            if remaining <= 0:
+                used = self._active_wall_used()
+                raise BudgetExhausted("wall-clock budget exhausted", "wall_seconds",
+                                      str(round(used, 3)), str(round(used + 1, 3)))
+            return max(0.001, remaining)
         deadline = datetime.datetime.fromisoformat(self.state["wall_deadline_at"]).timestamp()
         remaining = deadline - time.time()
         if WALL_DEADLINE is not None:
@@ -4762,10 +5226,11 @@ class Delivery:
     def check_budget(self, kind):
         budgets = self.contract["budgets"]
         self.remaining_seconds()
-        key = kind + "_turns" if kind in ("controller", "executor", "discovery") else "reviewer_calls"
+        key = kind + "_turns" if kind in ("controller", "executor", "discovery", "architect") else "reviewer_calls"
+        cap = budgets.get("architect_turns", 20) if key == "architect_turns" else budgets[key]
         used = self.state.setdefault(key, 0)
-        if used >= budgets[key]:
-            raise BudgetExhausted(f"budget exhausted: {key} ({used}/{budgets[key]})", key, str(used), str(used + 1))
+        if used >= cap:
+            raise BudgetExhausted(f"budget exhausted: {key} ({used}/{cap})", key, str(used), str(used + 1))
 
     def intent_for(self, directory):
         relative = relative_path(directory, self.state_dir) if os.path.isabs(directory) else directory
@@ -4837,7 +5302,11 @@ class Delivery:
                 continue
             reserved = intent.get("reserved", {})
             actual = intent.get("actual", {})
-            if intent["status"] in ("intended", "started", "reconciliation_required"):
+            kept_unknown_reservation = (
+                intent["status"] == "reconciled"
+                and (intent.get("reconciliation") or {}).get("decision") == "allow_retry"
+                and actual.get("availability") == "unknown")
+            if intent["status"] in ("intended", "started", "reconciliation_required") or kept_unknown_reservation:
                 value = reserved.get("estimated_tokens" if key != "cost_usd" else "estimated_cost_usd")
             else:
                 value = actual.get(key)
@@ -4898,13 +5367,110 @@ class Delivery:
             raise DeliveryError(f"equivalent external action is unresolved in {conflict['state_dir']} "
                                 f"at intent {conflict['intent_id']}; reconcile it before a new run")
 
+    def effective_checks(self):
+        return copy.deepcopy((self.contract.get("definition_of_done") or {}).get("checks") or [])
+
+    def compute_test_line_counts(self):
+        counts = {}
+        is_ws = isinstance(self, WorkspaceDelivery)
+        if is_ws:
+            repos = [(r["repo"], os.path.realpath(os.path.join(self.workspace_root, r["repo"])),
+                      self._review_base_snapshot(r["repo"]))
+                     for r in (self.state.get("scope") or {}).get("repos") or []]
+        else:
+            rel_key = os.path.basename(os.path.realpath(self.repository)) or "repository"
+            repos = [(rel_key, self.repository, self.baseline or {})]
+        for rel_key, repo_abs, base_snap in repos:
+            cur_snap = self._repo_snapshot(rel_key) if is_ws else self.snapshot_for(repo_abs)
+            prod_lines = 0
+            test_lines = 0
+            for path in changed_paths(base_snap, cur_snap):
+                rec = cur_snap.get(path) or {}
+                if rec.get("type") != "file" or is_fixture_path(path) or is_generated_file_path(path):
+                    continue
+                full = os.path.join(repo_abs, path)
+                try:
+                    with open(full, "rb") as fh:
+                        cur_bytes = fh.read()
+                except OSError:
+                    continue
+                if b"DO NOT EDIT" in cur_bytes[:2048]:
+                    continue
+                base_bytes = b""
+                if path in base_snap:
+                    try:
+                        if is_ws:
+                            base_bytes = self._review_base_bytes_for(rel_key, path) or b""
+                        else:
+                            proc = local_process(["git", "-C", repo_abs, "show", f"HEAD:{path}"], check=False)
+                            base_bytes = proc.stdout if proc.returncode == 0 else b""
+                    except (OSError, DeliveryError):
+                        base_bytes = b""
+                n = _added_text_lines(base_bytes, cur_bytes)
+                if is_test_file_path(path):
+                    test_lines += n
+                else:
+                    prod_lines += n
+            counts[rel_key] = {"product_lines": prod_lines, "test_lines": test_lines}
+        return counts
+
+    def _maybe_start_test_ratio_prompt(self, checkpoint):
+        if self.state.get("test_ratio_prompt_done"):
+            return "skip"
+        counts = self.compute_test_line_counts()
+        self.state["test_line_counts"] = counts
+        triggered = sorted(rel for rel, c in counts.items()
+                           if c["test_lines"] > 150 and c["test_lines"] > 1.5 * c["product_lines"])
+        self.state["test_ratio_prompt_done"] = True
+        if not triggered:
+            self.save()
+            return "skip"
+        lines = [
+            "TEST CONSOLIDATION REQUEST (this is NOT a rejection and NOT a correction round; your session continues).",
+            "The launcher counted added lines (excluding generated files and data fixtures): added test lines exceed "
+            "both 150 and 1.5x added product lines in these repositories:",
+        ]
+        for rel in triggered:
+            c = counts[rel]
+            lines.append(f"- {rel}: added product lines={c['product_lines']}, added test lines={c['test_lines']}")
+        lines.append("Either merge/remove redundant tests in this same session (keep every matrix row covered via "
+                     "shared parameterized tests with confirmed examples as cases) OR reply naming the one distinct "
+                     "rule/boundary/reproduced defect that each large test protects. Do not change product behavior "
+                     "or delete tests that cover an uncovered matrix row.")
+        prev_active = self.state.get("active_attempt") or {}
+        prev_num = prev_active.get("number")
+        attempts = checkpoint.setdefault("attempts", [])
+        if prev_num and (not attempts or attempts[-1].get("number") != prev_num):
+            attempts.append({"number": prev_num, "decision": "accepted",
+                             "evidence": prev_active.get("evidence") or self.state.get("current_evidence"),
+                             "evidence_sha256": prev_active.get("evidence_sha256"),
+                             "tree_sha256": prev_active.get("evidence_tree_sha256"),
+                             "decision_source": "test_ratio_pre_prompt", "review_summary": []})
+        self.state["pending_correction"] = "\n".join(lines)
+        self.state["pending_findings_structured"] = []
+        self.state.pop("last_rejected_tree_sha256", None)
+        self.state.pop("pending_dispute_context", None)
+        self.state["active_attempt"] = None
+        self.state["status"] = "running"
+        self.state["phase"] = "executor"
+        if isinstance(self, WorkspaceDelivery):
+            self.state["pending_completion"] = False
+            self.state["correction_repos"] = sorted(triggered)
+            checkpoint["run_mode"] = "targeted"
+            clean_map = self.state.get("repo_clean_executor_tree") or {}
+            for rel in self.state["correction_repos"]:
+                clean_map.pop(rel, None)
+        self.event("test_ratio_prompt_started", repos=triggered)
+        self.save()
+        return "started"
+
     def admit_call(self, kind, name, directory, argv, binding, external=True, protocol_retry=False):
         self.sync_intents()
         unresolved = [item for item in self.state["intents"] if item.get("paid")
                       and item["status"] in ("intended", "started", "reconciliation_required")]
         self.remaining_seconds()
         spec = None
-        if kind in ("controller", "executor", "discovery"):
+        if kind in ("controller", "executor", "discovery", "architect"):
             self.check_budget(kind)
         elif kind == "reviewer":
             reviewer = next(item for item in self.contract["reviewers"] if item["id"] == name)
@@ -4920,14 +5486,14 @@ class Delivery:
             if self.state["check_invocations"] >= self.contract["budgets"]["check_invocations"]:
                 raise BudgetExhausted("budget exhausted: check_invocations", "check_invocations",
                                       str(self.state["check_invocations"]), str(self.state["check_invocations"] + 1))
-            check = next(item for item in self.contract["definition_of_done"]["checks"] if item["id"] == name)
+            check = next(item for item in self.effective_checks() if item["id"] == name)
             if self.state["check_usage"].get(name, 0) >= check.get("max_calls", 1000):
                 raise BudgetExhausted(f"check budget exhausted: {name}", "check_invocations",
                                       str(self.state["check_usage"][name]), str(self.state["check_usage"][name] + 1))
             spec = check
-        if kind not in ("controller", "executor", "discovery", "reviewer", "check"):
+        if kind not in ("controller", "executor", "discovery", "architect", "reviewer", "check"):
             raise DeliveryError(f"unsupported durable intent kind: {kind}")
-        if kind in ("controller", "executor", "discovery"):
+        if kind in ("controller", "executor", "discovery", "architect"):
             spec = self.contract[kind]
         elif kind == "reviewer":
             spec = next(item for item in self.contract["reviewers"] if item["id"] == name)
@@ -4935,7 +5501,8 @@ class Delivery:
         if paid:
             unknown_usage = next((item for item in self.state["intents"] if item.get("paid")
                                   and item["status"] not in ("intended", "started", "reconciliation_required")
-                                  and item.get("actual", {}).get("availability") == "unknown"), None)
+                                  and item.get("actual", {}).get("availability") == "unknown"
+                                  and (item.get("reconciliation") or {}).get("decision") != "allow_retry"), None)
             has_token_caps = any(key in self.contract["budgets"] for key in
                                  ("max_total_tokens", "max_input_tokens", "max_output_tokens", "max_cost_usd"))
             if unknown_usage is not None and (has_token_caps or unknown_usage.get("kind") == "check"):
@@ -4949,6 +5516,12 @@ class Delivery:
                 and item["binding"].get("lane") is not None
                 and item["binding"].get("checkpoint") == binding.get("checkpoint")
                 and item["binding"].get("attempt") == binding.get("attempt"))]
+        if kind == "discovery" and isinstance(binding, dict) and binding.get("lane") is not None \
+                and binding.get("wave") is not None:
+            effective_unresolved = [item for item in effective_unresolved if not (
+                item.get("kind") == "discovery" and isinstance(item.get("binding"), dict)
+                and item["binding"].get("lane") is not None
+                and item["binding"].get("wave") == binding.get("wave"))]
         if effective_unresolved and external:
             raise DeliveryError(f"owner reconciliation is required for unresolved external intent "
                                 f"{effective_unresolved[0]['intent_id']}; no new external call will be made")
@@ -4986,7 +5559,7 @@ class Delivery:
             intent["protocol_retry"] = True
         self.state["next_intent_id"] += 1
         self.state["intents"].append(intent)
-        if kind in ("controller", "executor", "discovery"):
+        if kind in ("controller", "executor", "discovery", "architect"):
             self.state[kind + "_turns"] = self.state.get(kind + "_turns", 0) + 1
         elif kind == "reviewer":
             self.state["reviewer_calls"] += 1
@@ -5551,6 +6124,107 @@ class Delivery:
         self.remaining_seconds()
         self.event("accepted_changes_applied", checkpoint=self.state["current_checkpoint"])
 
+    def architect_turn(self, prompt):
+        spec = self.contract.get("architect")
+        if not isinstance(spec, dict):
+            raise ContractError("architect role spec is required in contract.architect")
+        if role_cli(spec, "architect") != "kimi":
+            raise ContractError("architect role must use the kimi adapter")
+        number = self.state.get("architect_turns", 0) + 1
+        directory = os.path.join(self.state_dir, "architect", f"turn-{number:04d}")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        prompt_path = os.path.join(directory, "prompt.txt")
+        secure_write(prompt_path, prompt)
+        ensure_kimi_thinking_effort(spec["home"], spec["effort"])
+        command = list(spec["command"])
+        resumed = bool(self.state.get("architect_session_id"))
+        if resumed:
+            command += ["-S", self.state["architect_session_id"]]
+        else:
+            profile_path = os.path.join(self.state_dir, "architect-agent.md")
+            secure_write(profile_path, "---\nname: supervised-delivery-architect\n"
+                         "description: Read-only architect reviewer\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                         "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
+                         "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
+            command += ["--agent-file", profile_path]
+        command += ["-p", prompt_argument(prompt, prompt_path, "architect"),
+                    "--output-format", "stream-json", "--add-dir", self.state_dir,
+                    "--model", spec.get("model_alias") or spec["model"]]
+        binding = {"architect_turn": number, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+        intent = self.admit_call("architect", "", directory, command, binding)
+        self.state["status"] = "running"
+        self.save()
+        before = self.snapshot_for(self.repository)
+
+        def mark_started():
+            intent["status"] = "started"
+            self.save()
+
+        result = run_process(command, self.repository, os.path.join(directory, "stdout.json"),
+                             os.path.join(directory, "stderr.log"),
+                             min(spec.get("timeout_seconds", 1800), self.remaining_seconds()),
+                             lock_fd=self.repository_lock.stream.fileno(), on_start=mark_started,
+                             start_marker=os.path.join(directory, "started"), home=spec["home"])
+        result.update({"argv": command, "cwd": self.repository,
+                       "stdout": relative_path(directory, self.state_dir) + "/stdout.json",
+                       "stderr": relative_path(directory, self.state_dir) + "/stderr.log"})
+        result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.json"))
+        result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+        self.begin_read_only("architect", before)
+        try:
+            if result["exit_code"] != 0 or result.get("timed_out"):
+                atomic_json(os.path.join(directory, "process.json"), result)
+                self.complete_intent(intent, result, save=False)
+                self.save()
+                raise DeliveryError(f"architect CLI failed with exit {result['exit_code']} (dir={directory})")
+            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
+                stdout_bytes = stream.read()
+            session_id, raw_text = parse_kimi_stream(stdout_bytes, expect_json=False)
+            identity, usage = verify_kimi_session(session_id, spec)
+            if identity.get("status") != "verified":
+                raise DeliveryError("architect session identity not verified")
+            result["usage"] = usage
+            result["architect_session_id"] = session_id
+            result["architect_identity"] = identity
+            result["delegation_metrics"] = {"model_calls": 1, "tool_calls": 0,
+                                             "duration_seconds": result.get("duration_seconds"),
+                                             "reconciliation": "unavailable"}
+            atomic_json(os.path.join(directory, "process.json"), result)
+            self.complete_intent(intent, result, save=False)
+            self.state["architect_session_id"] = session_id
+            self.save()
+            self.guard_unchanged(before, "architect")
+        finally:
+            self.end_read_only()
+        try:
+            candidate = parse_json_document(raw_text, "architect response")
+        except DeliveryError as exc:
+            return None, f"architect response is not valid JSON: {exc}"
+        if not isinstance(candidate, dict):
+            return None, "architect response must be a JSON object"
+        return candidate, None
+
+    def _single_repo_matrix_review_prompt(self, matrix_rows):
+        spec_sources = self.state.get("spec_sources") or []
+        spec_block = "\n\n".join(f"--- VERBATIM SPEC {s['path']} sha256={s['sha256']} ---\n{s['content']}\n--- END ---"
+                                 for s in spec_sources) or "No external spec sources configured; task is the spec."
+        checks = [{"id": c["id"], "command": c["command"]}
+                  for c in self.effective_checks()]
+        feedback = self.state.get("matrix_gate_feedback")
+        return (
+            "ARCHITECT MATRIX REVIEW (single-repository delivery; review controller's matrix before code).\n"
+            "Return ONE JSON object with decision ('approve' or 'reject'), findings (array of objects with "
+            "id, severity, repo, spec_ref, problem, evidence, required_change — all non-empty strings) and "
+            "notes (array of strings). Only wrong or missing rows or checks, or hidden spec gaps may block; "
+            "taste and alternative designs go to notes. Read the real repository read-only to verify.\n\n"
+            f"TASK (verbatim):\n{self.contract['task']}\n\n"
+            f"WORKING DIRECTORY:\n{self.repository}\n\n"
+            f"{spec_block}\n\n"
+            f"DECLARED CHECKS:\n{prompt_json_text(checks)}\n\n"
+            f"CONTRACT MATRIX UNDER REVIEW:\n{prompt_json_text(matrix_rows)}\n\n"
+            f"PREVIOUS ARCHITECT FINDINGS (if re-review):\n{prompt_json_text(feedback or [])}"
+        )
+
     def template(self, name):
         base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
         v2_path = os.path.join(base, "v2", name)
@@ -5565,7 +6239,7 @@ class Delivery:
         if not isinstance(action, str) or action not in expected:
             raise DeliveryError(f"controller action {action!r} is invalid for phase {phase}")
         if action == "execute":
-            check_ids = {check["id"] for check in self.contract["definition_of_done"]["checks"]}
+            check_ids = {check["id"] for check in self.effective_checks()}
             artifacts = set(self.contract["definition_of_done"].get("artifacts", []))
 
             def validate_manifest(supplied):
@@ -5871,6 +6545,8 @@ class Delivery:
             merged_ids = list(dict.fromkeys(
                 list(self.state.get("lessons_injected", [])) + [item["id"] for item in lessons]))
             self.state["lessons_injected"] = merged_ids
+        if self.state.get("matrix_gate_feedback"):
+            details["matrix_gate_feedback"] = copy.deepcopy(self.state["matrix_gate_feedback"])
         if evidence is not None:
             details["evidence"] = {"path": self.state["current_evidence"], "sha256": evidence_sha256}
         if fresh_acceptance:
@@ -6053,12 +6729,22 @@ class Delivery:
             raise DeliveryError("saved controller identity or usage changed after its decision")
         return session_id, response
 
-    def controller_decision(self, phase, evidence=None, evidence_sha256=None):
+    def _single_matrix_gate_stop(self, source, message):
+        self.state["status"] = "awaiting_owner"
+        self.state["phase"] = "awaiting_owner"
+        self.state["pending_owner_action"] = {
+            "kind": "matrix_gate_blocked", "source": source, "message": str(message),
+            "command": f"run --state-dir {self.state_dir}"}
+        self.event("matrix_gate_blocked", source=source)
+        self.save()
+
+    def controller_decision(self, phase, evidence=None, evidence_sha256=None, force_new=False):
         binding = self.controller_binding(phase, evidence_sha256)
-        pending = self.state.get("pending_controller_decision")
+        pending = None if force_new else self.state.get("pending_controller_decision")
         if pending is None:
-            intent = next((item for item in reversed(self.state.setdefault("controller_intents", []))
-                           if item.get("binding") == binding and not self.retry_allowed(item["directory"])), None)
+            intent = None if force_new else next(
+                (item for item in reversed(self.state.setdefault("controller_intents", []))
+                 if item.get("binding") == binding and not self.retry_allowed(item["directory"])), None)
             if intent is not None:
                 directory = os.path.join(self.state_dir, intent["directory"])
                 request_path = os.path.join(directory, "request.json")
@@ -6243,6 +6929,12 @@ class Delivery:
             "executor_context": self.executor_context_text(checkpoint=checkpoint),
             "required_changes": prompt_json_text(manifest or []), "stage_name": checkpoint["name"],
             "role_label": "isolated workspace executor"})
+        if self.state.get("pending_findings_structured"):
+            prompt += ("\n\nSTRUCTURED REJECTED FINDINGS (JSON; fix each ID, scenario, expected vs actual at its "
+                       "location, and check sibling paths):\n"
+                       + prompt_json_text(self.state["pending_findings_structured"]))
+        prompt += self._executor_spec_gap_prompt_block()
+        prompt += self._document_executor_section_text()
         prompt = redact_text(prompt)
         prompt_path = os.path.join(directory, "prompt.txt")
         secure_write(prompt_path, prompt)
@@ -6329,6 +7021,47 @@ class Delivery:
         atomic_json(os.path.join(directory, "process.json"), result)
         self.complete_executor_turn(checkpoint, directory, result)
 
+    def _record_malformed_spec_gaps(self, malformed):
+        if not malformed:
+            return
+        bucket = self.state.setdefault("malformed_spec_gap_markers", [])
+        for item in malformed:
+            entry = dict(item)
+            entry["at"] = utcnow()
+            bucket.append(entry)
+        self.event("spec_gap_marker_malformed", count=len(malformed))
+
+    def _note_repeat_spec_gaps(self, already):
+        if not already:
+            return
+        notes = self.state.setdefault("spec_gap_repeat_notes", [])
+        for item in already:
+            if not any(n.get("question") == item["question"] for n in notes):
+                notes.append({"question": item["question"], "answer": item["answer"]})
+        lines = ["SPEC_GAP already answered by the owner (do not ask again; apply this answer):"]
+        lines.extend(f"- {item['question']} -> {item['answer']}" for item in already)
+        block = "\n".join(lines)
+        prior = self.state.get("pending_correction")
+        self.state["pending_correction"] = block + (f"\n\n{prior}" if prior else "")
+
+    def _repeat_gap_notes_text(self):
+        notes = self.state.get("spec_gap_repeat_notes") or []
+        if not notes or not self.policy("spec_gap_stop"):
+            return ""
+        lines = ["SPEC_GAP already answered by the owner:"]
+        lines.extend(f"- {n['question']} -> {n['answer']}" for n in notes)
+        return "\n".join(lines)
+
+    def _executor_spec_gap_prompt_block(self):
+        if not self.policy("spec_gap_stop"):
+            return ""
+        answers = self.state.get("spec_gap_answers") or []
+        if not answers:
+            return ""
+        compact = [{"question": a.get("question"), "answer": a.get("answer")} for a in answers[-20:]]
+        return ("\n\nOWNER ANSWERS TO SPEC GAPS (binding assumptions; do not stop on these questions again):\n"
+                + prompt_json_text(compact))
+
     def complete_executor_turn(self, checkpoint, directory, result):
         expected_stdout = relative_path(directory, self.state_dir) + "/stdout.json"
         expected_stderr = relative_path(directory, self.state_dir) + "/stderr.log"
@@ -6364,6 +7097,33 @@ class Delivery:
         intent = self.intent_for(directory)
         if intent is not None:
             self.complete_intent(intent, result, save=False)
+        response_text = (result.get("executor_response") or {}).get("result") or ""
+        if self.policy("spec_gap_stop") and response_text:
+            parsed_gap = sd_spec_gaps.parse_spec_gap_markers(response_text)
+            if parsed_gap["malformed"]:
+                self._record_malformed_spec_gaps(parsed_gap["malformed"])
+            if parsed_gap["gaps"]:
+                unanswered, already = sd_spec_gaps.split_answered_gaps(
+                    parsed_gap["gaps"], self.state.get("spec_gap_answers"))
+                if already:
+                    self._note_repeat_spec_gaps(already)
+                if unanswered:
+                    self.state["pending_spec_gaps"] = copy.deepcopy(unanswered)
+                    self.state["pending_gap_resume"] = {
+                        "prior_phase": "executor",
+                        "instruction": self.state.get("pending_instruction")}
+                    self.state["active_attempt"] = None
+                    self.state["pending_owner_action"] = {
+                        "kind": "spec_gap", "gaps": unanswered,
+                        "malformed_spec_gaps": copy.deepcopy(self.state.get("malformed_spec_gap_markers") or []),
+                        "command": f"answer-spec-gap --state-dir {self.state_dir} --file <answers.json>"}
+                    self.state["phase"] = "awaiting_owner"
+                    self.state["status"] = "awaiting_owner"
+                    self.event("spec_gap_stop", count=len(unanswered))
+                    self.save()
+                    return
+        if self._dispute_and_unchanged_check(self.repository, response_text, bool(failure), active):
+            return
         self.state["phase"] = "checks"
         self.save()
         self.event("executor_turn", checkpoint=checkpoint["number"], attempt=active["number"],
@@ -6717,7 +7477,7 @@ class Delivery:
         self.guard_git()
         active = self.state["active_attempt"]
         attempt_dir = os.path.join(self.state_dir, active["directory"])
-        external_ids = {check["id"] for check in self.contract["definition_of_done"]["checks"]
+        external_ids = {check["id"] for check in self.effective_checks()
                         if check.get("external_call", True)}
         history = self.state.setdefault("check_history", [])
         for saved in history:
@@ -6775,7 +7535,7 @@ class Delivery:
                 self.event("check_evidence_invalidated", checkpoint=checkpoint["number"])
                 self.save()
         completed = {result["id"] for result in active["checks"]}
-        selected = {check["id"]: check for check in self.contract["definition_of_done"]["checks"]}
+        selected = {check["id"]: check for check in self.effective_checks()}
         for check_id in checkpoint["checks"]:
             if check_id in completed:
                 continue
@@ -6881,6 +7641,63 @@ class Delivery:
         correction = self.build_deterministic_correction(active, evidence)
         self.record_product_rejection(checkpoint, active["evidence_sha256"], correction, "deterministic_checks")
 
+    def _process_trace_forbidden_values(self):
+        values = {self.state.get("run_id"), self.state_dir,
+                  os.path.realpath(self.state_dir), sd_publication_boundary.SKILL_NAME_MARKER}
+        return sorted(v for v in values if isinstance(v, str) and v)
+
+    def _process_trace_violations(self):
+        line_items = []
+        try:
+            if getattr(self, "workspace_root", None):
+                rb_baseline = self._review_base_combined_snapshot()
+                current = self.snapshot_for()
+                scope_paths = sorted((r["repo"] for r in ((self.state.get("scope") or {}).get("repos") or [])),
+                                     key=len, reverse=True)
+                for path in changed_paths(rb_baseline, current):
+                    abs_path = os.path.join(self.workspace_root, path)
+                    if not os.path.isfile(abs_path) or os.path.islink(abs_path):
+                        continue
+                    matched_repo = next((rp for rp in scope_paths if path.startswith(rp + "/")), None)
+                    if matched_repo:
+                        repo_rel, inner_rel = matched_repo, path[len(matched_repo) + 1:]
+                    else:
+                        repo_rel, inner_rel = path.split("/", 1) if "/" in path else ("", path)
+                    base_bytes = self._review_base_bytes_for(repo_rel, inner_rel)
+                    with open(abs_path, "rb") as stream:
+                        raw = stream.read(2 * 1024 * 1024 + 1)
+                    if len(raw) > 2 * 1024 * 1024:
+                        continue
+                    before_text = sd_publication_boundary.decode_text_bytes(base_bytes or b"")
+                    after_text = sd_publication_boundary.decode_text_bytes(raw)
+                    if after_text is None:
+                        continue
+                    for line in sd_publication_boundary.added_lines(before_text or "", after_text):
+                        line_items.append((path, line))
+            else:
+                current = self.snapshot_for(self.repository)
+                for rel in changed_paths(self.baseline or {}, current):
+                    abs_path = os.path.join(self.repository, rel)
+                    if not os.path.isfile(abs_path) or os.path.islink(abs_path):
+                        continue
+                    with open(abs_path, "rb") as stream:
+                        raw = stream.read(2 * 1024 * 1024 + 1)
+                    if len(raw) > 2 * 1024 * 1024:
+                        continue
+                    after_text = sd_publication_boundary.decode_text_bytes(raw)
+                    if after_text is None:
+                        continue
+                    proc = local_process(["git", "-C", self.repository, "show", f"HEAD:{rel}"],
+                                         check=False, timeout=15)
+                    before_text = sd_publication_boundary.decode_text_bytes(
+                        proc.stdout if proc.returncode == 0 else b"")
+                    for line in sd_publication_boundary.added_lines(before_text or "", after_text):
+                        line_items.append((rel, line))
+        except OSError as exc:
+            return [f"process trace scan could not read added file content: {exc}"]
+        return sd_publication_boundary.find_process_traces(
+            self._process_trace_forbidden_values(), line_items, [])
+
     def base_ok(self, active):
         parallel_lanes = active.get("lanes") or []
         parallel_ok = not active.get("parallel") or (
@@ -6940,11 +7757,17 @@ class Delivery:
                     and item["verdict"].get("verdict") in ("pass", "reject")]
         verdict = verdicts[-1]["verdict"] if verdicts else None
         previous_bundle = previous.get("review_bundle")
-        previous_verdict = {"summary": verdict.get("summary"), "findings": copy.deepcopy(verdict.get("findings"))} \
-            if verdict else None
+        dismissed_aliases = _dismissed_finding_aliases(self.state)
+        prev_findings = []
+        for item in (verdict.get("findings") or []) if verdict else []:
+            if isinstance(item, dict) and ({item.get("id"), item.get("origin_id")} & dismissed_aliases):
+                continue
+            prev_findings.append(copy.deepcopy(item))
+        previous_verdict = {"summary": verdict.get("summary"), "findings": prev_findings} if verdict else None
 
         open_findings = []
         prev_attempt_number = previous_attempt.get("number", len(checkpoint["attempts"]))
+        seen_tracking = set()
         for entry in reviews:
             entry_verdict = entry.get("verdict") if isinstance(entry, dict) else None
             if not isinstance(entry_verdict, dict) or entry.get("verdict_error") \
@@ -6959,25 +7782,42 @@ class Delivery:
                     id_counts[finding["id"]] = id_counts.get(finding["id"], 0) + 1
             used_locals = set()
             for index, finding in enumerate(raw_findings):
+                explicit_id = ""
                 if isinstance(finding, dict):
                     base = copy.deepcopy(finding)
                     explicit_id = finding.get("id") if isinstance(finding.get("id"), str) else ""
-                    origin_id = explicit_id or None
                     local = explicit_id if explicit_id and id_counts.get(explicit_id, 0) == 1 else str(index + 1)
+                    base_local = local
+                    suffix = 2
+                    while local in used_locals:
+                        local = f"{base_local}-{suffix}"
+                        suffix += 1
+                    used_locals.add(local)
+                    if explicit_id and TRACKING_FINDING_ID_RE.match(explicit_id):
+                        tracking_id = explicit_id
+                        origin_id = finding.get("origin_id") or explicit_id
+                    else:
+                        tracking_id = f"{entry.get('id', 'reviewer')}:a{prev_attempt_number}:{local}"
+                        origin_id = finding.get("origin_id") or explicit_id or None
                 else:
                     text = str(finding)
                     base = {"severity": "P1", "spec_ref": "prior review", "file": "",
                             "scenario": "prior reviewer finding", "expected": "satisfy reviewer requirement",
                             "actual": text, "minimal_fix": text, "text": text}
                     origin_id = None
-                    local = str(index + 1)
-                base_local = local
-                suffix = 2
-                while local in used_locals:
-                    local = f"{base_local}-{suffix}"
-                    suffix += 1
-                used_locals.add(local)
-                tracking_id = f"{entry.get('id', 'reviewer')}:a{prev_attempt_number}:{local}"
+                    base_local = str(index + 1)
+                    local = base_local
+                    suffix = 2
+                    while local in used_locals:
+                        local = f"{base_local}-{suffix}"
+                        suffix += 1
+                    used_locals.add(local)
+                    tracking_id = f"{entry.get('id', 'reviewer')}:a{prev_attempt_number}:{local}"
+                if tracking_id in seen_tracking or tracking_id in dismissed_aliases \
+                        or (origin_id and origin_id in dismissed_aliases) \
+                        or (explicit_id and explicit_id in dismissed_aliases):
+                    continue
+                seen_tracking.add(tracking_id)
                 base["origin_id"] = origin_id
                 base["from_reviewer"] = entry.get("id")
                 base["tracking_id"] = tracking_id
@@ -6992,7 +7832,7 @@ class Delivery:
                   "previous_failures": copy.deepcopy(previous.get("failures", [])),
                   "full_review_required": not verdicts or not isinstance(previous_bundle, dict)
                   or previous_bundle.get("version") != 2,
-                  "open_findings": open_findings, "artifacts": {}, "delta": {}}
+                  "open_findings": open_findings, "artifacts": {}, "delta": {}, "delta_files": {}}
 
         def load_bundle_payload(meta):
             if not isinstance(meta, dict) or not meta.get("path"):
@@ -7017,16 +7857,31 @@ class Delivery:
             old = old_artifacts.get(path)
             if old is not None:
                 result["artifacts"][path] = {"sha256": old.get("sha256"), "content": old.get("content")}
-            before = (old or {}).get("content")
-            after = item.get("content")
-            if not isinstance(before, str) or not isinstance(after, str):
-                result["delta"][path] = {"status": "full", "content": after}
+        computed = sd_delta_lock.compute_repair_delta(bundle, current)
+        result["delta"] = computed["delta"]
+        result["delta_files"] = computed["delta_files"]
+        for path, item in result["delta"].items():
+            if not isinstance(item, dict) or item.get("status") != "reverted":
                 continue
-            diff = "\n".join(difflib.unified_diff(before.splitlines(), after.splitlines(), n=2, lineterm=""))
-            if diff and len(diff) < len(after) / 2:
-                result["delta"][path] = {"status": "delta", "content": diff}
-            else:
-                result["delta"][path] = {"status": "full", "content": after}
+            roots = [getattr(self, "workspace_root", None), getattr(self, "repository", None)]
+            for root in [r for i, r in enumerate(roots) if r and r not in roots[:i]]:
+                candidate = os.path.join(root, path)
+                if not os.path.isfile(candidate) or os.path.islink(candidate):
+                    continue
+                try:
+                    with open(candidate, "rb") as stream:
+                        raw = stream.read()
+                    try:
+                        item["content"] = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        item["content"] = raw.decode("utf-8", errors="replace")
+                    break
+                except OSError:
+                    continue
+        prev_tree = previous.get("tree_sha256")
+        cur_tree = evidence.get("tree_sha256") or (current.get("tree_sha256"))
+        if not result["delta"] and prev_tree and cur_tree and prev_tree != cur_tree:
+            raise DeliveryError("empty repair delta for changed tree")
         return result
 
     def artifact_refs(self, evidence, revision):
@@ -7086,6 +7941,7 @@ class Delivery:
             "review_requirements": [{"id": reviewer["id"], "requirements": reviewer["requirements"]}
                                     for reviewer in self.contract["reviewers"]],
             "tree_sha256": evidence["tree_sha256"],
+            "contract_matrix": copy.deepcopy((getattr(self, "state", None) or {}).get("contract_matrix") or []),
             "changed_files": changed,
             "required_artifacts": required_artifacts,
             "context_sources": self.review_context_sources(include_contents),
@@ -7261,6 +8117,8 @@ class Delivery:
             "diff_stat": git_output(self.repository, ["diff", "--stat", "HEAD"]),
             "diff_numstat": git_output(self.repository, ["diff", "--numstat", "HEAD"]),
         }
+        self.state["test_line_counts"] = self.compute_test_line_counts()
+        evidence["test_line_counts"] = copy.deepcopy(self.state["test_line_counts"])
         if active.get("parallel"):
             lane_evidence = []
             for lane in active.get("lanes", []):
@@ -7290,6 +8148,7 @@ class Delivery:
                 evidence["failures"].append(f"reviewer {review['id']} rejected: {review['verdict']['summary']}")
         evidence["deterministic_ok"] = self.base_ok(active) \
             and len(active["reviews"]) == len(self.contract["reviewers"]) \
+            and self._reviewers_acceptance_ok(active) \
             and all(x["exit_code"] == 0 and not x["verdict_error"] and x["verdict"]["verdict"] == "pass"
                     for x in active["reviews"])
         legacy_reviews = False
@@ -7303,7 +8162,8 @@ class Delivery:
             evidence["review_bundle"] = self.write_review_bundle(evidence, active["directory"], revision)
         evidence["repair_review"] = self.repair_review_context(checkpoint, evidence)
         evidence["artifact_refs"] = self.artifact_refs(evidence, revision)
-        violations = evaluate_deterministic_review(self.repository, self.contract["deterministic_review"])
+        violations = list(evaluate_deterministic_review(self.repository, self.contract["deterministic_review"])) \
+            + self._process_trace_violations()
         active["deterministic_review_violations"] = violations
         evidence["deterministic_review"] = {"violations": violations}
         evidence["failures"].extend(violations)
@@ -7311,11 +8171,13 @@ class Delivery:
         evidence["deterministic_ok"] = self.base_ok(active) \
             and not active.get("deterministic_review_violations") \
             and len(active["reviews"]) == len(self.contract["reviewers"]) \
+            and self._reviewers_acceptance_ok(active) \
             and all(x["exit_code"] == 0 and not x["verdict_error"] and x["verdict"]["verdict"] == "pass"
                     for x in active["reviews"])
         base_hash = hashlib.sha256(json_text(self.reviewer_evidence(evidence)).encode("utf-8")).hexdigest()
         for review in active["reviews"]:
-            if review["verdict"] is not None and review["verdict"].get("evidence_sha256") != base_hash:
+            if not review.get("carried") and review["verdict"] is not None \
+                    and review["verdict"].get("evidence_sha256") != base_hash:
                 raise DeliveryError("evidence content or log hashes changed after an independent review")
         if (evidence.get("rollout_identity") or {}).get("status") == "verified":
             self.verify_acceptance_identities(evidence)
@@ -7392,11 +8254,94 @@ class Delivery:
         return sorted(refs)
 
     def validate_reviewer_verdict(self, candidate, current_evidence, checkpoint, attempt, evidence_digest,
-                                  mode="interactive", allowed_refs=None):
+                                  mode="interactive", allowed_refs=None, reviewer_id=None):
         if int(self.policy("verdict_format")) == 2:
+            self._last_raw_verdict = copy.deepcopy(candidate) if isinstance(candidate, dict) else candidate
+            self._last_late_findings = []
+            self._last_dismissed_repeats = []
             if allowed_refs is None:
                 allowed_refs = self.observation_reference_set(current_evidence, mode)
-            return normalize_v2_verdict(candidate, checkpoint["number"], attempt, evidence_digest, allowed_refs)
+            normalized = normalize_v2_verdict(candidate, checkpoint["number"], attempt, evidence_digest, allowed_refs)
+            repair = current_evidence.get("repair_review") if isinstance(current_evidence, dict) else None
+            open_items = [item for item in ((repair or {}).get("open_findings") or [])
+                          if isinstance(item, dict) and isinstance(item.get("id"), str)]
+            open_by_id = {item["id"]: item for item in open_items}
+            open_by_origin = {}
+            for item in open_items:
+                oid = item.get("origin_id")
+                if isinstance(oid, str) and oid:
+                    open_by_origin.setdefault(oid, []).append(item["id"])
+            dismissed_aliases = _dismissed_finding_aliases(self.state)
+            repeats = []
+            kept_findings = []
+            for finding in normalized["findings"]:
+                raw_id = finding["id"]
+                orig = finding.get("origin_id")
+                match_open = open_by_id.get(raw_id)
+                if match_open is None and raw_id in open_by_origin and len(open_by_origin[raw_id]) == 1:
+                    match_open = open_by_id[open_by_origin[raw_id][0]]
+                if match_open is None and orig and orig in open_by_origin and len(open_by_origin[orig]) == 1:
+                    match_open = open_by_id[open_by_origin[orig][0]]
+                candidate_aliases = {raw_id}
+                if orig:
+                    candidate_aliases.add(orig)
+                if match_open is not None:
+                    candidate_aliases.add(match_open["id"])
+                    if match_open.get("origin_id"):
+                        candidate_aliases.add(match_open["origin_id"])
+                hit = sorted(candidate_aliases & dismissed_aliases)
+                if hit:
+                    repeats.append({"id": match_open["id"] if match_open else raw_id,
+                                    "origin_id": orig or (match_open.get("origin_id") if match_open else None),
+                                    "dismissed_ids": hit})
+                    continue
+                if match_open is not None and finding.get("kind") != "fix_regression":
+                    finding["kind"] = "prior_open"
+                    finding["id"] = match_open["id"]
+                    finding["origin_id"] = orig or match_open.get("origin_id") or raw_id
+                kept_findings.append(finding)
+            normalized["findings"] = kept_findings
+            self._last_dismissed_repeats = repeats
+            if repeats:
+                for rep in repeats:
+                    normalized["notes"].append(
+                        f"Non-blocking repeat of owner-dismissed finding {rep['id']} "
+                        "(owner decision stands; ignored by launcher).")
+                if normalized["verdict"] == "reject" and not normalized["findings"] \
+                        and not normalized["missing_evidence"]:
+                    normalized["verdict"] = "pass"
+                    if not normalized.get("observations") and allowed_refs:
+                        normalized["observations"] = [{
+                            "reference": allowed_refs[0],
+                            "detail": "Only owner-dismissed findings were repeated; they do not block."}]
+            if self.policy("delta_lock") and isinstance(current_evidence.get("repair_review"), dict):
+                try:
+                    normalized, late = sd_delta_lock.apply_delta_lock(
+                        normalized, current_evidence.get("repair_review"), allowed_refs=allowed_refs)
+                except sd_delta_lock.DeltaLockError as exc:
+                    raise DeliveryError(str(exc)) from exc
+                self._last_late_findings = late
+            used_ids = set()
+            prefix = f"{reviewer_id or 'reviewer'}:a{attempt}:"
+            for finding in normalized["findings"]:
+                fid = finding["id"]
+                if fid in open_by_id and finding.get("kind") == "prior_open":
+                    finding["origin_id"] = finding.get("origin_id") or open_by_id[fid].get("origin_id") or fid
+                    used_ids.add(fid)
+                    continue
+                if finding.get("origin_id") and TRACKING_FINDING_ID_RE.match(fid) and fid.startswith(prefix):
+                    used_ids.add(fid)
+                    continue
+                origin = finding.get("origin_id") or fid
+                candidate_id = f"{prefix}{fid}"
+                suffix = 2
+                while candidate_id in used_ids:
+                    candidate_id = f"{prefix}{fid}-{suffix}"
+                    suffix += 1
+                used_ids.add(candidate_id)
+                finding["origin_id"] = origin
+                finding["id"] = candidate_id
+            return normalized
         if type(candidate.get("checkpoint")) is not int or type(candidate.get("attempt")) is not int \
                 or candidate.get("checkpoint") != checkpoint["number"] or candidate.get("attempt") != attempt \
                 or candidate.get("evidence_sha256") != evidence_digest:
@@ -7501,7 +8446,10 @@ class Delivery:
             candidate = self.parse_reviewer_candidate_text(candidate_text, f"reviewer {reviewer_id}",
                                                           checkpoint, attempt, evidence_digest)
             candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest,
-                                                      mode, allowed_refs=allowed_refs)
+                                                      mode, allowed_refs=allowed_refs, reviewer_id=reviewer_id)
+            result["raw_verdict"] = copy.deepcopy(getattr(self, "_last_raw_verdict", None))
+            result["late_findings"] = copy.deepcopy(getattr(self, "_last_late_findings", []))
+            result["dismissed_repeats"] = copy.deepcopy(getattr(self, "_last_dismissed_repeats", []))
             stage = "identity"
             try:
                 accepted_identity, _accepted_usage = verify_kimi_session(session_id, reviewer)
@@ -7567,7 +8515,10 @@ class Delivery:
             candidate = self.parse_reviewer_candidate_text(final_text, f"reviewer {reviewer_id}",
                                                           checkpoint, attempt, evidence_digest)
             candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt, evidence_digest,
-                                                      mode, allowed_refs=allowed_refs)
+                                                      mode, allowed_refs=allowed_refs, reviewer_id=reviewer_id)
+            result["raw_verdict"] = copy.deepcopy(getattr(self, "_last_raw_verdict", None))
+            result["late_findings"] = copy.deepcopy(getattr(self, "_last_late_findings", []))
+            result["dismissed_repeats"] = copy.deepcopy(getattr(self, "_last_dismissed_repeats", []))
             stage = "identity"
             try:
                 accepted_identity = verify_pi_session(session_id, reviewer, session_dir, self.repository)
@@ -7610,7 +8561,8 @@ class Delivery:
         base_text = json_text(self.reviewer_evidence(evidence))
         base_hash = hashlib.sha256(base_text.encode("utf-8")).hexdigest()
         for previous in self.state["active_attempt"]["reviews"]:
-            if previous["verdict"] is not None and previous["verdict"].get("evidence_sha256") != base_hash:
+            if not previous.get("carried") and previous["verdict"] is not None \
+                    and previous["verdict"].get("evidence_sha256") != base_hash:
                 raise DeliveryError("evidence content or log hashes changed between independent reviewers")
         usage = self.state["reviewer_usage"][reviewer_id]
         if usage and not force_new:
@@ -7618,6 +8570,7 @@ class Delivery:
             process_path = os.path.join(directory, "process.json")
             if os.path.isfile(process_path):
                 result = load_json(process_path)
+            if os.path.isfile(process_path) and not result.get("discarded"):
                 verdict = result.get("verdict")
                 expected_hash = base_hash
                 input_path = os.path.join(directory, "evidence-input.json")
@@ -7635,9 +8588,15 @@ class Delivery:
                         try:
                             validation_copy = {key: value for key, value in verdict.items()
                                                if key not in ("thread_id", "identity_sha256")}
+                            saved_raw = result.get("raw_verdict")
+                            saved_late = result.get("late_findings")
+                            saved_repeats = result.get("dismissed_repeats")
                             normalized = self.validate_reviewer_verdict(
                                 validation_copy, json.loads(base_text), checkpoint, attempt, expected_hash, mode,
-                                allowed_refs=allowed_refs)
+                                allowed_refs=allowed_refs, reviewer_id=reviewer_id)
+                            result["raw_verdict"] = saved_raw
+                            result["late_findings"] = saved_late
+                            result["dismissed_repeats"] = saved_repeats
                             if "thread_id" in verdict:
                                 normalized["thread_id"] = verdict["thread_id"]
                             if "identity_sha256" in verdict:
@@ -7702,6 +8661,23 @@ class Delivery:
                 for source in spec_sources)
             prompt += ("\n\nVERBATIM SPEC SOURCES (exact frozen specification text; authoritative over paraphrase):\n"
                        + spec_block)
+        if self.state.get("confirmed_examples"):
+            prompt += ("\n\nCONFIRMED WORKED EXAMPLES (verify executor tests exist with exactly these values; "
+                       "a missing or altered test is a P1 finding):\n"
+                       + prompt_json_text(self.state["confirmed_examples"]))
+        if self.state.get("deferred_row_ids"):
+            prompt += ("\n\nDEFERRED MATRIX ROWS (explicitly deferred by owner; absence is not a finding):\n"
+                       + prompt_json_text(self.state["deferred_row_ids"]))
+        if self.state.get("dismissed_findings"):
+            dismissed_compact = [{"id": d.get("id"), "origin_id": d.get("origin_id"), "aliases": d.get("aliases"),
+                                  "reason": d.get("reason"),
+                                  "finding": (d.get("finding") or {}).get("location") or (d.get("finding") or {}).get("scenario")}
+                                 for d in self.state["dismissed_findings"] if isinstance(d, dict)]
+            prompt += ("\n\nOWNER DISMISSED FINDINGS (explicit owner decisions: these findings no longer block; "
+                       "do NOT re-report them or duplicates; any repeat is non-blocking):\n"
+                       + prompt_json_text(dismissed_compact))
+        prompt += self._accepted_phase0_findings_prompt_block()
+        prompt += self._document_reviewer_section_text()
         if allowed_refs is not None:
             prompt += ("\n\nALLOWED OBSERVATION REFERENCES (copy observation.reference verbatim from this JSON array):\n"
                        + json.dumps(allowed_refs, ensure_ascii=False))
@@ -7775,8 +8751,10 @@ class Delivery:
                              home=None if reviewer_cli == "pi" else reviewer["home"])
         if not os.path.isfile(input_path) or sha256_file(input_path) != evidence_digest:
             raise DeliveryError(f"reviewer {reviewer_id} evidence input changed during the call; its verdict is discarded")
-        self.guard_unchanged(before, f"reviewer {reviewer_id}")
-        self.end_read_only()
+        guard_at_end = bool(self.contract.get("workspace_root")) and bool(self.policy("external_guard_v2"))
+        if not guard_at_end:
+            self.guard_unchanged(before, f"reviewer {reviewer_id}")
+            self.end_read_only()
         verdict = None
         verdict_error = None
         if reviewer_cli == "codex":
@@ -7812,7 +8790,11 @@ class Delivery:
                 candidate = self.parse_reviewer_candidate_text(aux_text, f"reviewer {reviewer_id}",
                                                               checkpoint, attempt, evidence_digest)
                 candidate = self.validate_reviewer_verdict(candidate, current_evidence, checkpoint, attempt,
-                                                          evidence_digest, mode, allowed_refs=allowed_refs)
+                                                          evidence_digest, mode, allowed_refs=allowed_refs,
+                                                          reviewer_id=reviewer_id)
+                result["raw_verdict"] = copy.deepcopy(getattr(self, "_last_raw_verdict", None))
+                result["late_findings"] = copy.deepcopy(getattr(self, "_last_late_findings", []))
+                result["dismissed_repeats"] = copy.deepcopy(getattr(self, "_last_dismissed_repeats", []))
                 stage = "identity"
                 try:
                     accepted_identity = verify_codex_rollout(thread_id, reviewer, self.repository)
@@ -7858,6 +8840,18 @@ class Delivery:
         self.event("reviewer_turn", reviewer=reviewer_id, exit_code=result["exit_code"],
                    verdict=verdict["verdict"] if verdict else "invalid", log=relative_path(directory, self.state_dir))
         self.save()
+        if guard_at_end:
+            try:
+                self.guard_unchanged(before, f"reviewer {reviewer_id}")
+            except ScopeOwnerStop:
+                result["discarded"] = True
+                result["verdict"] = None
+                result["verdict_error"] = None
+                atomic_json(os.path.join(directory, "process.json"), result)
+                self.save()
+                raise
+            finally:
+                self.end_read_only()
         return result
 
     def review_phase(self, checkpoint):
@@ -7891,10 +8885,13 @@ class Delivery:
                 self.save()
             if self.write_evidence(checkpoint) is None:
                 return
+            self._note_external_review_round(checkpoint, active)
             self.state["phase"] = "evaluate"
             self.save()
             return
 
+        self._select_reviewers_for_round(checkpoint, active)
+        completed = {review["id"] for review in active["reviews"]}
         retries_map = active.setdefault("protocol_retries", {})
         modes_map = active.setdefault("reviewer_modes", {})
         errors_log = active.setdefault("protocol_errors", [])
@@ -7923,6 +8920,7 @@ class Delivery:
                     raise DeliveryError(verdict_error or "reviewer identity verification failed")
                 if verdict is not None and not verdict_error and verdict.get("verdict") in ("pass", "reject"):
                     active["reviews"].append(review)
+                    self._record_review_late_findings(checkpoint, active, review)
                     if self.write_evidence(checkpoint) is None:
                         return
                     self.save()
@@ -7968,8 +8966,250 @@ class Delivery:
                 force_new = True
         if self.write_evidence(checkpoint) is None:
             return
+        self._note_external_review_round(checkpoint, active)
+        ev_doc = load_json(os.path.join(self.state_dir, active["evidence"]))
+        base_hash = hashlib.sha256(json_text(self.reviewer_evidence(ev_doc)).encode("utf-8")).hexdigest()
+        checkpoint["last_review_round"] = {
+            "attempt": active["number"], "evidence_sha256": active.get("evidence_sha256"),
+            "base_hash": base_hash, "tree_sha256": active.get("evidence_tree_sha256"),
+            "verdicts": {r["id"]: (r.get("verdict") or {}).get("verdict")
+                         for r in active["reviews"] if isinstance(r, dict) and r.get("verdict")},
+            "pass_reviews": {r["id"]: copy.deepcopy(r) for r in active["reviews"]
+                             if isinstance(r, dict) and (r.get("verdict") or {}).get("verdict") == "pass"},
+        }
         self.state["phase"] = "evaluate"
         self.save()
+
+    def _select_reviewers_for_round(self, checkpoint, active):
+        if not self.policy("reviewers_by_size") or active.get("reviewer_round_selected"):
+            return
+        active["reviewer_round_selected"] = True
+        last = checkpoint.get("last_review_round")
+        if not isinstance(last, dict) or last.get("evidence_sha256") == active.get("evidence_sha256"):
+            return
+        verdicts = last.get("verdicts") or {}
+        pass_reviews = last.get("pass_reviews") or {}
+        reviewers = self.contract["reviewers"]
+        rejectors = [r["id"] for r in reviewers if verdicts.get(r["id"]) == "reject"]
+        passers = [r["id"] for r in reviewers if verdicts.get(r["id"]) == "pass"]
+        if not rejectors or not passers:
+            return
+        exec_model = (self.contract.get("executor") or {}).get("model")
+        model_by_id = {r["id"]: r.get("model") for r in reviewers}
+        non_exec_passers = [rid for rid in passers if model_by_id.get(rid) != exec_model]
+        chosen_passer = (non_exec_passers or passers)[0]
+        to_run = set(rejectors) | {chosen_passer}
+        already = {r.get("id") for r in active.get("reviews") or []}
+        carried_ids = []
+        for rid in passers:
+            if rid in to_run or rid in already or rid not in pass_reviews:
+                continue
+            carried = copy.deepcopy(pass_reviews[rid])
+            carried["carried"] = True
+            carried["carried_from_evidence_sha256"] = (carried.get("verdict") or {}).get("evidence_sha256")
+            carried["carried_from_tree_sha256"] = last.get("tree_sha256")
+            active.setdefault("reviews", []).append(carried)
+            carried_ids.append(rid)
+        self.event("reviewers_repair_round_selected", to_run=sorted(to_run), carried=sorted(carried_ids))
+        self.save()
+
+    def _reviewers_acceptance_ok(self, active):
+        reviews = active.get("reviews") or []
+        by_id = {r.get("id"): r for r in reviews if isinstance(r, dict)}
+        for reviewer in self.contract["reviewers"]:
+            if reviewer.get("required", True) is False:
+                continue
+            rec = by_id.get(reviewer["id"])
+            if not isinstance(rec, dict) or rec.get("exit_code") != 0 or rec.get("verdict_error") \
+                    or (rec.get("verdict") or {}).get("verdict") != "pass":
+                return False
+        return not any(r.get("exit_code") != 0 or r.get("verdict_error")
+                       or (r.get("verdict") or {}).get("verdict") != "pass" for r in reviews)
+
+    def _note_external_review_round(self, checkpoint, active):
+        checkpoint["external_review"] = True
+        evidence_key = active.get("evidence_sha256")
+        if checkpoint.get("last_review_round_evidence_sha256") != evidence_key:
+            checkpoint["review_rounds"] = int(checkpoint.get("review_rounds") or 0) + 1
+            checkpoint["last_review_round_evidence_sha256"] = evidence_key
+            if checkpoint.get("first_review_pass") is None:
+                checkpoint["first_review_pass"] = all(
+                    r.get("exit_code") == 0 and not r.get("verdict_error")
+                    and (r.get("verdict") or {}).get("verdict") == "pass"
+                    for r in (active.get("reviews") or []))
+
+    def _record_review_late_findings(self, checkpoint, active, review):
+        late = review.get("late_findings") or []
+        if not late:
+            return
+        bucket_map = self.state.setdefault("late_findings_map", {})
+        attempt_num = active.get("number")
+        for finding in late:
+            entry = dict(finding) if isinstance(finding, dict) else {"actual": str(finding)}
+            key = late_finding_key(entry)
+            prev = bucket_map.get(key) or {}
+            if prev.get("late_status"):
+                entry["late_status"] = prev["late_status"]
+            entry["checkpoint"] = checkpoint["number"]
+            entry["attempt"] = attempt_num
+            entry["reviewer"] = review.get("id")
+            bucket_map[key] = entry
+        self.state["late_findings"] = [bucket_map[k] for k in sorted(bucket_map)]
+
+    def _bump_correction_round(self, checkpoint):
+        rounds = int(checkpoint.get("correction_rounds") or 0) + 1
+        checkpoint["correction_rounds"] = rounds
+        return rounds
+
+    def _correction_cap_reached(self, rounds):
+        return bool(self.policy("correction_cap") and rounds >= self.max_attempts_per_checkpoint())
+
+    def _convergence_tree_hash(self, root_dir):
+        return hashlib.sha256(json_text(self.snapshot_for(root_dir)).encode("utf-8")).hexdigest()
+
+    def _dispute_and_unchanged_check(self, root_dir, response_text, executor_failed, active):
+        if not self.policy("review_convergence"):
+            return False
+        dismissed_aliases = _dismissed_finding_aliases(self.state)
+        last_rej = [f for f in (self.state.get("last_rejected_findings") or [])
+                    if isinstance(f, dict) and isinstance(f.get("id"), str) and f["id"]
+                    and f["id"] not in dismissed_aliases
+                    and not (f.get("origin_id") and f["origin_id"] in dismissed_aliases)]
+        known = {f["id"]: f for f in last_rej}
+        origin_index = {}
+        for f in last_rej:
+            oid = f.get("origin_id")
+            if isinstance(oid, str) and oid:
+                origin_index.setdefault(oid, set()).add(f["id"])
+        if response_text and known:
+            parsed = sd_disputes.parse_finding_disputes(response_text)
+            malformed = list(parsed["malformed"])
+            upheld = set(self.state.get("upheld_disputed_ids") or []) | set(self.state.get("upheld_disputed_aliases") or [])
+            valid = []
+            seen_ids = set()
+            for d in parsed["disputes"]:
+                rid = d["id"]
+                if rid in upheld:
+                    continue
+                if rid in known:
+                    canon_id = rid
+                elif rid in origin_index:
+                    if len(origin_index[rid]) != 1:
+                        malformed.append({"raw": rid,
+                                          "reason": "ambiguous raw finding id; use the exact finding tracking ID"})
+                        continue
+                    canon_id = next(iter(origin_index[rid]))
+                else:
+                    malformed.append({"raw": rid, "reason": "unknown disputed finding id (use tracking ID)"})
+                    continue
+                if canon_id in upheld:
+                    continue
+                if canon_id in seen_ids:
+                    malformed.append({"raw": rid, "reason": "duplicate disputed finding id"})
+                    continue
+                ok, err, verified = sd_disputes.verify_dispute_evidence(d["evidence"], root_dir)
+                if not ok:
+                    malformed.append({"raw": rid, "reason": err or "evidence verification failed"})
+                    continue
+                seen_ids.add(canon_id)
+                d_verified = dict(d, id=canon_id, evidence=verified)
+                valid.append(d_verified)
+            if malformed:
+                bucket = self.state.setdefault("malformed_dispute_markers", [])
+                for item in malformed:
+                    entry = dict(item)
+                    entry["at"] = utcnow()
+                    bucket.append(entry)
+            if valid:
+                disputed_ids = {d["id"] for d in valid}
+                undisputed_ids = sorted(set(known) - disputed_ids)
+                dispute_items = [{"id": d["id"], "origin_id": known[d["id"]].get("origin_id"),
+                                  "finding": copy.deepcopy(known[d["id"]]),
+                                  "dispute": d} for d in valid]
+                self.state["pending_dispute_context"] = {"undisputed_ids": undisputed_ids}
+                self.state.setdefault("dispute_history", []).append(
+                    {"ids": sorted(disputed_ids), "count": len(disputed_ids), "at": utcnow()})
+                self.state["pending_owner_action"] = {
+                    "kind": "finding_dispute", "disputes": dispute_items,
+                    "undisputed_ids": undisputed_ids,
+                    "malformed_disputes": copy.deepcopy(self.state.get("malformed_dispute_markers") or []),
+                    "command": f"resolve-findings --state-dir {self.state_dir} --file <resolutions.json>"}
+                self.state["status"] = "awaiting_owner"
+                self.state["phase"] = "awaiting_owner"
+                self.event("finding_dispute_stop", ids=sorted(disputed_ids))
+                self.save()
+                return True
+        last_tree = self.state.get("last_rejected_tree_sha256")
+        if not executor_failed and last_tree:
+            current_tree = self._convergence_tree_hash(root_dir)
+            if current_tree == last_tree:
+                self.state["pending_owner_action"] = {
+                    "kind": "unchanged_tree_after_reject", "tree_sha256": current_tree,
+                    "message": ("Executor returned an unchanged tree after a rejection and no valid dispute; "
+                                "owner review requested instead of paying for an identical review."),
+                    "command": f"run --state-dir {self.state_dir}"}
+                self.state["status"] = "awaiting_owner"
+                self.state["phase"] = "awaiting_owner"
+                if self.state.get("workspace_root"):
+                    clean_map = self.state.get("repo_clean_executor_tree") or {}
+                    for rel in (self.state.get("correction_repos")
+                                or [r["repo"] for r in (self.state.get("scope") or {}).get("repos") or []]):
+                        clean_map.pop(rel, None)
+                self.event("unchanged_tree_after_reject_stop")
+                self.save()
+                return True
+        return False
+
+    def _accepted_phase0_findings_prompt_block(self):
+        items = (self.state or {}).get("accepted_phase0_findings") or []
+        if not items:
+            return ""
+        return ("\n\nOWNER ACCEPTED PHASE 0 FINDINGS (explicit owner decisions accepting these unresolved Phase 0 "
+                "findings with their reasons; authoritative for scope and review):\n" + prompt_json_text(items))
+
+    def _mixed_document_target_paths(self):
+        if self.contract.get("deliverable_kind") != "mixed":
+            return []
+        out = []
+        for row in ((self.state or {}).get("scope") or {}).get("repos") or []:
+            repo = row.get("repo") or ""
+            for p in row.get("document_paths") or []:
+                full = p if (repo and p.startswith(repo + "/")) else (f"{repo}/{p}" if repo else p)
+                if full not in out:
+                    out.append(full)
+        return out
+
+    def _document_executor_section_text(self):
+        if self.contract.get("deliverable_kind", "code") not in ("document", "mixed"):
+            return ""
+        text = (
+            "\n\nDOCUMENT DELIVERABLE RULES:\n"
+            "- Know the reader and the decision or action the document supports. Put the conclusion first.\n"
+            "- Take every fact, number, name, command and version from a source that was opened. "
+            "Mark unknowns as unknown.\n"
+            "- Separate fact, inference and proposal. Keep one term per concept.\n"
+            "- Follow the project's own template, language and neighbouring documents.\n"
+            "- Remove repetition, filler and history of how the text was written.\n"
+            "- Reread the whole document once as its reader, and check it against the code and other documents "
+            "it describes.\n")
+        targets = self._mixed_document_target_paths()
+        if targets:
+            text += "- Workspace mixed document_paths (apply the document rules to these files): " + ", ".join(targets) + "\n"
+        return text
+
+    def _document_reviewer_section_text(self):
+        if self.contract.get("deliverable_kind", "code") not in ("document", "mixed"):
+            return ""
+        text = (
+            "\n\nDOCUMENT REVIEW CRITERIA:\n"
+            "- Blocking: a false or unsupported statement, a contradiction with spec, code or itself, "
+            "a missing required row, an instruction that cannot be followed.\n"
+            "- Not blocking: wording, tone, order, length and formatting preferences (put in notes; "
+            "never reject for them).\n")
+        targets = self._mixed_document_target_paths()
+        if targets:
+            text += "- Apply these criteria to workspace document_paths: " + ", ".join(targets) + "\n"
+        return text
 
     def max_attempts_per_checkpoint(self):
         return self.contract["budgets"].get("max_attempts_per_checkpoint", 3)
@@ -8047,6 +9287,8 @@ class Delivery:
         return "\n".join(selected)
 
     def record_product_rejection(self, checkpoint, evidence_sha256, correction, decision_source):
+        if self._late_batch_abort_to_stop(checkpoint, "Checks failed during the late findings batch round."):
+            return None
         unresolved = next((item for item in self.state.get("intents", [])
                            if item.get("external")
                            and item.get("status") in ("intended", "started", "reconciliation_required")
@@ -8060,20 +9302,37 @@ class Delivery:
             evidence = load_json(os.path.join(self.state_dir, self.state["current_evidence"]))
         correction = correction if isinstance(correction, str) and correction.strip() \
             else self.correction_for(evidence, {})
+        repeat_note = self._repeat_gap_notes_text()
+        if repeat_note:
+            correction = correction + "\n\n" + repeat_note
+        structured = structured_rejected_findings(
+            {"reviews": evidence.get("reviews") or [], "checks": evidence.get("checks") or [],
+             "deterministic_review_violations": (evidence.get("deterministic_review") or {}).get("violations") or []},
+            self.state_dir)
         attempt = {"number": active["number"], "decision": "rejected",
                    "evidence": self.state["current_evidence"], "evidence_sha256": evidence_sha256,
                    "tree_sha256": evidence.get("tree_sha256") or active.get("evidence_tree_sha256"),
                    "review_summary": attempt_review_summary(evidence),
-                   "correction": correction, "decision_source": decision_source}
+                   "correction": correction, "decision_source": decision_source,
+                   "structured_findings": copy.deepcopy(structured)}
         next_state = copy.deepcopy(self.state)
-        next_state["checkpoints"][-1]["attempts"].append(attempt)
+        next_cp = next_state["checkpoints"][-1]
+        next_cp["attempts"].append(attempt)
+        rounds = int(next_cp.get("correction_rounds") or 0) + 1
+        next_cp["correction_rounds"] = rounds
         next_state.update({"active_attempt": None, "pending_correction": correction,
-                           "pending_controller_decision": None})
-        if attempt["number"] >= self.max_attempts_per_checkpoint():
+                           "pending_findings_structured": structured,
+                           "pending_controller_decision": None,
+                           "last_rejected_findings": copy.deepcopy(structured),
+                           "last_rejected_tree_sha256": attempt.get("tree_sha256")
+                           or self._convergence_tree_hash(self.repository)})
+        if self._correction_cap_reached(rounds) or (not self.policy("correction_cap")
+                                                  and attempt["number"] >= self.max_attempts_per_checkpoint()):
+            used_val = rounds if self.policy("correction_cap") else attempt["number"]
             next_state.update({"phase": "executor", "status": "blocked_budget",
                                "pending_owner_action": {
                                    "kind": "budget_amendment", "budget": "max_attempts_per_checkpoint",
-                                   "used": str(attempt["number"]), "required": str(attempt["number"] + 1)}})
+                                   "used": str(used_val), "required": str(used_val + 1)}})
         else:
             next_state.update({"phase": "executor", "status": "awaiting_correction"})
         self.state = next_state
@@ -8105,8 +9364,195 @@ class Delivery:
         return f"The checkpoint was rejected by deterministic verification. Inspect {evidence_path} and its logs. " \
                "Correct exactly these failures in the same stage, then rerun the relevant checks: " + failures
 
+    def _open_late_p1(self):
+        resolved_keys = self.state.get("late_findings_resolved_keys") or {}
+        out = []
+        seen = set()
+        for item in self.state.get("late_findings") or []:
+            if not isinstance(item, dict) or item.get("severity") not in (None, "P1"):
+                continue
+            if item.get("late_status") in ("fixed", "accepted", "returned"):
+                continue
+            key = late_finding_key(item)
+            if key in resolved_keys or key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+        return out
+
+    def _late_findings_before_completion(self, checkpoint, resume_phase):
+        open_items = self._open_late_p1()
+        if self.state.get("late_findings_round_done") or not open_items:
+            return "proceed"
+        batch = [copy.deepcopy(x) for x in open_items]
+        lines = ["LATE P1 FINDINGS BATCH (single extra round before completion). Fix each finding below, "
+                 "or dispute it with a verified dispute marker and concrete evidence. Afterwards checks and "
+                 "one delta review run once; no further late batch round will start."]
+        for it in batch:
+            lines.append(f"- id={it.get('id')} file={it.get('file') or it.get('location') or ''} "
+                         f"expected={it.get('expected')} actual={it.get('actual')} fix={it.get('minimal_fix')}")
+        self.state["late_findings_round_done"] = True
+        self.state["late_findings_batch_items"] = batch
+        self.state["late_batch_active"] = True
+        self.state["late_batch_resume_phase"] = resume_phase
+        self.state["pending_correction"] = "\n".join(lines)
+        self.state["pending_findings_structured"] = []
+        self.state.pop("last_rejected_tree_sha256", None)
+        self.state.pop("pending_dispute_context", None)
+        self.state["pending_owner_action"] = None
+        prev_active = self.state.get("active_attempt") or {}
+        prev_num = prev_active.get("number")
+        attempts = checkpoint.setdefault("attempts", [])
+        if prev_num and (not attempts or attempts[-1].get("number") != prev_num):
+            attempts.append({"number": prev_num, "decision": "accepted",
+                             "evidence": prev_active.get("evidence") or self.state.get("current_evidence"),
+                             "evidence_sha256": prev_active.get("evidence_sha256"),
+                             "tree_sha256": prev_active.get("evidence_tree_sha256"),
+                             "decision_source": "late_findings_batch_pre_completion", "review_summary": []})
+        self.state["active_attempt"] = None
+        self.state["pending_instruction"] = checkpoint.get("instruction") or self.contract.get("task")
+        self.state["status"] = "running"
+        if isinstance(self, WorkspaceDelivery):
+            self.state["pending_completion"] = False
+            self.state["correction_repos"] = list(checkpoint.get("repos") or
+                [r["repo"] for r in (self.state.get("scope") or {}).get("repos") or []])
+            checkpoint["run_mode"] = "targeted"
+            clean_map = self.state.get("repo_clean_executor_tree") or {}
+            for rel in self.state["correction_repos"]:
+                clean_map.pop(rel, None)
+        else:
+            self.state["pending_completion"] = False
+        self.state["phase"] = "executor"
+        self.event("late_findings_batch_round_started", count=len(batch))
+        self.save()
+        return "started"
+
+    def _late_batch_executor_texts(self, active):
+        texts = []
+        for d in ([os.path.join(self.state_dir, active.get("executor_log") or "")]
+                  + [os.path.join(self.state_dir, lane.get("directory") or "")
+                     for lane in (active.get("lanes") or []) if isinstance(lane, dict)]):
+            for name in ("last-message.txt", "process.json"):
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    try:
+                        with open(p, encoding="utf-8") as fh:
+                            raw = fh.read()[-200000:]
+                    except OSError:
+                        continue
+                    if name.endswith(".json"):
+                        try:
+                            doc = json.loads(raw)
+                            raw = str((doc.get("executor_response") or {}).get("result") or "") + "\n" + raw
+                        except ValueError:
+                            pass
+                    texts.append(raw)
+        return "\n".join(texts)
+
+    def _late_findings_stop(self, unresolved, resume_phase, extra_note=""):
+        entries = []
+        used_ids = set()
+        for item in unresolved:
+            uid = late_finding_key(item)
+            base_uid = uid or "late-1"
+            suffix = 2
+            while uid in used_ids:
+                uid = f"{base_uid}-{suffix}"
+                suffix += 1
+            used_ids.add(uid)
+            entries.append({"id": uid, "origin_id": item.get("origin_id"),
+                            "finding": copy.deepcopy(item),
+                            "dispute": {"id": uid, "reason": "Unresolved late P1 after single batch round"}})
+        self.state["pending_owner_action"] = {
+            "kind": "late_findings_decision",
+            "disputes": entries,
+            "late_findings": copy.deepcopy(unresolved),
+            "resume_phase": resume_phase,
+            "detail": ("Unresolved late P1 findings remain after the single late-findings batch round and delta "
+                       "review. Decide each via resolve-findings: decision 'accept' (or 'dismiss') with a reason "
+                       "accepts and completes; 'return' (or 'uphold') returns it to the executor. "
+                       + (extra_note or "")),
+            "command": f"resolve-findings --state-dir {shlex.quote(self.state_dir)} --file <resolutions.json>",
+        }
+        self.state.pop("late_batch_active", None)
+        self.state["status"] = "awaiting_owner"
+        self.state["phase"] = "awaiting_owner"
+        self.state["pending_correction"] = None
+        self.state["correction_repos"] = None
+        self.event("late_findings_decision_stop", count=len(entries))
+        self.save()
+
+    def _late_batch_abort_to_stop(self, checkpoint, note):
+        if not self.state.get("late_batch_active"):
+            return False
+        unresolved = self._open_late_p1() or copy.deepcopy(self.state.get("late_findings_batch_items") or [])
+        self._late_findings_stop(unresolved, self.state.get("late_batch_resume_phase") or "evaluate", extra_note=note)
+        return True
+
+    def _finish_late_findings_batch_round(self, checkpoint):
+        active = self.state.get("active_attempt") or {}
+        reported_keys = set()
+        any_not_pass = False
+        for r in active.get("reviews") or []:
+            v = r.get("verdict") or {}
+            if r.get("exit_code") != 0 or r.get("verdict_error") or v.get("verdict") != "pass":
+                any_not_pass = True
+            for lf in r.get("late_findings") or []:
+                if isinstance(lf, dict) and lf.get("severity") in (None, "P1"):
+                    reported_keys.add(late_finding_key(lf))
+        batch_items = self.state.get("late_findings_batch_items") or []
+        batch_by_key = {late_finding_key(it): it for it in batch_items}
+        disputed_keys = set()
+        parsed_disp = sd_disputes.parse_finding_disputes(self._late_batch_executor_texts(active))
+        raw_by_id = {str(it.get("id")): k for k, it in batch_by_key.items() if it.get("id") is not None}
+        for d in parsed_disp.get("disputes") or []:
+            did = d.get("id")
+            if did in batch_by_key:
+                disputed_keys.add(did)
+            elif did in raw_by_id:
+                disputed_keys.add(raw_by_id[did])
+        unresolved = []
+        unresolved_keys = set()
+        for key, item in batch_by_key.items():
+            if key in reported_keys or key in disputed_keys or any_not_pass:
+                unresolved.append(item)
+                unresolved_keys.add(key)
+        for item in self._open_late_p1():
+            k = late_finding_key(item)
+            if k in reported_keys and k not in unresolved_keys:
+                unresolved.append(item)
+                unresolved_keys.add(k)
+        resolved_map = self.state.setdefault("late_findings_resolved_keys", {})
+        for item in batch_items:
+            k = late_finding_key(item)
+            if k not in unresolved_keys:
+                resolved_map[k] = {"resolution": "fixed", "at": utcnow()}
+        for entry in self.state.get("late_findings") or []:
+            if isinstance(entry, dict) and resolved_map.get(late_finding_key(entry), {}).get("resolution") == "fixed":
+                entry["late_status"] = "fixed"
+        self.state.pop("late_batch_active", None)
+        self.state["pending_correction"] = None
+        self.state["pending_findings_structured"] = []
+        self.state["correction_repos"] = None
+        if unresolved:
+            attempts = checkpoint.setdefault("attempts", [])
+            if active.get("number") and (not attempts or attempts[-1].get("number") != active["number"]):
+                attempts.append({"number": active["number"], "decision": "rejected",
+                                 "evidence": active.get("evidence") or self.state.get("current_evidence"),
+                                 "evidence_sha256": active.get("evidence_sha256"),
+                                 "tree_sha256": active.get("evidence_tree_sha256"),
+                                 "correction": "Unresolved late P1 findings after batch review.",
+                                 "decision_source": "late_findings_decision", "review_summary": []})
+            self._late_findings_stop(unresolved, "evaluate")
+            return 5
+        self.event("late_findings_batch_round_cleared")
+        self.state["phase"] = "evaluate"
+        self.save()
+        return None
+
     def finish_accepted(self):
         if self.state["pending_completion"]:
+            self.state["test_line_counts"] = self.compute_test_line_counts()
             self.state["status"] = "completed"
             self.state["phase"] = "completed"
             self.state["completed_at"] = utcnow()
@@ -8148,6 +9594,24 @@ class Delivery:
             return 5
         self.sync_intents()
         self.cleanup_stale_fifos()
+        pend_owner = self.state.get("pending_owner_action")
+        if self.state["status"] == "awaiting_owner" and isinstance(pend_owner, dict) \
+                and pend_owner.get("kind") == "matrix_gate_blocked" \
+                and pend_owner.get("source") in ("controller_empty_matrix", "architect_protocol"):
+            self.state["pending_owner_action"] = None
+            self.state["status"] = "ready"
+            self.state["phase"] = "plan"
+            self.state["matrix_controller_empty_attempts"] = 0
+            self.state["matrix_architect_protocol_attempts"] = 0
+            self.state["pending_controller_decision"] = None
+            self.save()
+        if self.state["status"] == "awaiting_owner" \
+                and isinstance(pend_owner, dict) and pend_owner.get("kind") == "unchanged_tree_after_reject":
+            self.state["pending_owner_action"] = None
+            self.state["status"] = "ready"
+            self.state["phase"] = "executor"
+            self.state["active_attempt"] = None
+            self.save()
         if self.state["phase"] == "awaiting_owner" or self.state["status"] == "awaiting_owner":
             return 5
         self.verify_interrupted_read_only()
@@ -8208,15 +9672,19 @@ class Delivery:
                 self.state["phase"] = "checks"
                 self.event("executor_interruption_recovered_without_repeating_stage")
             self.save()
-        self.state["status"] = "running"
+        if self.state.get("status") != "awaiting_owner" and self.state.get("phase") != "awaiting_owner":
+            self.state["status"] = "running"
         self.save()
+        force_next_plan = False
         while True:
             if self.state.get("status") in ("blocked_budget", "awaiting_owner", "needs_input") \
                     or self.state.get("phase") in ("awaiting_owner",):
                 return 5
             phase = self.state["phase"]
             if phase == "plan":
-                decision = self.controller_decision("plan")
+                decision = self.controller_decision("plan", force_new=True) if force_next_plan \
+                    else self.controller_decision("plan")
+                force_next_plan = False
                 self.state["pending_controller_decision"] = None
                 if decision["action"] == "needs_authorization":
                     self.state["pending_owner_action"] = decision["required_action"]
@@ -8239,6 +9707,90 @@ class Delivery:
                     checkpoint["stages"] = copy.deepcopy(decision_stages)
                     checkpoint["parallel"] = True
                     checkpoint["required_changes"] = copy.deepcopy(decision.get("required_changes", []))
+                merged_matrix = merge_contract_matrix(
+                    self.state.get("contract_matrix"), decision.get("contract_matrix"))
+                matrix_gate_applies = self.policy("matrix_gate") \
+                    and self.contract.get("task_size", "M") in ("M", "L") \
+                    and not self.state.get("matrix_gate_done")
+                if matrix_gate_applies and not merged_matrix:
+                    attempts = int(self.state.get("matrix_controller_empty_attempts") or 0) + 1
+                    self.state["matrix_controller_empty_attempts"] = attempts
+                    if attempts >= 3:
+                        self._single_matrix_gate_stop(
+                            "controller_empty_matrix",
+                            "Controller returned an empty Contract Matrix after protocol retries; "
+                            "an M/L run requires a non-empty matrix and owner matrix approval before execution.")
+                        return 5
+                    self.state["matrix_gate_feedback"] = [
+                        "MATRIX GATE PROTOCOL: your plan had an empty contract_matrix for an M/L task. "
+                        "Return an execute plan with a non-empty top-level contract_matrix array of full row objects "
+                        "and matrix_rows referencing those IDs; re-emit contract_matrix on this corrective plan."]
+                    self.state["pending_controller_decision"] = None
+                    self.save()
+                    force_next_plan = True
+                    continue
+                if matrix_gate_applies and merged_matrix:
+                    self.state["matrix_controller_empty_attempts"] = 0
+                    self.state["contract_matrix"] = merged_matrix
+                    matrix_path = os.path.join(self.state_dir, "contract-matrix.json")
+                    atomic_json(matrix_path, merged_matrix)
+                    if not isinstance(self.contract.get("architect"), dict):
+                        self.state["matrix_gate_feedback"] = None
+                        self._single_matrix_gate_stop(
+                            "missing_architect",
+                            "Matrix gate requires contract.architect, but this contract has no architect role. "
+                            "Amend the contract to add an architect role before approving the matrix.")
+                        return 5
+                    self.state["matrix_gate_feedback"] = None
+                    arch_cand = None
+                    arch_err = None
+                    feedback_lines = None
+                    for arch_attempt in range(1, 4):
+                        self.state["matrix_architect_protocol_attempts"] = arch_attempt
+                        if feedback_lines is not None:
+                            self.state["matrix_gate_feedback"] = feedback_lines
+                        self.save()
+                        arch_cand, arch_err = self.architect_turn(
+                            self._single_repo_matrix_review_prompt(merged_matrix))
+                        if arch_err is None:
+                            shape_err = validate_architect_review(arch_cand)
+                            if shape_err:
+                                arch_err, arch_cand = shape_err, None
+                        if arch_err is None:
+                            break
+                        feedback_lines = [
+                            f"ARCHITECT PROTOCOL RETRY: previous response failed protocol validation: {arch_err}. "
+                            "Return ONE JSON object with decision 'approve' (empty findings; remarks in notes) or "
+                            "'reject' (non-empty blocking findings), and notes as an array of strings."]
+                        self.state["matrix_architect_last"] = {"decision": "invalid", "error": arch_err}
+                    if arch_err is not None:
+                        self._single_matrix_gate_stop("architect_protocol", arch_err)
+                        return 5
+                    self.state["matrix_architect_protocol_attempts"] = 0
+                    self.state["matrix_architect_last"] = arch_cand
+                    if arch_cand.get("decision") == "reject":
+                        rounds = int(self.state.get("matrix_gate_rounds") or 0) + 1
+                        self.state["matrix_gate_rounds"] = rounds
+                        if rounds < 2:
+                            self.state["matrix_gate_feedback"] = copy.deepcopy(arch_cand.get("findings") or [])
+                            self.save()
+                            force_next_plan = True
+                            continue
+                    self.state["matrix_gate_feedback"] = None
+                    self.state["matrix_gate_checkpoint"] = checkpoint
+                    self.state["matrix_gate_done"] = True
+                    self.state.update({
+                        "status": "awaiting_owner", "phase": "awaiting_owner",
+                        "pending_owner_action": {
+                            "kind": "matrix_approval", "matrix_path": matrix_path,
+                            "matrix_sha256": canonical_digest(merged_matrix),
+                            "gate_id": canonical_digest({"rows": merged_matrix,
+                                                         "run_id": self.state["run_id"]})[:16],
+                            "architect_review": self.state["matrix_architect_last"],
+                        }})
+                    self.event("matrix_approval_required")
+                    self.save()
+                    return 5
                 next_state = copy.deepcopy(self.state)
                 next_state["contract_matrix"] = merge_contract_matrix(
                     self.state.get("contract_matrix"), decision.get("contract_matrix"))
@@ -8250,6 +9802,12 @@ class Delivery:
                 continue
             checkpoint = self.state["checkpoints"][-1]
             if phase == "applying":
+                if self.state.get("pending_completion") \
+                        and self._maybe_start_test_ratio_prompt(checkpoint) == "started":
+                    continue
+                if self.state.get("pending_completion") \
+                        and self._late_findings_before_completion(checkpoint, "applying") == "started":
+                    continue
                 applied = load_json(os.path.join(self.state_dir, "applied.json"))
                 self.recover_apply_journal(applied)
                 accepted_attempt = checkpoint["attempts"][-1]
@@ -8293,6 +9851,11 @@ class Delivery:
                 continue
             if phase == "evaluate":
                 active = self.state["active_attempt"]
+                if self.state.get("late_batch_active") and active.get("reviews"):
+                    rc_late = self._finish_late_findings_batch_round(checkpoint)
+                    if rc_late is not None:
+                        return rc_late
+                    continue
                 evidence_path = os.path.join(self.state_dir, self.state["current_evidence"])
                 with open(evidence_path, "rb") as stream:
                     evidence_bytes = stream.read()
@@ -8438,8 +10001,31 @@ class Delivery:
             with FileLock(os.path.join(self.state_dir, "run.lock")) as run_lock:
                 self.run_lock = run_lock
                 try:
+                    saved_state_file = os.path.join(self.state_dir, "state.json")
+                    if os.path.isfile(saved_state_file):
+                        dh = default_cli_home_problems(self.contract)
+                        if dh:
+                            self.state = load_json(saved_state_file)
+                            self.baseline = load_json(self.baseline_path) if os.path.isfile(self.baseline_path) else {}
+                            if self.state.get("status") not in ("completed", "failed"):
+                                self.state.update({
+                                    "status": "awaiting_owner", "phase": "awaiting_owner",
+                                    "pending_owner_action": {
+                                        "kind": "default_cli_home_refused", "problems": dh,
+                                        "detail": ("Saved run points at the CLI's everyday default home. Refused before "
+                                                   "any home write; home was not modified. Start a new run with separate "
+                                                   "isolated homes or restore contract with non-default homes.")},
+                                })
+                                self.save()
+                            raise ScopeOwnerStop("saved run refused default CLI home; home left unmodified")
                     self.initialize()
-                    return self.run_state_machine()
+                    self._start_active_clock()
+                    try:
+                        return self.run_state_machine()
+                    finally:
+                        self._pause_active_clock()
+                        if self.state is not None and self.policy("active_wall_clock"):
+                            self.save()
                 except KeyboardInterrupt:
                     error = Interrupted("interrupted while the launcher was active")
                     if self.state is not None:
@@ -8775,19 +10361,1247 @@ def normalize_spec_item_coverage(raw_items, required_items, inventory, label="sp
     return sorted(normalized, key=lambda row: row["item"])
 
 
-def validate_impact_map(document, workspace_root, inventory, workspace_config, check_ids):
+MATRIX_OPTIONAL_KEYS = ("repos", "spec_items", "blocks", "source_blocks", "owner_decision")
+
+
+def normalize_matrix_rows(rows, inventory=None, require_repos=True, label="contract_matrix"):
+    if not isinstance(rows, list):
+        raise ContractError(f"{label} must be an array")
+    allowed_keys = set(CONTRACT_MATRIX_ROW_KEYS) | set(MATRIX_OPTIONAL_KEYS)
+    normalized = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not set(CONTRACT_MATRIX_ROW_KEYS) <= set(row) or set(row) - allowed_keys:
+            raise ContractError(f"{label} row keys must include the 7 matrix keys and optional repos/spec_items/blocks")
+        for key in CONTRACT_MATRIX_ROW_KEYS:
+            if not isinstance(row[key], str) or not row[key].strip():
+                raise ContractError(f"{label} row {row.get('id')!r} field {key} must be a non-empty string")
+        rid = row["id"].strip()
+        if rid in seen:
+            raise ContractError(f"duplicate {label} row id: {rid}")
+        seen.add(rid)
+        norm = {key: row[key].strip() for key in CONTRACT_MATRIX_ROW_KEYS}
+        repos = row.get("repos")
+        if require_repos or repos is not None:
+            if not isinstance(repos, list) or (require_repos and not repos):
+                raise ContractError(f"{label} row {rid} repos must be a non-empty array of repository paths")
+            resolved = []
+            for item_repo in repos:
+                if inventory is None and not require_repos:
+                    rel = item_repo if isinstance(item_repo, str) and item_repo.strip() else None
+                else:
+                    rel = resolve_repo_name(item_repo, inventory or []) if isinstance(item_repo, str) else None
+                if rel is None:
+                    raise ContractError(f"{label} row {rid} references unknown repo: {item_repo!r}")
+                if rel not in resolved:
+                    resolved.append(rel)
+            norm["repos"] = sorted(resolved)
+        for opt in ("spec_items", "blocks", "source_blocks"):
+            if opt in row:
+                value = row[opt]
+                if not isinstance(value, list) or any(not isinstance(s, str) or not s.strip() for s in value):
+                    raise ContractError(f"{label} row {rid} {opt} must be an array of non-empty strings")
+                norm[opt] = list(dict.fromkeys(s.strip() for s in value))
+        if "owner_decision" in row:
+            value = row["owner_decision"]
+            if not isinstance(value, str) or not value.strip():
+                raise ContractError(f"{label} row {rid} owner_decision must be a non-empty string when present")
+            norm["owner_decision"] = value.strip()
+        normalized.append(norm)
+    return normalized
+
+
+def matrix_row_referenced(row, item):
+    return row.get("spec_ref") == item or item in (row.get("spec_items") or [])
+
+
+ARCHITECT_FINDING_KEYS = ("id", "severity", "repo", "spec_ref", "problem", "evidence", "required_change")
+
+
+def validate_architect_review(candidate):
+    if not isinstance(candidate, dict):
+        return "architect response must be a JSON object"
+    decision = candidate.get("decision")
+    if decision not in ("approve", "reject"):
+        return "architect decision must be approve or reject"
+    findings = candidate.get("findings")
+    if not isinstance(findings, list):
+        return "architect findings must be an array"
+    for finding in findings:
+        if not isinstance(finding, dict) or any(
+                not isinstance(finding.get(k), str) or not finding[k].strip() for k in ARCHITECT_FINDING_KEYS):
+            return "each architect finding requires non-empty " + ", ".join(ARCHITECT_FINDING_KEYS)
+    if decision == "reject" and not findings:
+        return "architect reject requires at least one blocking finding"
+    if decision == "approve" and findings:
+        return "architect approve cannot carry non-empty findings (blocking defects require reject; remarks belong in notes)"
+    notes = candidate.get("notes", [])
+    if not isinstance(notes, list) or any(not isinstance(n, str) for n in notes):
+        return "architect notes must be an array of strings"
+    return None
+
+
+def structured_rejected_findings(source, state_dir=None):
+    items = []
+    for review in source.get("reviews") or []:
+        verdict = review.get("verdict") if isinstance(review, dict) else None
+        if not isinstance(verdict, dict) or verdict.get("verdict") != "reject":
+            continue
+        for f in verdict.get("findings") or []:
+            if not isinstance(f, dict):
+                items.append({"id": "unstructured", "scenario": str(f), "expected": "spec rule",
+                              "actual": str(f), "location": ""})
+                continue
+            loc = f.get("location") or f.get("file") or ""
+            entry = {"id": str(f.get("id") or "finding"), "scenario": str(f.get("scenario") or f.get("spec_ref") or ""),
+                     "expected": str(f.get("expected") or ""), "actual": str(f.get("actual") or ""),
+                     "location": str(loc)}
+            if f.get("origin_id"):
+                entry["origin_id"] = str(f["origin_id"])
+            if f.get("minimal_fix"):
+                entry["minimal_fix"] = str(f["minimal_fix"])
+            if f.get("spec_ref"):
+                entry["spec_ref"] = str(f["spec_ref"])
+            if f.get("severity"):
+                entry["severity"] = str(f["severity"])
+            items.append(entry)
+    if not items:
+        for r in source.get("checks") or []:
+            if isinstance(r, dict) and r.get("exit_code") != 0:
+                actual = f"exit code {r.get('exit_code')}"
+                tail_path = os.path.join(state_dir, r["stderr"]) if state_dir and r.get("stderr") else None
+                if tail_path and os.path.isfile(tail_path):
+                    with open(tail_path, "rb") as stream:
+                        tail = stream.read()[-2000:].decode("utf-8", errors="replace").strip()
+                    if tail:
+                        actual += ": " + tail[-400:]
+                items.append({"id": f"check-{r.get('id')}", "scenario": f"declared check {r.get('id')}",
+                              "expected": "exit code 0 on current tree", "actual": actual,
+                              "location": str(r.get("cwd") or "")})
+    return items
+
+
+PHASE0_GAP_EXTRA_KEYS = ("spec_ref", "options", "affects_rows", "why_it_matters", "context")
+
+
+def split_spec_blocks(spec_sources):
+    blocks = []
+    fence_open = re.compile(r"^\s*(```|~~~)")
+    heading_re = re.compile(r"^\s*#{1,6}\s+")
+    list_re = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+    for source in spec_sources or []:
+        content = source.get("content") or ""
+        source_path = source.get("path") or ""
+        lines = content.splitlines()
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if not line.strip():
+                i += 1
+                continue
+            start = i
+            fence = fence_open.match(line)
+            if fence:
+                marker = fence.group(1)
+                i += 1
+                while i < len(lines):
+                    if lines[i].lstrip().startswith(marker):
+                        i += 1
+                        break
+                    i += 1
+            elif heading_re.match(line) or line.lstrip().startswith("|"):
+                i += 1
+            elif list_re.match(line):
+                i += 1
+                while i < len(lines) and lines[i].strip() and not list_re.match(lines[i]) \
+                        and lines[i].startswith((" ", "\t")) and not heading_re.match(lines[i]) \
+                        and not fence_open.match(lines[i]):
+                    i += 1
+            else:
+                i += 1
+                while i < len(lines) and lines[i].strip() and not heading_re.match(lines[i]) \
+                        and not lines[i].lstrip().startswith("|") and not list_re.match(lines[i]) \
+                        and not fence_open.match(lines[i]):
+                    i += 1
+            text = "\n".join(lines[start:i])
+            if text.strip():
+                blocks.append({"id": f"B{len(blocks) + 1}", "source": source_path,
+                               "lines": [start + 1, i], "text": text})
+    return blocks
+
+
+def compute_analyst_lane_split(inventory, workspace_config, task_size, max_parallel=None):
+    non_excluded = []
+    for entry in inventory or []:
+        rel = entry["path"]
+        if entry.get("excluded") or excluded_repo_rel(rel, workspace_config):
+            continue
+        non_excluded.append(rel)
+    non_excluded_sorted = sorted(non_excluded)
+    if task_size == "S":
+        lane_count = 1
+    else:
+        lane_count = max_parallel if max_parallel in (1, 2) else (workspace_config.get("max_parallel_discovery") or 2)
+        if lane_count not in (1, 2):
+            lane_count = 2
+    explicit = workspace_config.get("discovery_lane_split")
+    shares = []
+    if explicit:
+        resolved_lanes = []
+        for group in explicit:
+            lane_repos = []
+            for item in group:
+                rel = resolve_repo_name(item, inventory or [])
+                if rel is None or rel not in non_excluded:
+                    raise ContractError(f"discovery_lane_split entry is not a non-excluded inventoried repo: {item!r}")
+                if rel not in lane_repos:
+                    lane_repos.append(rel)
+            resolved_lanes.append(lane_repos)
+        if len(resolved_lanes) > 2:
+            raise ContractError("discovery_lane_split supports at most 2 lanes")
+        if lane_count == 1:
+            merged = []
+            for group in resolved_lanes:
+                for rel in group:
+                    if rel not in merged:
+                        merged.append(rel)
+            shares = [sorted(merged) or non_excluded_sorted]
+        else:
+            shares = [sorted(g) for g in resolved_lanes]
+    else:
+        required_first = []
+        for item in workspace_config.get("required_coverage_repos") or []:
+            rel = resolve_repo_name(item, inventory or [])
+            if rel and rel in non_excluded and rel not in required_first:
+                required_first.append(rel)
+        ordered = required_first + [r for r in non_excluded_sorted if r not in required_first]
+        shares = [[] for _ in range(lane_count)]
+        for idx, rel in enumerate(ordered):
+            shares[idx % lane_count].append(rel)
+        shares = [sorted(s) for s in shares]
+    seen = set()
+    for group in shares:
+        for rel in group:
+            if rel in seen:
+                raise ContractError(f"discovery_lane_split assigns repo {rel} to more than one lane")
+            seen.add(rel)
+    active_pairs = [(f"lane-{idx}", group) for idx, group in enumerate(shares) if group]
+    return [lid for lid, _g in active_pairs], {lid: group for lid, group in active_pairs}
+
+
+def _analyst_row_matches_share(rel, share):
+    return rel in share
+
+
+def commit_title_trace_violations(title, repo_rel, run_id=None, state_dir=None):
+    if not isinstance(title, str) or not title.strip():
+        return []
+    values = [sd_publication_boundary.SKILL_NAME_MARKER]
+    if isinstance(state_dir, str) and state_dir:
+        values.extend([state_dir, os.path.realpath(state_dir)])
+    if isinstance(run_id, str) and run_id:
+        values.append(run_id)
+    return sd_publication_boundary.find_process_traces(values, [], [(repo_rel, title)])
+
+
+def _contains_any_token(text, tokens):
+    if not isinstance(text, str) or not text:
+        return None
+    for tok in tokens:
+        if not isinstance(tok, str) or not tok.strip():
+            continue
+        tok = tok.strip()
+        if len(tok) >= 12:
+            if tok in text:
+                return tok
+        elif re.search(r"(?<![A-Za-z0-9_])" + re.escape(tok) + r"(?![A-Za-z0-9_])", text):
+            return tok
+    return None
+
+
+WORKSPACE_CHECK_REPO_VALUES = (None, "", "<workspace>", ".")
+CHECK_PARAM_FORBIDDEN_KEYS = {"command", "argv", "cmd", "script", "exec", "shell"}
+
+
+def _check_targets_other_repo(check, rel, inventory):
+    target = (check or {}).get("repo")
+    if target in WORKSPACE_CHECK_REPO_VALUES:
+        return False
+    resolved = resolve_repo_name(target, inventory) or target
+    return resolved != rel
+
+
+def _validate_check_params(params, rel):
+    if params is None:
+        return {}
+    if not isinstance(params, dict) or any(not isinstance(k, str) for k in params):
+        raise ContractError(f"check_params must be an object of typed parameter values for {rel}")
+    bad = sorted(set(params) & CHECK_PARAM_FORBIDDEN_KEYS)
+    if bad:
+        raise ContractError(f"check_params must not supply free command fields {bad} for {rel}")
+    for key, val in params.items():
+        if not isinstance(val, (str, int, bool)) or isinstance(val, float):
+            raise ContractError(f"check_params.{key} must be a string, integer or boolean for {rel}")
+    return dict(params)
+
+
+def _default_check_templates():
+    info = _load_operator_profile_checked()
+    return sd_check_templates.merged_check_templates(info.get("profile") or {})
+
+
+def resolve_repo_row_checks(rel, row_checks, top_checks, check_ids, declared_checks, workspace_root,
+                            inventory, templates=None, check_template=None, check_params=None):
+    params = _validate_check_params(check_params, rel)
+    if check_template is not None and (not isinstance(check_template, str) or not check_template.strip()):
+        raise ContractError(f"check_template must be a non-empty template name for {rel}")
+    all_map = {c["id"]: c for c in (declared_checks or []) if isinstance(c, dict) and c.get("id")}
+    for cid in check_ids or ():
+        if cid not in all_map:
+            all_map[cid] = {"id": cid}
+
+    def known_good(cid):
+        return cid in all_map and not _check_targets_other_repo(all_map[cid], rel, inventory)
+
+    if declared_checks is None:
+        chosen = list(row_checks) if isinstance(row_checks, list) and row_checks else (
+            list(top_checks) if isinstance(top_checks, list) and top_checks else sorted(check_ids)[:1])
+        return chosen, [], False
+
+    if isinstance(row_checks, list):
+        explicit = sorted({c for c in row_checks if isinstance(c, str) and known_good(c)})
+        if explicit:
+            return explicit, [], False
+    if isinstance(top_checks, list):
+        from_top = sorted({c for c in top_checks if isinstance(c, str) and known_good(c)})
+        if from_top:
+            return from_top, [], False
+    repo_declared = sorted(c["id"] for c in all_map.values()
+                           if not c.get("generated") and c.get("repo") not in WORKSPACE_CHECK_REPO_VALUES
+                           and (resolve_repo_name(c.get("repo"), inventory) or c.get("repo")) == rel)
+    if repo_declared:
+        return sorted(set(repo_declared)), [], False
+
+    tpls = templates if templates is not None else _default_check_templates()
+    repo_abs = os.path.join(workspace_root, rel)
+    chosen_tpl = sd_check_templates.choose_template_for_repo(
+        repo_abs, tpls, check_template.strip() if isinstance(check_template, str) else None, params)
+    if chosen_tpl:
+        check = sd_check_templates.render_template_check(rel, chosen_tpl, tpls[chosen_tpl], params, repo_abs)
+        if check:
+            return [check["id"]], [check], False
+    return [], [], True
+
+
+def _validate_row_check_choice(c, rel, all_map, check_ids, inventory):
+    if not isinstance(c, str) or c not in all_map:
+        raise ContractError(f"unknown check id {c!r} for {rel}; declare checks in the contract or omit checks "
+                            "so the launcher can build one from a check template")
+    check = all_map[c]
+    if _check_targets_other_repo(check, rel, inventory):
+        target = resolve_repo_name(check.get("repo"), inventory) or check.get("repo")
+        raise ContractError(f"check {c} targets repo {target}, which is outside row repository {rel} scope; "
+                            f"never assign a check of another repository to {rel}")
+
+
+def validate_analyst_lane_output(candidate, lane_id, share, workspace_root, inventory, workspace_config,
+                                 check_ids, spec_blocks, internal_ids=None, declared_checks=None,
+                                 check_templates=None):
+    errors = []
+
+    def fail(msg):
+        errors.append(str(msg))
+
+    block_ids = {b["id"] for b in spec_blocks}
+    share_set = set(share)
+    if not isinstance(candidate, dict):
+        raise ContractError(f"analyst lane {lane_id} output must be a JSON object")
+    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks",
+                   "spec_block_dispositions", "examples", "cross_lane_notes"}
+    if set(candidate) - allowed_top:
+        fail(f"{lane_id} output has unsupported keys: {sorted(set(candidate) - allowed_top)}")
+    summary_raw = candidate.get("summary")
+    if summary_raw is not None and (not isinstance(summary_raw, str) or not summary_raw.strip()):
+        fail(f"{lane_id} summary must be a non-empty string when present")
+    gen_acc = {}
+    unmatched_repos = set()
+    top_known_ids = set(check_ids) | {c["id"] for c in (declared_checks or []) if isinstance(c, dict) and c.get("id")}
+    top_checks = candidate.get("checks")
+    if top_checks is not None and (not isinstance(top_checks, list)
+                                   or any(c not in top_known_ids for c in top_checks)):
+        fail(f"{lane_id} top-level checks must list declared check IDs")
+        top_checks = None
+    raw_rows = candidate.get("repos")
+    if not isinstance(raw_rows, list):
+        fail(f"{lane_id} repos must be an array")
+        raw_rows = []
+    allowed_row_keys = {"repo", "disposition", "reason", "evidence", "allowed_writes", "expected_branch",
+                        "base_branch", "depends_on", "checks", "notes", "instruction", "commit_title",
+                        "no_changes_reason", "spec_items", "publish_after", "baseline_may_fail", "document_paths",
+                        "check_template", "check_params"}
+    normalized_rows = []
+    seen_repos = set()
+    for row in raw_rows:
+        try:
+            if not isinstance(row, dict) or set(row) - allowed_row_keys:
+                raise ContractError(f"{lane_id} impact row keys invalid: "
+                                    f"{sorted(set(row) - allowed_row_keys) if isinstance(row, dict) else row}")
+            rel = resolve_repo_name(row.get("repo"), inventory)
+            if rel is None:
+                raise ContractError(f"{lane_id} row repo is not an inventoried repository: {row.get('repo')!r}")
+            if not _analyst_row_matches_share(rel, share_set):
+                raise ContractError(f"{lane_id} owns rows only for its share: {rel} is outside lane share {sorted(share_set)}")
+            if rel in seen_repos:
+                raise ContractError(f"{lane_id} lists repository twice: {rel}")
+            seen_repos.add(rel)
+            disposition = row.get("disposition")
+            if disposition not in ("change", "not_required"):
+                raise ContractError(f"{lane_id} disposition must be change or not_required for {rel}")
+            reason = row.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ContractError(f"{lane_id} reason must be non-empty for {rel}")
+            raw_ev = row.get("evidence")
+            if not isinstance(raw_ev, list) or not raw_ev:
+                raise ContractError(f"{lane_id} evidence must be a non-empty array for {rel}")
+            evidence = [verify_evidence_item(ev, workspace_root, inventory, rel,
+                                             label=f"{lane_id}.evidence[{rel}]", workspace_config=workspace_config)
+                        for ev in raw_ev]
+            if disposition == "not_required":
+                item = {"repo": rel, "disposition": "not_required", "reason": reason.strip(), "evidence": evidence}
+                if isinstance(row.get("no_changes_reason"), str) and row["no_changes_reason"].strip():
+                    item["no_changes_reason"] = row["no_changes_reason"].strip()
+                normalized_rows.append(item)
+                continue
+            if excluded_repo_rel(rel, workspace_config) \
+                    or next(e for e in inventory if e["path"] == rel).get("excluded"):
+                raise ContractError(f"{lane_id} excluded repository cannot be marked change: {rel}")
+            patterns = validate_allowed_write_patterns(row.get("allowed_writes"), f"{lane_id}.allowed_writes[{rel}]")
+            branch = row.get("expected_branch")
+            if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+                raise ContractError(f"{lane_id} expected_branch must be non-empty when set for {rel}")
+            base_branch = row.get("base_branch") or workspace_config.get("default_base_branch")
+            if declared_checks is None:
+                row_checks = row.get("checks")
+                if row_checks is None:
+                    row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
+                if not isinstance(row_checks, list) or not row_checks \
+                        or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
+                    raise ContractError(f"{lane_id} checks must be declared check IDs for {rel}")
+            else:
+                pool = list(declared_checks) + list(gen_acc.values())
+                row_checks, new_gen, unmatched_row = resolve_repo_row_checks(
+                    rel, row.get("checks"), top_checks, check_ids, pool, workspace_root, inventory,
+                    templates=check_templates, check_template=row.get("check_template"),
+                    check_params=row.get("check_params"))
+                for gcheck in new_gen:
+                    gen_acc[gcheck["id"]] = gcheck
+                if unmatched_row:
+                    unmatched_repos.add(rel)
+                    row_checks = []
+            depends = row.get("depends_on") or []
+            if not isinstance(depends, list) or any(not isinstance(d, str) or not d.strip() for d in depends):
+                raise ContractError(f"{lane_id} depends_on must be repo strings for {rel}")
+            resolved_deps = []
+            for dep in depends:
+                dep_rel = resolve_repo_name(dep, inventory)
+                if dep_rel is None:
+                    raise ContractError(f"{lane_id} depends_on entry does not resolve to a repo: {dep!r}")
+                if dep_rel not in resolved_deps:
+                    resolved_deps.append(dep_rel)
+            norm = {"repo": rel, "disposition": "change", "reason": reason.strip(), "evidence": evidence,
+                    "allowed_writes": patterns, "expected_branch": branch.strip() if branch else None,
+                    "checks": sorted(set(row_checks)), "depends_on": sorted(resolved_deps)}
+            if base_branch:
+                norm["base_branch"] = str(base_branch).strip()
+            for optional_key in ("notes", "instruction", "commit_title", "no_changes_reason"):
+                if optional_key in row:
+                    value = row[optional_key]
+                    if not isinstance(value, str) or not value.strip():
+                        raise ContractError(f"{lane_id} {optional_key} must be non-empty for {rel}")
+                    if optional_key == "commit_title" and ("\n" in value or not value.isascii()
+                                                         or not re.search(r"[A-Za-z]", value)):
+                        raise ContractError(f"{lane_id} commit_title must be single-line English ASCII for {rel}")
+                    if optional_key == "commit_title" and commit_title_trace_violations(value.strip(), rel):
+                        raise ContractError(f"{lane_id} commit_title for {rel} contains forbidden process trace "
+                                            f"values: {value.strip()!r}")
+                    norm[optional_key] = value.strip()
+            if "publish_after" in row:
+                if type(row["publish_after"]) is not bool:
+                    raise ContractError(f"{lane_id} publish_after must be boolean for {rel}")
+                if row["publish_after"]:
+                    norm["publish_after"] = True
+            if "baseline_may_fail" in row:
+                bmf = row["baseline_may_fail"]
+                allowed_bmf = set(check_ids) | set(gen_acc) | top_known_ids if declared_checks is not None \
+                    else set(check_ids)
+                if not isinstance(bmf, list) or any(c not in allowed_bmf for c in bmf):
+                    raise ContractError(f"{lane_id} baseline_may_fail must list declared check IDs for {rel}")
+                norm["baseline_may_fail"] = sorted(set(bmf))
+            if "spec_items" in row:
+                if not isinstance(row["spec_items"], list) or any(not isinstance(s, str) or not s.strip()
+                                                                 for s in row["spec_items"]):
+                    raise ContractError(f"{lane_id} spec_items must be non-empty strings for {rel}")
+                norm["spec_items"] = list(dict.fromkeys(s.strip() for s in row["spec_items"]))
+            if "document_paths" in row:
+                if not isinstance(row["document_paths"], list) or not row["document_paths"] \
+                        or any(not isinstance(p, str) or not p.strip() for p in row["document_paths"]):
+                    raise ContractError(f"{lane_id} document_paths must be non-empty strings for {rel}")
+                norm["document_paths"] = sorted(set(p.strip() for p in row["document_paths"]))
+            normalized_rows.append(norm)
+        except ContractError as exc:
+            fail(str(exc))
+
+    raw_gaps = candidate.get("spec_gaps") or []
+    if not isinstance(raw_gaps, list):
+        fail(f"{lane_id} spec_gaps must be an array")
+        raw_gaps = []
+    gaps = []
+    gap_ids = set()
+    base_internal_tokens = [lane_id] + [t for t in (internal_ids or []) if isinstance(t, str) and t.strip()]
+    for idx, gap in enumerate(raw_gaps):
+        try:
+            if not isinstance(gap, dict) or set(gap) - ({"id", "question"} | set(PHASE0_GAP_EXTRA_KEYS)):
+                raise ContractError(f"{lane_id} spec_gaps item has unsupported keys")
+            gid = gap.get("id") or f"{lane_id}-g{idx + 1}"
+            if not isinstance(gid, str) or not gid.strip():
+                raise ContractError(f"{lane_id} spec_gaps id must be non-empty")
+            gid = gid.strip()
+            if gid in gap_ids:
+                raise ContractError(f"{lane_id} duplicate spec_gaps id: {gid}")
+            gap_ids.add(gid)
+            item_errors = []
+            if not isinstance(gap.get("question"), str) or not gap["question"].strip():
+                item_errors.append(f"{lane_id} spec_gaps question must be non-empty")
+            sref = gap.get("spec_ref")
+            if not isinstance(sref, str) or not sref.strip() or sref.strip() not in block_ids:
+                item_errors.append(f"{lane_id} gap {gid} spec_ref must be an existing spec block ID from "
+                                   f"SPEC BLOCKS JSON (got {sref!r})")
+            norm_gap = {"id": gid, "question": (gap.get("question") or "").strip()
+                        if isinstance(gap.get("question"), str) else ""}
+            if isinstance(sref, str) and sref.strip():
+                norm_gap["spec_ref"] = sref.strip()
+            for key in PHASE0_GAP_EXTRA_KEYS:
+                if key == "spec_ref" or key not in gap or gap[key] is None:
+                    continue
+                val = gap[key]
+                if key == "options":
+                    if not isinstance(val, list) or any(not isinstance(o, str) or not o.strip() for o in val):
+                        item_errors.append(f"{lane_id} gap options must be an array of non-empty strings")
+                    else:
+                        norm_gap[key] = [o.strip() for o in val]
+                elif key == "affects_rows":
+                    if not isinstance(val, list) or any(not isinstance(o, str) or not o.strip() for o in val):
+                        item_errors.append(f"{lane_id} gap affects_rows must be an array of row id strings")
+                    else:
+                        norm_gap[key] = list(dict.fromkeys(val))
+                else:
+                    if not isinstance(val, str) or not val.strip():
+                        item_errors.append(f"{lane_id} gap {key} must be a non-empty string")
+                    else:
+                        norm_gap[key] = val.strip()
+            leak_tokens = base_internal_tokens + [gid]
+            check_texts = [norm_gap.get("question")] + list(norm_gap.get("options") or []) \
+                + [norm_gap.get("why_it_matters"), norm_gap.get("context")]
+            for text in check_texts:
+                hit = _contains_any_token(text, leak_tokens)
+                if hit:
+                    item_errors.append(f"{lane_id} gap {gid} text/options/reasons must not contain run internal IDs "
+                                       f"(found {hit!r})")
+                    break
+            if item_errors:
+                for msg in item_errors:
+                    fail(msg)
+                continue
+            gaps.append(norm_gap)
+        except ContractError as exc:
+            fail(str(exc))
+
+    spec_items = []
+    try:
+        spec_items = normalize_spec_item_coverage(candidate.get("spec_item_coverage") or [], [], inventory)
+    except ContractError as exc:
+        fail(str(exc))
+    raw_matrix = candidate.get("contract_matrix") or []
+    if not isinstance(raw_matrix, list):
+        fail(f"{lane_id} contract_matrix must be an array")
+        raw_matrix = []
+    local_row_ids = {r.get("id").strip() for r in raw_matrix
+                     if isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("id").strip()}
+    matrix_rows = []
+    seen_matrix_ids = set()
+    for raw_row in raw_matrix:
+        try:
+            row = normalize_matrix_rows([raw_row], inventory, require_repos=True, label="contract_matrix")[0]
+            if row["id"] in seen_matrix_ids:
+                raise ContractError(f"{lane_id} duplicate contract_matrix row id: {row['id']}")
+            seen_matrix_ids.add(row["id"])
+            if not set(row.get("repos") or []) <= share_set:
+                raise ContractError(f"{lane_id} matrix row {row['id']} owns repos outside its share: "
+                                    f"{row.get('repos')} not subset of {sorted(share_set)}")
+            cited_blocks = list(dict.fromkeys((row.get("blocks") or []) + (row.get("source_blocks") or [])))
+            unknown_blocks = sorted(set(cited_blocks) - block_ids)
+            if unknown_blocks:
+                raise ContractError(f"{lane_id} matrix row {row['id']} cites unknown spec block IDs: {unknown_blocks}")
+            if not cited_blocks and not (row.get("owner_decision") or "").strip():
+                raise ContractError(f"{lane_id} matrix row {row['id']} has no source: cite at least one spec block "
+                                    "in blocks/source_blocks or an owner_decision; uncited rows are invented requirements")
+            row["blocks"] = cited_blocks
+            matrix_rows.append(row)
+        except ContractError as exc:
+            fail(str(exc))
+
+    raw_disp = candidate.get("spec_block_dispositions") or []
+    if not isinstance(raw_disp, list):
+        fail(f"{lane_id} spec_block_dispositions must be an array")
+        raw_disp = []
+    dispositions = []
+    disp_block_ids = set()
+    for item in raw_disp:
+        try:
+            if not isinstance(item, dict):
+                raise ContractError(f"{lane_id} spec_block_dispositions entries must be objects")
+            bid = item.get("block_id")
+            if bid not in block_ids:
+                raise ContractError(f"{lane_id} spec_block_dispositions references unknown block ID: {bid!r}")
+            disp = item.get("disposition")
+            if disp not in ("matrix", "question", "not_applicable"):
+                raise ContractError(f"{lane_id} block {bid} disposition must be matrix, question or not_applicable")
+            norm_item = {"block_id": bid, "disposition": disp}
+            if disp == "matrix":
+                rids = item.get("row_ids")
+                if not isinstance(rids, list) or not rids or any(r not in local_row_ids for r in rids):
+                    raise ContractError(f"{lane_id} block {bid} matrix disposition needs row_ids from its own matrix")
+                norm_item["row_ids"] = list(dict.fromkeys(rids))
+            elif disp == "question":
+                gid = item.get("gap_id")
+                if not isinstance(gid, str) or gid not in gap_ids:
+                    raise ContractError(f"{lane_id} block {bid} question disposition needs a gap_id from its spec_gaps")
+                norm_item["gap_id"] = gid
+            else:
+                reason = item.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ContractError(f"{lane_id} block {bid} not_applicable disposition requires a non-empty reason")
+                norm_item["reason"] = reason.strip()
+            if isinstance(item.get("reason"), str) and item["reason"].strip() and "reason" not in norm_item:
+                norm_item["reason"] = item["reason"].strip()
+            dispositions.append(norm_item)
+            disp_block_ids.add(bid)
+        except ContractError as exc:
+            fail(str(exc))
+    for bid in sorted(block_ids):
+        if bid not in disp_block_ids:
+            fail(f"{lane_id}: spec block {bid} has no disposition from lane {lane_id}; every lane must give a "
+                 "disposition for every spec block with respect to its own share")
+
+    raw_examples = candidate.get("examples") or []
+    if not isinstance(raw_examples, list):
+        fail(f"{lane_id} examples must be an array")
+        raw_examples = []
+    examples = []
+    for ex in raw_examples:
+        try:
+            if not isinstance(ex, dict):
+                raise ContractError(f"{lane_id} each example must be an object")
+            inputs = ex.get("inputs")
+            expected = ex.get("expected")
+            if inputs is None or (isinstance(inputs, (str, list, dict)) and len(inputs) == 0):
+                raise ContractError(f"{lane_id} example inputs must be non-empty concrete inputs")
+            if expected is None or expected == "" or (isinstance(expected, (list, dict)) and len(expected) == 0):
+                raise ContractError(f"{lane_id} example expected result must be present and concrete")
+            reasoning = None
+            for rk in ("reasoning", "calculation", "steps"):
+                rv = ex.get(rk)
+                if isinstance(rv, str) and rv.strip():
+                    reasoning = rv.strip()
+                    break
+                if isinstance(rv, list) and rv and all(isinstance(s, str) and s.strip() for s in rv):
+                    reasoning = " -> ".join(s.strip() for s in rv)
+                    break
+            if not reasoning:
+                raise ContractError(f"{lane_id} example requires non-empty reasoning/calculation steps")
+            spec_block = ex.get("spec_block") or ex.get("block_id")
+            if spec_block not in block_ids:
+                raise ContractError(f"{lane_id} example spec_block must reference a known spec block ID: {spec_block!r}")
+            mrow = ex.get("matrix_row") or ex.get("matrix_row_id")
+            if mrow not in local_row_ids:
+                raise ContractError(f"{lane_id} example matrix_row must reference one of its own matrix row IDs: {mrow!r}")
+            examples.append({"inputs": copy.deepcopy(inputs), "expected": copy.deepcopy(expected),
+                             "reasoning": reasoning, "spec_block": spec_block, "matrix_row": mrow})
+        except ContractError as exc:
+            fail(str(exc))
+
+    cross_notes = candidate.get("cross_lane_notes") or []
+    if not isinstance(cross_notes, list) or any(not isinstance(n, (str, dict)) for n in cross_notes):
+        fail(f"{lane_id} cross_lane_notes must be an array of strings or objects")
+        cross_notes = []
+    if errors:
+        raise ContractError("; ".join(errors))
+    return {"summary": (summary_raw or "").strip() if isinstance(summary_raw, str) and summary_raw.strip()
+            else f"{lane_id} analyst result",
+            "repos": sorted(normalized_rows, key=lambda r: r["repo"]),
+            "spec_gaps": gaps, "spec_item_coverage": spec_items, "contract_matrix": matrix_rows,
+            "spec_block_dispositions": dispositions, "examples": examples,
+            "generated_checks": [gen_acc[k] for k in sorted(gen_acc)],
+            "unmatched_check_repos": sorted(unmatched_repos),
+            "cross_lane_notes": copy.deepcopy(cross_notes)}
+
+
+def merge_analyst_lane_results(lane_results, lane_ids, shares, spec_blocks, inventory, workspace_config,
+                               task_size="M"):
+    matrix_rows = []
+    row_maps = {}
+    for lane_id in lane_ids:
+        local = lane_results[lane_id]
+        rmap = {}
+        for row in local["contract_matrix"]:
+            pref = row["id"] if row["id"].startswith(lane_id + "-") else f"{lane_id}-{row['id']}"
+            new_row = copy.deepcopy(row)
+            new_row["id"] = pref
+            rmap[row["id"]] = pref
+            matrix_rows.append(new_row)
+        row_maps[lane_id] = rmap
+
+    merged_gaps_detail = []
+    gap_maps = {}
+    gap_key_index = {}
+    used_gap_ids = set()
+    for lane_id in lane_ids:
+        gmap = {}
+        for gap in lane_results[lane_id]["spec_gaps"]:
+            local_gid = gap["id"]
+            content_key = (gap["question"].strip(), (gap.get("spec_ref") or "").strip())
+            mapped_rows = []
+            for rid in gap.get("affects_rows") or []:
+                pref = row_maps[lane_id].get(rid)
+                if pref and pref not in mapped_rows:
+                    mapped_rows.append(pref)
+            if content_key in gap_key_index:
+                existing = merged_gaps_detail[gap_key_index[content_key]]
+                merged_rows = list(dict.fromkeys((existing.get("affects_rows") or []) + mapped_rows))
+                if merged_rows:
+                    existing["affects_rows"] = merged_rows
+                for opt in gap.get("options") or []:
+                    existing.setdefault("options", [])
+                    if opt not in existing["options"]:
+                        existing["options"].append(opt)
+                gmap[local_gid] = existing["id"]
+                continue
+            gid = local_gid if local_gid not in used_gap_ids else f"{lane_id}-{local_gid}"
+            suffix = 2
+            base_gid = gid
+            while gid in used_gap_ids:
+                gid = f"{base_gid}-{suffix}"
+                suffix += 1
+            used_gap_ids.add(gid)
+            entry = {k: copy.deepcopy(v) for k, v in gap.items() if k != "id"}
+            entry["id"] = gid
+            if mapped_rows:
+                entry["affects_rows"] = mapped_rows
+            gap_key_index[content_key] = len(merged_gaps_detail)
+            merged_gaps_detail.append(entry)
+            gmap[local_gid] = gid
+        gap_maps[lane_id] = gmap
+
+    merged_dispositions = []
+    for lane_id in lane_ids:
+        for item in lane_results[lane_id]["spec_block_dispositions"]:
+            entry = {"block_id": item["block_id"], "disposition": item["disposition"]}
+            if item["disposition"] == "matrix":
+                entry["row_ids"] = list(dict.fromkeys(row_maps[lane_id][r] for r in item["row_ids"]))
+            elif item["disposition"] == "question":
+                entry["gap_id"] = gap_maps[lane_id][item["gap_id"]]
+            if "reason" in item:
+                entry["reason"] = item["reason"]
+            merged_dispositions.append(entry)
+
+    def owner_lane_for_repo(repo_rel):
+        for lid in lane_ids:
+            if repo_rel in shares.get(lid, []):
+                return lid
+        return lane_ids[0]
+
+    feedback = {}
+
+    def add_fb(lane_id, msg):
+        feedback.setdefault(lane_id, [])
+        if msg not in feedback[lane_id]:
+            feedback[lane_id].append(msg)
+
+    for lane_id in lane_ids:
+        lane_disp_blocks = {d["block_id"] for d in lane_results[lane_id]["spec_block_dispositions"]}
+        for block in spec_blocks:
+            if block["id"] not in lane_disp_blocks:
+                add_fb(lane_id, f"spec block {block['id']} has no disposition from lane {lane_id}; "
+                                "every lane must include a disposition for every spec block with respect to its own share")
+
+    mapped_block_ids = {d["block_id"] for d in merged_dispositions if d["disposition"] in ("matrix", "question")}
+    not_implemented = [{"block_id": b["id"], "source": b["source"], "lines": b["lines"], "text": b["text"]}
+                       for b in spec_blocks if b["id"] not in mapped_block_ids]
+
+    by_repo = {}
+    gen_by_id = {}
+    unmatched_set = set()
+    for lane_id in lane_ids:
+        for gcheck in lane_results[lane_id].get("generated_checks") or []:
+            gen_by_id.setdefault(gcheck["id"], copy.deepcopy(gcheck))
+        for urel in lane_results[lane_id].get("unmatched_check_repos") or []:
+            unmatched_set.add(urel)
+        for row in lane_results[lane_id]["repos"]:
+            if row["repo"] not in by_repo:
+                by_repo[row["repo"]] = copy.deepcopy(row)
+            elif row.get("checks") and row["disposition"] == "change":
+                by_repo[row["repo"]]["checks"] = sorted(set(by_repo[row["repo"]].get("checks") or []) | set(row["checks"]))
+    merged_repos = [by_repo[k] for k in sorted(by_repo)]
+    change_rel_set = {r["repo"] for r in merged_repos if r["disposition"] == "change"}
+    unmatched_set &= change_rel_set
+    seen_repo_rels = set(by_repo)
+    ws_required = []
+    for item in workspace_config.get("required_coverage_repos") or []:
+        rel = resolve_repo_name(item, inventory)
+        if rel and rel not in ws_required:
+            ws_required.append(rel)
+    for rel in sorted(set(ws_required) - seen_repo_rels):
+        add_fb(owner_lane_for_repo(rel), f"impact map is missing required coverage repository {rel}; "
+                                         "include it in your lane repos with disposition change or not_required")
+
+    change_rels = sorted(r["repo"] for r in merged_repos if r["disposition"] == "change")
+    if not change_rels:
+        add_fb(lane_ids[0], "merged impact map must contain at least one repository with disposition change")
+    for row in merged_repos:
+        if row["disposition"] != "change":
+            continue
+        missing_deps = sorted(set(row.get("depends_on") or []) - seen_repo_rels)
+        if missing_deps:
+            add_fb(owner_lane_for_repo(row["repo"]),
+                   f"depends_on targets missing from merged impact map for {row['repo']}: {missing_deps}")
+
+    covered_items_map = {}
+    for lane_id in lane_ids:
+        for entry in lane_results[lane_id]["spec_item_coverage"]:
+            item = entry["item"]
+            prior = covered_items_map.get(item)
+            if prior is None or (entry["disposition"] == "covered" and prior["disposition"] != "covered"):
+                covered_items_map[item] = entry
+    spec_items = []
+    try:
+        spec_items = normalize_spec_item_coverage(list(covered_items_map.values()),
+                                                  workspace_config.get("required_coverage_spec_items") or [],
+                                                  inventory)
+    except ContractError as exc:
+        add_fb(lane_ids[0], str(exc))
+
+    matrix_repos_covered = {r for row in matrix_rows for r in row.get("repos") or []}
+    for rel in sorted(set(change_rels) - matrix_repos_covered):
+        add_fb(owner_lane_for_repo(rel), f"every change repo needs at least one matrix row; uncovered change repo: {rel}")
+    covered_spec_names = [s["item"] for s in spec_items if s.get("disposition") == "covered"]
+    missing_spec_items = [item for item in covered_spec_names
+                          if not any(matrix_row_referenced(r, item) for r in matrix_rows)]
+    for item in missing_spec_items:
+        add_fb(lane_ids[0], f"spec item marked covered must be referenced by at least one matrix row (spec_ref or "
+                            f"spec_items): {item}")
+
+    by_lane_examples = {}
+    for lane_id in lane_ids:
+        by_lane_examples[lane_id] = []
+        for ex in lane_results[lane_id]["examples"]:
+            item = copy.deepcopy(ex)
+            item["matrix_row"] = row_maps[lane_id][ex["matrix_row"]]
+            by_lane_examples[lane_id].append(item)
+    lo, hi = (1, 3) if task_size == "S" else (3, 7)
+    total_examples = sum(len(v) for v in by_lane_examples.values())
+    examples = []
+    unselected_examples = []
+    if total_examples > hi:
+        pointers = {lid: 0 for lid in lane_ids}
+        picked = set()
+        while len(examples) < hi:
+            progressed = False
+            for lid in lane_ids:
+                idx = pointers[lid]
+                if idx < len(by_lane_examples[lid]) and len(examples) < hi:
+                    examples.append(by_lane_examples[lid][idx])
+                    picked.add((lid, idx))
+                    pointers[lid] += 1
+                    progressed = True
+            if not progressed:
+                break
+        for lid in lane_ids:
+            for idx, ex in enumerate(by_lane_examples[lid]):
+                if (lid, idx) not in picked:
+                    extra = copy.deepcopy(ex)
+                    extra["lane"] = lid
+                    unselected_examples.append(extra)
+    else:
+        for lid in lane_ids:
+            examples.extend(by_lane_examples[lid])
+    if total_examples < lo:
+        change_lanes = [lid for lid in lane_ids
+                        if any(r.get("disposition") == "change" for r in lane_results[lid]["repos"])] \
+            or list(lane_ids[:1])
+        for lid in change_lanes:
+            add_fb(lid, f"merged worked examples count {total_examples} is below minimum {lo} "
+                        f"for task size {task_size}; add concrete worked examples for your change rows")
+
+    if feedback:
+        return None, feedback
+
+    for idx, item in enumerate(examples):
+        item["id"] = f"EX-{idx + 1}"
+
+    cross_notes = []
+    for lane_id in lane_ids:
+        cross_notes.extend(copy.deepcopy(lane_results[lane_id]["cross_lane_notes"]))
+
+    merged_map = {
+        "summary": " ".join(dict.fromkeys(lane_results[lid]["summary"] for lid in lane_ids))[:2000]
+                   or "Phase 0 merged impact map",
+        "repos": merged_repos,
+        "spec_gaps": [{"id": g["id"], "question": g["question"]} for g in merged_gaps_detail],
+        "spec_item_coverage": spec_items,
+        "contract_matrix": matrix_rows,
+        "generated_checks": [gen_by_id[k] for k in sorted(gen_by_id)],
+        "unmatched_check_repos": sorted(unmatched_set),
+    }
+    return {"impact_map": merged_map, "matrix": matrix_rows, "examples": examples,
+            "gaps_detail": merged_gaps_detail, "not_implemented_blocks": not_implemented,
+            "unselected_examples": unselected_examples,
+            "cross_lane_notes": cross_notes, "dispositions": merged_dispositions}, None
+
+
+def analyst_questions_markdown(gaps_detail, spec_blocks):
+    lines = ["# Open questions", ""]
+    mapping = []
+    if not gaps_detail:
+        lines.append("No open questions.")
+        lines.append("")
+    for idx, gap in enumerate(gaps_detail):
+        question = gap["question"].strip()
+        spec_ref = (gap.get("spec_ref") or "").strip()
+        passage = next((block["text"] for block in spec_blocks if spec_ref and block["id"] == spec_ref), None)
+        if passage is None:
+            passage = "Spec passage is not specified."
+        lines.append(f"{idx + 1}. {question}")
+        lines.append("")
+        lines.append("Spec passage:")
+        for pline in passage.splitlines():
+            lines.append(f"> {pline}")
+        lines.append("")
+        lines.append("Why it matters:")
+        why = gap.get("why_it_matters") or gap.get("context") \
+            or "This answer determines the required behavior and must not be guessed."
+        lines.extend(f"  {line}" if i else line for i, line in enumerate(why.splitlines()))
+        lines.append("")
+        lines.append("Options:")
+        options = gap.get("options") or []
+        if options:
+            for opt in options:
+                lines.append(f"- {opt}")
+        else:
+            lines.append("- No fixed options; answer in plain terms.")
+        lines.append("")
+        mapping.append({"number": idx + 1, "gap_id": gap["id"], "question": question,
+                        "matrix_rows": list(gap.get("affects_rows") or [])})
+    return "\n".join(lines).rstrip() + "\n", mapping
+
+
+def validate_architect_turn1(candidate):
+    if not isinstance(candidate, dict):
+        return "architect turn 1 response must be a JSON object"
+    repos = candidate.get("expected_change_repos")
+    if repos is None:
+        repos = candidate.get("repos")
+    if not isinstance(repos, list) or any(not isinstance(r, str) or not r.strip() for r in repos):
+        return "architect turn 1 expected_change_repos must be an array of non-empty repo strings"
+    for key in ("consumers", "dependency_order", "key_rules"):
+        val = candidate.get(key)
+        if val is not None and (not isinstance(val, list)
+                                or any(not isinstance(v, (str, dict)) for v in val)):
+            return f"architect turn 1 {key} must be an array when present"
+    return None
+
+
+def architect_repo_list(candidate):
+    repos = candidate.get("expected_change_repos")
+    if repos is None:
+        repos = candidate.get("repos")
+    return list(repos or [])
+
+
+def validate_architect_turn2(candidate, repo_differences):
+    err = validate_architect_review(candidate)
+    if err:
+        return err
+    if candidate["decision"] == "approve" and repo_differences:
+        resolutions = candidate.get("repo_resolutions")
+        if not isinstance(resolutions, list):
+            return "architect approve must include repo_resolutions resolving every repo difference"
+        findings_repos = {str(f.get("repo") or "").strip() for f in candidate.get("findings") or []}
+        for repo in repo_differences:
+            matched = False
+            for res in resolutions:
+                if not isinstance(res, dict):
+                    continue
+                rname = str(res.get("repo") or "").strip()
+                if rname != repo:
+                    continue
+                text_ok = any(isinstance(res.get(k), str) and res[k].strip()
+                              for k in ("evidence", "reason", "explanation"))
+                fid = res.get("finding_id")
+                kind_ok = res.get("kind") in ("finding", "evidence", None)
+                if (text_ok and kind_ok) or (isinstance(fid, str) and fid.strip()) \
+                        or (res.get("kind") == "finding" and rname in findings_repos):
+                    matched = True
+                    break
+            if not matched:
+                return (f"architect approve left repo difference {repo} unresolved: add a repo_resolutions entry "
+                        "with evidence/reason why the first list or the merged map differs, or reject with a finding")
+    return None
+
+
+def _plain_brief_value(value):
+    if isinstance(value, dict):
+        return "; ".join(f"{k}={_plain_brief_value(value[k])}" for k in sorted(value, key=str)) or "empty object"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_plain_brief_value(v) for v in value) or "empty list"
+    if value is None:
+        return "not set"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    text = str(value)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _md_brief_cell(value):
+    return _plain_brief_value(value).replace("|", "\\|").replace("\n", " ") or "-"
+
+
+def render_phase0_brief(info):
+    impact = info.get("impact_map") or {}
+    repos = impact.get("repos") or []
+    matrix = info.get("matrix") or []
+    examples = info.get("examples") or []
+    gaps = info.get("gaps_detail") or []
+    not_impl = info.get("not_implemented_blocks") or []
+    unmatched = sorted(set(impact.get("unmatched_check_repos") or []) |
+                       set(info.get("unmatched_check_repos") or []))
+    change_rows = [r for r in repos if r.get("disposition") == "change"]
+    other_rows = [r for r in repos if r.get("disposition") != "change"]
+    waves = info.get("waves") or []
+    pub_after = set(info.get("publish_after") or [])
+    wave_of = {}
+    for wave_no, wave in enumerate(waves, start=1):
+        for rel in wave:
+            wave_of[rel] = wave_no
+    confirmed_cnt = sum(1 for ex in examples if ex.get("confirmed"))
+    questions_file = info.get("questions_filename") or "analyst-questions.md"
+    checks_map = info.get("checks_map") or {}
+
+    summary_body = [
+        f"- Task: {_plain_brief_value(info.get('task'))}",
+        f"- Scope: {len(change_rows)} repository(ies) to change"
+        + (f" ({', '.join(r['repo'] for r in change_rows)}); " if change_rows else "; ")
+        + f"{len(other_rows)} not required.",
+        f"- Plan: {len(matrix)} contract matrix rule(s), {len(examples)} worked example(s) "
+        f"({confirmed_cnt} confirmed), {len(gaps)} open question(s), {len(not_impl)} spec passage(s) not implemented.",
+        "- Publication order: "
+        + ("; ".join("wave " + str(n) + ": " + ", ".join(
+            f"{r} (publication point)" if r in pub_after else r for r in w) for n, w in enumerate(waves, 1))
+           if waves else "no separate waves recorded") + ".",
+        "- What the owner must judge personally: the items under Decisions needed from the owner below.",
+        "- Nothing is executed before your approval with approve-scope; open questions and examples are listed below.",
+    ][:10]
+
+    lines = ["# Phase 0 delivery brief", "", "## Summary", ""] + summary_body + ["", "## Decisions needed from the owner", ""]
+
+    decisions_present = False
+    if info.get("unresolved_findings"):
+        decisions_present = True
+        lines += ["Blocking Phase 0 findings still unresolved — either accept each with a reason in your scope "
+                  "decision (accepted findings) or return Phase 0 with corrections:", ""]
+        for f in info["unresolved_findings"]:
+            if isinstance(f, dict):
+                fid = f.get("id") or "finding"
+                lines.append(f"- {fid} ({f.get('severity') or 'P1'}): {_plain_brief_value(f.get('problem') or f.get('actual') or f.get('scenario'))}; "
+                             f"evidence: {_plain_brief_value(f.get('evidence') or f.get('location'))}; "
+                             f"needed: {_plain_brief_value(f.get('required_change'))}")
+            else:
+                lines.append(f"- {_plain_brief_value(f)}")
+        lines.append("")
+    if info.get("example_corrections_review"):
+        decisions_present = True
+        lines += ["Owner example corrections and chief position (examples stay unconfirmed until you confirm them):", ""]
+        lines.extend(f"- {_plain_brief_value(line)}" for line in info["example_corrections_review"])
+        lines.append("")
+    if unmatched:
+        decisions_present = True
+        lines += ["Repositories without a declared check or a matching check template:", ""]
+        for urel in unmatched:
+            lines.append(f"- {urel}: no declared check belongs to this repository and no check template matched its "
+                         f"build files. Provide a local verification command (declare a check for {urel}) or leave "
+                         f"{urel} out of the approved scope.")
+        lines.append("")
+    lines += ["### Open questions", ""]
+    if gaps:
+        lines.append(f"Full forwardable file with verbatim spec quotes: [{questions_file}]({questions_file}).")
+        for idx, g in enumerate(gaps, start=1):
+            lines.append(f"{idx}. {g.get('question')}")
+            opts = g.get("options") or []
+            if opts:
+                lines.append(f"   Options: {'; '.join(_plain_brief_value(o) for o in opts)}")
+            why = g.get("why_it_matters") or g.get("context")
+            if why:
+                lines.append(f"   Why it matters: {_plain_brief_value(why)}")
+        lines.append("")
+    else:
+        lines.append("No open questions.")
+        lines.append("")
+    lines += ["### Assumptions", ""]
+    if info.get("assumptions"):
+        for a in info["assumptions"]:
+            lines.append(f"- {_plain_brief_value(a.get('question'))} -> {_plain_brief_value(a.get('answer'))}")
+    else:
+        lines.append("- None recorded yet.")
+    if info.get("owner_returns"):
+        lines += ["", "### Previous owner feedback", ""]
+        for ret in info["owner_returns"]:
+            notes = ret.get("notes") or {}
+            parts = [f"{key}: {_plain_brief_value(notes[key])}" for key in ("comments", "notes")
+                     if notes.get(key)]
+            if parts:
+                lines.append(f"- Return {ret.get('return_seq')}: " + " | ".join(parts))
+            dec = ret.get("chief_decision")
+            if dec:
+                lines.append(f"  Chief answer: {dec.get('decision')} — {_plain_brief_value(dec.get('reasons') or dec.get('correction') or '')}")
+    lines += ["", f"Chief conclusion: {info.get('chief_conclusion') or info.get('chief_reasons') or '(not recorded)'}", ""]
+    risks = [str(r) for r in (info.get("chief_risks") or [])] + [f"Cross-lane note: {n}" for n in info.get("cross_lane_notes") or []]
+    if risks:
+        lines += ["Risks and notes to keep in mind:"] + [f"- {r}" for r in risks] + [""]
+
+    lines += ["## Repositories in and out of scope (and why)", "",
+              "| Repository | Change | Reason | Order | Check |", "|---|---|---|---|---|"]
+    ordered_repos = sorted(repos, key=lambda r: (0 if r.get("disposition") == "change" else 1,
+                                                 wave_of.get(r["repo"], 999), r["repo"]))
+    for row in ordered_repos:
+        rel = row["repo"]
+        change_label = "yes (change)" if row["disposition"] == "change" else "no (not required)"
+        order_bits = []
+        if rel in wave_of:
+            order_bits.append(f"wave {wave_of[rel]}")
+        if row.get("depends_on"):
+            order_bits.append("after " + ", ".join(row["depends_on"]))
+        if row.get("publish_after") or rel in pub_after:
+            order_bits.append("publication point")
+        order_txt = "; ".join(order_bits) or "with the main batch"
+        if row["disposition"] != "change":
+            check_txt = "no check needed (out of scope)"
+        elif rel in unmatched or not row.get("checks"):
+            check_txt = "NO CHECK — owner decision needed above"
+        else:
+            parts = []
+            for cid in row["checks"]:
+                cobj = checks_map.get(cid) or {}
+                cmd = " ".join(str(x) for x in (cobj.get("command") or []))
+                label = f"{cid} ({cmd})" if cmd else str(cid)
+                if cobj.get("generated") or str(cid).startswith("gen-"):
+                    label += " [generated]"
+                parts.append(label)
+            check_txt = "; ".join(parts)
+        lines.append(f"| {rel} | {change_label} | {_md_brief_cell(row.get('reason'))} | "
+                     f"{_md_brief_cell(order_txt)} | {_md_brief_cell(check_txt)} |")
+    lines.append("")
+
+    lines += ["## Contract matrix rules", "", "| Case | Rule | Expected result | Source |", "|---|---|---|---|"]
+    for mrow in matrix:
+        src = mrow.get("spec_ref") or ", ".join(mrow.get("blocks") or []) or mrow.get("source") or "owner decision"
+        lines.append(f"| {_md_brief_cell(mrow.get('field_case'))} | {_md_brief_cell(mrow.get('formula_guard'))} "
+                     f"| {_md_brief_cell(mrow.get('expected'))} | {_md_brief_cell(src)} |")
+    if not matrix:
+        lines.append("| - | No matrix rows proposed | - | - |")
+    lines.append("")
+
+    lines += ["## Worked examples", "",
+              "Each example shows its input and the expected result. Confirm them in the scope decision; "
+              "to change an example or correct a rule, use return-phase0.", ""]
+    if examples:
+        for ex in examples:
+            state_label = "confirmed" if ex.get("confirmed") else "unconfirmed"
+            lines.append(f"- Example {ex.get('id')} ({state_label}):")
+            lines.append(f"  - Input: {_plain_brief_value(ex.get('inputs'))}")
+            lines.append(f"  - Expected result: {_plain_brief_value(ex.get('expected'))}")
+            lines.append(f"  - Reasoning: {_plain_brief_value(ex.get('reasoning'))}")
+    else:
+        lines.append("- No worked examples recorded.")
+    lines.append("")
+
+    lines += ["## What will not be implemented", ""]
+    if not_impl:
+        lines.append("Spec blocks not implemented by this delivery:")
+        for block in not_impl:
+            src_info = f"{block.get('source') or 'spec'}"
+            if isinstance(block.get("lines"), list) and len(block["lines"]) == 2:
+                src_info += f" lines {block['lines'][0]}-{block['lines'][1]}"
+            lines.append(f"- {src_info}: {_plain_brief_value(block.get('text'))}")
+    else:
+        lines.append("Spec blocks not implemented by this delivery: none — every block was mapped or questioned.")
+    lines.append("")
+
+    lines += ["## Architect findings and their resolution", ""]
+    if info.get("architect_history"):
+        for item in info["architect_history"]:
+            lines.append(f"- Review pass {item.get('round')} ({item.get('kind')}): architect decision {item.get('decision')}.")
+            for f in item.get("findings") or []:
+                lines.append(f"  - Finding ({f.get('severity') or 'severity not set'}, {f.get('repo') or 'repo not set'}): "
+                             f"{_plain_brief_value(f.get('problem'))}; evidence: {_plain_brief_value(f.get('evidence'))}; "
+                             f"required fix: {_plain_brief_value(f.get('required_change'))}")
+            for r in item.get("repo_resolutions") or []:
+                lines.append(f"  - Resolution for {r.get('repo')}: {_plain_brief_value(r.get('evidence') or r.get('reason'))}")
+            for n in item.get("notes") or []:
+                lines.append(f"  - Note: {_plain_brief_value(n)}")
+    else:
+        lines.append("No architect findings were raised.")
+    lines.append("")
+
+    lines += ["## Linked JSON files", "",
+              "Machine-readable files next to this brief (identical content, structured for tools):",
+              "- [impact-map.json](impact-map.json)",
+              "- [contract-matrix.json](contract-matrix.json)",
+              "- [suggested-scope.json](suggested-scope.json)", ""]
+    return "\n".join(lines) + "\n"
+
+
+def validate_matrix_coverage(matrix_rows, scope_or_change_repos, covered_spec_items, label="contract_matrix"):
+    covered_repos = set()
+    for row in matrix_rows:
+        covered_repos.update(row.get("repos") or [])
+    missing_repos = sorted(set(scope_or_change_repos) - covered_repos)
+    if missing_repos:
+        raise ContractError(f"{label}: every change repo needs at least one matrix row; uncovered repos: {missing_repos}")
+    missing_items = [item for item in covered_spec_items
+                     if not any(matrix_row_referenced(row, item) for row in matrix_rows)]
+    if missing_items:
+        raise ContractError(f"{label}: spec items marked covered must be referenced by a row: {sorted(missing_items)}")
+
+
+def validate_impact_map(document, workspace_root, inventory, workspace_config, check_ids,
+                        enforce_matrix=False, declared_checks=None, check_templates=None):
     if not isinstance(document, dict):
         raise ContractError("discovery impact map must be a JSON object")
-    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks"}
+    allowed_top = {"summary", "repos", "spec_gaps", "spec_item_coverage", "contract_matrix", "checks",
+                   "generated_checks", "unmatched_check_repos"}
     if set(document) - allowed_top:
         raise ContractError(f"impact map has unsupported keys: {sorted(set(document) - allowed_top)}")
     summary_raw = document.get("summary")
     if summary_raw is not None and (not isinstance(summary_raw, str) or not summary_raw.strip()):
         raise ContractError("impact map summary must be a non-empty string when present")
     summary_text = summary_raw.strip() if isinstance(summary_raw, str) else ""
+    gen_acc = {c["id"]: copy.deepcopy(c) for c in document.get("generated_checks") or []
+               if isinstance(c, dict) and c.get("id")}
+    unmatched_repos = set(document.get("unmatched_check_repos") or [])
+    top_known_ids = set(check_ids) | {c["id"] for c in (declared_checks or []) if isinstance(c, dict) and c.get("id")} \
+        | set(gen_acc)
     top_checks = document.get("checks")
     if top_checks is not None and (not isinstance(top_checks, list) or not top_checks
-                                   or any(not isinstance(c, str) or c not in check_ids for c in top_checks)):
+                                   or any(not isinstance(c, str) or c not in top_known_ids for c in top_checks)):
         raise ContractError("impact map top-level checks must be a non-empty list of declared check IDs")
     raw_rows = document.get("repos")
     if not isinstance(raw_rows, list):
@@ -8798,18 +11612,21 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
     gaps = []
     for gap in raw_gaps:
         if not isinstance(gap, dict) or not isinstance(gap.get("question"), str) or not gap["question"].strip() \
-                or set(gap) - {"id", "question"}:
+                or set(gap) - {"id", "question", "spec_ref"}:
             raise ContractError("each spec_gaps item must be {question} or {id, question} with non-empty strings")
         norm_gap = {"question": gap["question"].strip()}
         if "id" in gap:
             if not isinstance(gap["id"], str) or not gap["id"].strip():
                 raise ContractError("spec_gaps id must be a non-empty string when present")
             norm_gap["id"] = gap["id"].strip()
+        if "spec_ref" in gap and isinstance(gap["spec_ref"], str) and gap["spec_ref"].strip():
+            norm_gap["spec_ref"] = gap["spec_ref"].strip()
         gaps.append(norm_gap)
 
     allowed_row_keys = {"repo", "disposition", "reason", "evidence", "allowed_writes", "expected_branch",
                         "base_branch", "depends_on", "checks", "notes", "instruction", "commit_title",
-                        "no_changes_reason", "spec_items"}
+                        "no_changes_reason", "spec_items", "publish_after", "baseline_may_fail", "document_paths",
+                        "allow_public_repo", "check_template", "check_params"}
     normalized_rows = []
     seen_repos = set()
     for row in raw_rows:
@@ -8848,12 +11665,26 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
         base_branch = row.get("base_branch") or workspace_config.get("default_base_branch")
         if base_branch is not None and (not isinstance(base_branch, str) or not base_branch.strip()):
             raise ContractError(f"base_branch must be non-empty for {rel}")
-        row_checks = row.get("checks")
-        if row_checks is None:
-            row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
-        if not isinstance(row_checks, list) or not row_checks \
-                or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
-            raise ContractError(f"change row checks must be non-empty declared check IDs for {rel}")
+        if declared_checks is None:
+            row_checks = row.get("checks")
+            if row_checks is None:
+                row_checks = list(top_checks) if top_checks else sorted(check_ids)[:1]
+            if not isinstance(row_checks, list) or not row_checks \
+                    or any(not isinstance(c, str) or c not in check_ids for c in row_checks):
+                raise ContractError(f"change row checks must be non-empty declared check IDs for {rel}")
+        else:
+            pool = list(declared_checks) + list(gen_acc.values())
+            row_checks, new_gen, unmatched_row = resolve_repo_row_checks(
+                rel, row.get("checks"), top_checks, check_ids, pool, workspace_root, inventory,
+                templates=check_templates, check_template=row.get("check_template"),
+                check_params=row.get("check_params"))
+            for gcheck in new_gen:
+                gen_acc[gcheck["id"]] = gcheck
+            if unmatched_row:
+                unmatched_repos.add(rel)
+                row_checks = []
+            else:
+                unmatched_repos.discard(rel)
         depends = row.get("depends_on") or []
         if not isinstance(depends, list) or any(not isinstance(d, str) or not d.strip() for d in depends):
             raise ContractError(f"depends_on must be an array of repo strings for {rel}")
@@ -8878,12 +11709,36 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
                     raise ContractError(f"commit_title must be single-line for {rel}")
                 if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
                     raise ContractError(f"commit_title must be an English ASCII string for {rel}")
+                if optional_key == "commit_title" and commit_title_trace_violations(value.strip(), rel):
+                    raise ContractError(f"commit_title for {rel} contains forbidden process trace values: {value.strip()!r}")
                 norm[optional_key] = value.strip()
+        if "publish_after" in row:
+            if type(row["publish_after"]) is not bool:
+                raise ContractError(f"publish_after must be a boolean for {rel}")
+            if row["publish_after"]:
+                norm["publish_after"] = True
+        if "baseline_may_fail" in row:
+            bmf = row["baseline_may_fail"]
+            allowed_bmf = (set(check_ids) | top_known_ids | set(gen_acc)) if declared_checks is not None \
+                else set(check_ids)
+            if not isinstance(bmf, list) or any(c not in allowed_bmf for c in bmf):
+                raise ContractError(f"baseline_may_fail must list declared check IDs for {rel}")
+            norm["baseline_may_fail"] = sorted(set(bmf))
         if "spec_items" in row:
             if not isinstance(row["spec_items"], list) or any(not isinstance(s, str) or not s.strip()
                                                              for s in row["spec_items"]):
                 raise ContractError(f"spec_items must be non-empty strings for {rel}")
             norm["spec_items"] = list(dict.fromkeys(s.strip() for s in row["spec_items"]))
+        if "document_paths" in row:
+            if not isinstance(row["document_paths"], list) or not row["document_paths"] \
+                    or any(not isinstance(p, str) or not p.strip() for p in row["document_paths"]):
+                raise ContractError(f"document_paths must be non-empty strings for {rel}")
+            norm["document_paths"] = sorted(set(p.strip() for p in row["document_paths"]))
+        if "allow_public_repo" in row:
+            if type(row["allow_public_repo"]) is not bool:
+                raise ContractError(f"allow_public_repo must be a boolean for {rel}")
+            if row["allow_public_repo"]:
+                norm["allow_public_repo"] = True
         normalized_rows.append(norm)
 
     map_row_repos = {r["repo"] for r in normalized_rows}
@@ -8910,15 +11765,24 @@ def validate_impact_map(document, workspace_root, inventory, workspace_config, c
     required_spec_items = workspace_config.get("required_coverage_spec_items") or []
     spec_items = normalize_spec_item_coverage(spec_items_raw, required_spec_items, inventory)
     matrix_rows = document.get("contract_matrix") or []
-    if not isinstance(matrix_rows, list):
-        raise ContractError("contract_matrix in impact map must be an array")
-    for mrow in matrix_rows:
-        if not isinstance(mrow, dict) or not set(CONTRACT_MATRIX_ROW_KEYS) <= set(mrow) \
-                or not isinstance(mrow.get("id"), str) or not mrow["id"]:
-            raise ContractError("each contract_matrix row needs all CONTRACT_MATRIX_ROW_KEYS and non-empty id")
+    if enforce_matrix:
+        matrix_rows = normalize_matrix_rows(matrix_rows, inventory, require_repos=True)
+        change_rels = [r["repo"] for r in normalized_rows if r["disposition"] == "change"]
+        covered_items = [s["item"] for s in spec_items if s.get("disposition") == "covered"]
+        validate_matrix_coverage(matrix_rows, change_rels, covered_items)
+    else:
+        if not isinstance(matrix_rows, list):
+            raise ContractError("contract_matrix in impact map must be an array")
+        for mrow in matrix_rows:
+            if not isinstance(mrow, dict) or not set(CONTRACT_MATRIX_ROW_KEYS) <= set(mrow) \
+                    or not isinstance(mrow.get("id"), str) or not mrow["id"]:
+                raise ContractError("each contract_matrix row needs all CONTRACT_MATRIX_ROW_KEYS and non-empty id")
     return {"summary": summary_text or f"Impact map covering {len(normalized_rows)} repositories",
             "repos": sorted(normalized_rows, key=lambda r: r["repo"]),
-            "spec_gaps": gaps, "spec_item_coverage": spec_items, "contract_matrix": matrix_rows}
+            "spec_gaps": gaps, "spec_item_coverage": spec_items, "contract_matrix": matrix_rows,
+            "generated_checks": [gen_acc[k] for k in sorted(gen_acc)],
+            "unmatched_check_repos": sorted(unmatched_repos & {r["repo"] for r in normalized_rows
+                                                              if r["disposition"] == "change"})}
 
 
 def normalize_assumptions(raw_items, label="assumptions"):
@@ -8972,10 +11836,43 @@ def canonical_digest(payload):
     return hashlib.sha256(data).hexdigest()
 
 
-def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_ids, expansion=False):
+def diff_contract_matrix_rows(before_rows, after_rows):
+    before = {r["id"]: r for r in before_rows or []}
+    after = {r["id"]: r for r in after_rows or []}
+    diff = []
+    for rid in sorted(set(before) | set(after)):
+        if rid not in before:
+            diff.append({"id": rid, "change": "added", "row": copy.deepcopy(after[rid])})
+        elif rid not in after:
+            diff.append({"id": rid, "change": "removed", "row": copy.deepcopy(before[rid])})
+        elif before[rid] != after[rid]:
+            fields = sorted(k for k in set(before[rid]) | set(after[rid]) if before[rid].get(k) != after[rid].get(k))
+            diff.append({"id": rid, "change": "modified", "fields": fields,
+                         "before": {k: copy.deepcopy(before[rid].get(k)) for k in fields},
+                         "after": {k: copy.deepcopy(after[rid].get(k)) for k in fields}})
+    return diff
+
+
+def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_ids, expansion=False,
+                           declared_checks=None, check_templates=None):
+    gen_pool = {}
+    if declared_checks is not None:
+        for source in (state.get("generated_checks") or [],
+                       (state.get("impact_map") or {}).get("generated_checks") or [],
+                       (state.get("scope") or {}).get("generated_checks") or []):
+            for gc in source:
+                if isinstance(gc, dict) and gc.get("id"):
+                    gen_pool.setdefault(gc["id"], gc)
+    all_map = dict(gen_pool)
+    for c in (declared_checks or []):
+        if isinstance(c, dict) and c.get("id"):
+            all_map[c["id"]] = c
+    used_generated = {}
+    all_known_ids = set(check_ids) | set(all_map)
     if not isinstance(scope_doc, dict):
         raise ContractError("scope file must be a JSON object")
-    allowed_top = {"repos", "assumptions", "spec_item_coverage", "spec_gap_policy", "rebaseline", "coverage_notes"}
+    allowed_top = {"repos", "assumptions", "spec_item_coverage", "spec_gap_policy", "rebaseline", "coverage_notes",
+                   "contract_matrix", "confirmed_examples", "question_dispositions", "accepted_findings"}
     if set(scope_doc) - allowed_top:
         raise ContractError(f"scope file has unsupported keys: {sorted(set(scope_doc) - allowed_top)}")
     raw_repos = scope_doc.get("repos")
@@ -8985,7 +11882,8 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
     merged = {rel: dict(entry) for rel, entry in old_repos.items()} if expansion else {}
 
     allowed_repo_keys = {"repo", "expected_branch", "base_branch", "allowed_writes", "checks", "depends_on",
-                         "notes", "instruction", "commit_title", "no_changes_reason", "spec_items"}
+                         "notes", "instruction", "commit_title", "no_changes_reason", "spec_items",
+                         "publish_after", "baseline_may_fail", "document_paths", "allow_public_repo"}
     delta_rels = []
     for raw in raw_repos:
         if not isinstance(raw, dict) or set(raw) - allowed_repo_keys:
@@ -9014,11 +11912,41 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
             raise ContractError(f"base_branch must be a non-empty string for {rel}")
         patterns = raw.get("allowed_writes", prior.get("allowed_writes"))
         patterns = validate_allowed_write_patterns(patterns, f"allowed_writes[{rel}]")
-        checks = raw.get("checks", prior.get("checks"))
-        if not isinstance(checks, list) or not checks \
-                or any(not isinstance(c, str) or c not in check_ids for c in checks):
-            raise ContractError(f"checks must be non-empty declared check IDs for {rel}")
+        if declared_checks is None:
+            checks = raw.get("checks", prior.get("checks"))
+            if not isinstance(checks, list) or not checks \
+                    or any(not isinstance(c, str) or c not in check_ids for c in checks):
+                raise ContractError(f"checks must be non-empty declared check IDs for {rel}")
+        else:
+            raw_row_checks = raw.get("checks") if "checks" in raw else None
+            if raw_row_checks is not None:
+                if not isinstance(raw_row_checks, list):
+                    raise ContractError(f"checks must be an array of check IDs for {rel}")
+                for c in raw_row_checks:
+                    _validate_row_check_choice(c, rel, all_map, check_ids, inventory)
+            if raw_row_checks:
+                checks = list(raw_row_checks)
+            else:
+                cand_from_map = None
+                if expansion and prior.get("checks"):
+                    cand_from_map = list(prior["checks"])
+                checks, new_gen, unmatched_scope = resolve_repo_row_checks(
+                    rel, cand_from_map, None, check_ids, list(all_map.values()),
+                    state.get("workspace_root") or "", inventory, templates=check_templates)
+                for gc in new_gen:
+                    all_map[gc["id"]] = gc
+                    used_generated[gc["id"]] = gc
+                all_known_ids.update(g["id"] for g in new_gen)
+                if unmatched_scope or not checks:
+                    raise ContractError(
+                        f"no matching check template or declared check for repository {rel}: add an explicit "
+                        f"contract check for {rel} or remove {rel} from approved scope (see Phase 0 question)")
         merged_checks = sorted(set(checks) | (set(prior.get("checks") or []) if expansion and rel in old_repos else set()))
+        if declared_checks is not None:
+            for c in merged_checks:
+                _validate_row_check_choice(c, rel, all_map, check_ids, inventory)
+                if c in used_generated or all_map[c].get("generated"):
+                    used_generated[c] = all_map[c]
         merged_patterns = list(dict.fromkeys(
             (prior.get("allowed_writes") or []) + patterns)) if expansion and rel in old_repos else patterns
         raw_deps = raw.get("depends_on", prior.get("depends_on") or [])
@@ -9042,16 +11970,59 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                     raise ContractError(f"commit_title must be single-line for {rel}")
                 if optional_key == "commit_title" and (not value.isascii() or not re.search(r"[A-Za-z]", value)):
                     raise ContractError(f"commit_title must be an English ASCII string for {rel}")
+                if optional_key == "commit_title" and commit_title_trace_violations(
+                        value.strip(), rel, run_id=state.get("run_id"), state_dir=state.get("state_dir")):
+                    raise ContractError(f"commit_title for {rel} contains forbidden process trace values: {value.strip()!r}")
                 entry[optional_key] = value.strip()
         if "spec_items" in raw or "spec_items" in prior:
             sitems = raw.get("spec_items", prior.get("spec_items") or [])
             if not isinstance(sitems, list) or any(not isinstance(s, str) or not s.strip() for s in sitems):
                 raise ContractError(f"spec_items must be non-empty strings for {rel}")
             entry["spec_items"] = sorted(set(sitems))
+        pub_after = raw.get("publish_after", prior.get("publish_after"))
+        if pub_after is not None:
+            if type(pub_after) is not bool:
+                raise ContractError(f"publish_after must be a boolean for {rel}")
+            if pub_after:
+                entry["publish_after"] = True
+        bmf = raw.get("baseline_may_fail", prior.get("baseline_may_fail"))
+        if bmf is not None:
+            known_bmf = all_known_ids if declared_checks is not None else check_ids
+            if not isinstance(bmf, list) or any(c not in known_bmf for c in bmf):
+                raise ContractError(f"baseline_may_fail must list declared check IDs for {rel}")
+            entry["baseline_may_fail"] = sorted(set(bmf))
+        doc_paths = raw.get("document_paths", prior.get("document_paths"))
+        if doc_paths is not None:
+            if not isinstance(doc_paths, list) or not doc_paths \
+                    or any(not isinstance(p, str) or not p.strip() for p in doc_paths):
+                raise ContractError(f"document_paths must be non-empty strings for {rel}")
+            entry["document_paths"] = sorted(set(p.strip() for p in doc_paths))
+        allow_pub = raw.get("allow_public_repo", prior.get("allow_public_repo", False))
+        if type(allow_pub) is not bool:
+            raise ContractError(f"allow_public_repo must be a boolean for {rel}")
+        if allow_pub:
+            entry["allow_public_repo"] = True
+        ws_root_for_remote = state.get("workspace_root")
+        if ws_root_for_remote:
+            repo_abs = os.path.realpath(os.path.join(ws_root_for_remote, rel))
+            try:
+                sd_publication_boundary.check_public_remote_allowed(repo_abs, allow_pub)
+            except ValueError as exc:
+                raise ContractError(str(exc)) from exc
         merged[rel] = entry
 
     all_repos = [merged[k] for k in sorted(merged)]
     all_names = {r["repo"] for r in all_repos}
+    if declared_checks is not None:
+        for wid in workspace_config.get("wave_gate_checks") or []:
+            wc = all_map.get(wid)
+            if wc is None:
+                raise ContractError(f"wave_gate_checks entry {wid} is not a known check at approval")
+            if wc.get("repo") not in WORKSPACE_CHECK_REPO_VALUES:
+                target = resolve_repo_name(wc.get("repo"), inventory) or wc.get("repo")
+                if target not in all_names:
+                    raise ContractError(f"wave_gate_checks entry {wid} targets repository {target} outside "
+                                        f"approved scope")
     for entry in all_repos:
         unresolved = sorted(set(entry["depends_on"]) - all_names)
         if unresolved:
@@ -9067,6 +12038,104 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
             assumptions = new_assumptions
     else:
         assumptions = copy.deepcopy(state.get("assumptions") or []) if expansion else []
+
+    pipeline_v2 = state.get("phase0_pipeline_version") == 2
+    confirmed_examples = copy.deepcopy(state.get("confirmed_examples") or [])
+    question_dispositions = copy.deepcopy(state.get("question_dispositions") or [])
+    deferred_row_ids = list(state.get("deferred_row_ids") or [])
+    owner_matrix_diff = None
+    if pipeline_v2 and not expansion:
+        examples_state = state.get("phase0_examples") or []
+        raw_conf = scope_doc.get("confirmed_examples")
+        known_ids = {e["id"] for e in examples_state}
+        if raw_conf is True:
+            conf_set = set(known_ids)
+        elif isinstance(raw_conf, list):
+            conf_set = set()
+            for item in raw_conf:
+                key = item
+                if type(item) is int and 1 <= item <= len(examples_state):
+                    key = examples_state[item - 1]["id"]
+                if not isinstance(key, str) or key not in known_ids:
+                    raise ContractError(f"confirmed_examples references unknown example: {item!r}")
+                conf_set.add(key)
+        else:
+            conf_set = set()
+        missing_conf = [e["id"] for e in examples_state if e["id"] not in conf_set]
+        if missing_conf or not isinstance(raw_conf, (list, bool)):
+            raise ContractError("approval refused while worked examples are unconfirmed; confirm them via "
+                                f"confirmed_examples (missing: {missing_conf or 'all'})")
+        confirmed_examples = []
+        for ex in examples_state:
+            frozen = copy.deepcopy(ex)
+            frozen["confirmed"] = True
+            confirmed_examples.append(frozen)
+
+        open_gaps = state.get("spec_gaps") or []
+        raw_qd = scope_doc.get("question_dispositions")
+        if raw_qd is None and not open_gaps:
+            raw_qd = []
+        if not isinstance(raw_qd, list):
+            raise ContractError("question_dispositions array is required for every open question")
+        by_key = {}
+        for d in raw_qd:
+            if not isinstance(d, dict):
+                raise ContractError("question_dispositions entries must be objects")
+            key = d.get("id") or d.get("gap_id") or d.get("question")
+            if not isinstance(key, str) or not key.strip():
+                raise ContractError("each question_dispositions entry needs id or question")
+            if key.strip() in by_key:
+                raise ContractError(f"duplicate question disposition for: {key.strip()}")
+            by_key[key.strip()] = d
+        open_keys = {g.get("id") or g["question"] for g in open_gaps} | {g["question"] for g in open_gaps}
+        unknown_qd = sorted(k for k in by_key if k not in open_keys)
+        if unknown_qd:
+            raise ContractError(f"question_dispositions references unknown open question keys: {unknown_qd}")
+        question_dispositions = []
+        extra_assumptions = []
+        deferred_targets = {}
+        for gap in open_gaps:
+            gid = gap.get("id") or gap["question"]
+            d = by_key.get(gid) or by_key.get(gap["question"])
+            if d is None:
+                raise ContractError(f"open question has no owner disposition: {gid} ({gap['question']})")
+            disp = d.get("disposition")
+            if disp in ("accepted_assumption", "assumed"):
+                disp = "assumption"
+            if disp not in ("answered", "assumption", "deferred"):
+                raise ContractError(f"question {gid} disposition must be answered, assumption or deferred")
+            answer = d.get("answer") if isinstance(d.get("answer"), str) else ""
+            reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
+            if disp in ("answered", "assumption"):
+                value = (answer or reason).strip()
+                if not value:
+                    raise ContractError(f"question {gid} {disp} disposition requires a non-empty answer")
+                entry = {"id": gid, "question": gap["question"], "disposition": disp, "answer": value}
+                extra_assumptions.append({"id": gid, "question": gap["question"], "answer": value})
+            else:
+                if not reason.strip():
+                    raise ContractError(f"deferred question {gid} requires a non-empty reason")
+                affects = d.get("affects_rows")
+                if not isinstance(affects, list) or not affects:
+                    raise ContractError(f"deferred question {gid} must list non-empty affects_rows")
+                entry = {"id": gid, "question": gap["question"], "disposition": "deferred",
+                         "reason": reason.strip(), "affects_rows": sorted(set(affects))}
+                deferred_targets[gid] = affects
+            question_dispositions.append(entry)
+        deferred_row_ids = []
+        for d in question_dispositions:
+            if d["disposition"] == "deferred":
+                for rid in deferred_targets[d["id"]]:
+                    if rid not in deferred_row_ids:
+                        deferred_row_ids.append(rid)
+        deferred_row_ids = sorted(deferred_row_ids)
+        merged_assumptions = list(assumptions)
+        seen_ass = {(a.get("question"), a.get("answer")) for a in merged_assumptions}
+        for a in extra_assumptions:
+            if (a["question"], a["answer"]) not in seen_ass:
+                merged_assumptions.append(a)
+                seen_ass.add((a["question"], a["answer"]))
+        assumptions = merged_assumptions
 
     spec_gap_policy = scope_doc.get("spec_gap_policy") or (
         state.get("spec_gap_policy") if expansion else None) or workspace_config["spec_gap_policy"]
@@ -9104,6 +12173,77 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                        for ev in evidence]
             coverage_notes[rel] = {"reason": note["reason"].strip(), "evidence": norm_ev}
 
+    matrix_binding = bool((state.get("policies") or {}).get("matrix_binding"))
+    base_matrix = state.get("contract_matrix") \
+        or (state.get("impact_map") or {}).get("contract_matrix") or []
+    raw_matrix = scope_doc.get("contract_matrix")
+    matrix_rows = None
+    if matrix_binding:
+        matrix_rows = normalize_matrix_rows(raw_matrix if raw_matrix is not None else base_matrix,
+                                            inventory, require_repos=True)
+        if expansion:
+            new_by_id = {r["id"]: r for r in matrix_rows}
+            for old in base_matrix:
+                if new_by_id.get(old["id"]) != old:
+                    raise ContractError(f"scope expansion may add matrix rows but must not change existing row: {old['id']}")
+        if not (expansion and raw_matrix is None):
+            covered_items = [s["item"] for s in spec_items if s.get("disposition") == "covered"]
+            validate_matrix_coverage(matrix_rows, all_names, covered_items)
+    elif raw_matrix is not None:
+        matrix_rows = raw_matrix if not raw_matrix else normalize_matrix_rows(
+            raw_matrix, inventory, require_repos=False)
+    else:
+        matrix_rows = copy.deepcopy(base_matrix)
+
+    if pipeline_v2 and not expansion:
+        matrix_id_set = {r["id"] for r in matrix_rows or []}
+        for entry in question_dispositions:
+            if entry["disposition"] == "deferred":
+                for rid in entry["affects_rows"]:
+                    if rid not in matrix_id_set:
+                        raise ContractError(f"deferred question {entry['id']} affects_rows references "
+                                            f"unknown matrix row: {rid}")
+        accepted_rows = (state.get("chief_acceptance") or {}).get("accepted_matrix") or base_matrix or []
+        owner_matrix_diff = diff_contract_matrix_rows(accepted_rows, matrix_rows or [])
+
+    pend = state.get("pending_owner_action") or {}
+    from_p0_blocked = pend.get("kind") == "phase0_blocked" and not expansion
+    accepted_findings = []
+    raw_af = scope_doc.get("accepted_findings")
+    if raw_af is not None:
+        if not isinstance(raw_af, list):
+            raise ContractError("accepted_findings must be an array of {id, reason} objects")
+        seen_af = set()
+        for item in raw_af:
+            if not isinstance(item, dict) or set(item) - {"id", "reason"} \
+                    or not isinstance(item.get("id"), str) or not item["id"].strip() \
+                    or not isinstance(item.get("reason"), str) or not item["reason"].strip():
+                raise ContractError("each accepted_findings entry requires non-empty id and reason strings only")
+            aid = item["id"].strip()
+            if aid in seen_af:
+                raise ContractError(f"duplicate accepted_findings id: {aid}")
+            seen_af.add(aid)
+            accepted_findings.append({"id": aid, "reason": item["reason"].strip()})
+        accepted_findings.sort(key=lambda x: x["id"])
+    if from_p0_blocked:
+        impact = state.get("impact_map") if isinstance(state.get("impact_map"), dict) else {}
+        impact_repos = impact.get("repos")
+        matrix_for_map = state.get("contract_matrix") or impact.get("contract_matrix") or []
+        change_rows = [r for r in (impact_repos or []) if isinstance(r, dict) and r.get("disposition") == "change"] \
+            if isinstance(impact_repos, list) else []
+        if not isinstance(impact_repos, list) or not change_rows or not matrix_for_map:
+            raise ContractError("approve-scope from phase0_blocked is not offered when no valid impact map and matrix exist")
+        open_f_ids = sorted({str(f.get("id")) for f in (pend.get("findings") or [])
+                             if isinstance(f, dict) and f.get("id") is not None and str(f.get("id")).strip()})
+        given_af_ids = {a["id"] for a in accepted_findings}
+        missing_af = sorted(set(open_f_ids) - given_af_ids)
+        extra_af = sorted(given_af_ids - set(open_f_ids))
+        if missing_af or extra_af:
+            raise ContractError("accepted_findings must list exactly every open blocking finding of this phase0_blocked stop "
+                                f"(missing={missing_af}, unknown={extra_af})")
+    elif raw_af:
+        raise ContractError("accepted_findings is only accepted when approving from a phase0_blocked owner stop")
+
     scope_payload = {"repos": all_repos, "spec_item_coverage": spec_items}
     rebaseline = bool(scope_doc.get("rebaseline", False))
     target_version = int(state.get("scope_version") or 0) + 1
@@ -9111,10 +12251,33 @@ def build_normalized_scope(scope_doc, state, inventory, workspace_config, check_
                       "coverage_notes": coverage_notes,
                       "spec_gap_policy": spec_gap_policy, "scope_version": target_version,
                       "spec_version": state.get("spec_version", 1), "rebaseline": rebaseline}
+    if accepted_findings:
+        digest_payload["accepted_findings"] = accepted_findings
+    if declared_checks is not None and used_generated:
+        digest_payload["generated_checks"] = [used_generated[k] for k in sorted(used_generated)]
+    matrix_digest = canonical_digest(matrix_rows)
+    if matrix_binding or raw_matrix is not None:
+        digest_payload["contract_matrix_sha256"] = matrix_digest
+    if pipeline_v2 and not expansion:
+        digest_payload["confirmed_examples_sha256"] = canonical_digest(confirmed_examples)
+        digest_payload["question_dispositions"] = question_dispositions
+        digest_payload["deferred_row_ids"] = deferred_row_ids
+        digest_payload["owner_matrix_diff"] = owner_matrix_diff or []
+    scope_sha = canonical_digest(digest_payload)
     return {"scope": scope_payload, "assumptions": assumptions, "spec_item_coverage": spec_items,
             "spec_gap_policy": spec_gap_policy, "coverage_notes": coverage_notes,
             "scope_version": target_version, "rebaseline": rebaseline,
-            "scope_sha256": canonical_digest(digest_payload)}
+            "contract_matrix": matrix_rows, "contract_matrix_sha256": matrix_digest,
+            "matrix_binding": matrix_binding,
+            "confirmed_examples": confirmed_examples, "question_dispositions": question_dispositions,
+            "deferred_row_ids": deferred_row_ids, "owner_matrix_diff": owner_matrix_diff or [],
+            "owner_approval_digest": canonical_digest({"scope_sha256": scope_sha,
+                                                       "owner_matrix_diff": owner_matrix_diff or [],
+                                                       "assumptions": assumptions}),
+            "accepted_findings": accepted_findings,
+            "generated_checks": [used_generated[k] for k in sorted(used_generated)]
+            if declared_checks is not None else [],
+            "scope_sha256": scope_sha}
 
 
 def porcelain_paths(z_text):
@@ -9268,6 +12431,7 @@ class WorkspaceDelivery(Delivery):
             saved_orig = load_json(saved_state_file).get("contract_path")
             if isinstance(saved_orig, str) and os.path.isabs(saved_orig):
                 contract_base_dir = os.path.dirname(os.path.realpath(saved_orig))
+        _load_operator_profile_checked()
         self.contract = validate_contract(source, contract_base_dir,
                                           enforce_reviewer_floor=floor)
         if not self.contract.get("workspace_root"):
@@ -9278,6 +12442,10 @@ class WorkspaceDelivery(Delivery):
         self.state_dir = resolved_state_dir
         if same_or_inside(self.state_dir, self.workspace_root):
             raise ContractError("state directory must be outside workspace_root")
+        try:
+            sd_publication_boundary.ensure_outside_git_worktree(self.state_dir)
+        except ValueError as exc:
+            raise ContractError(str(exc)) from exc
         if os.path.islink(os.path.abspath(os.path.expanduser(state_dir))):
             raise ContractError("state directory must not be a symlink")
         if os.path.isdir(self.state_dir) and not os.path.exists(os.path.join(self.state_dir, "state.json")):
@@ -9300,9 +12468,14 @@ class WorkspaceDelivery(Delivery):
             labeled_specs.append(("controller", self.contract["controller"]))
         labeled_specs += [("executor", self.contract["executor"]), ("discovery", self.contract["discovery"])]
         labeled_specs += [(f"reviewer {r['id']}", r) for r in self.contract["reviewers"]]
+        if self.contract.get("architect"):
+            labeled_specs.append(("architect", self.contract["architect"]))
         validate_home_boundaries([s["home"] for _l, s in labeled_specs], self.workspace_root, self.state_dir)
 
     def prepare_homes(self):
+        dh = default_cli_home_problems(self.contract)
+        if dh:
+            raise ContractError("\n".join(dh))
         specs = []
         labels = []
         if self.contract.get("controller") is not None:
@@ -9310,6 +12483,9 @@ class WorkspaceDelivery(Delivery):
             labels.append("controller")
         specs += [self.contract["executor"], self.contract["discovery"]]
         labels += ["executor", "discovery"]
+        if self.contract.get("architect"):
+            specs.append(self.contract["architect"])
+            labels.append("architect")
         for reviewer in self.contract["reviewers"]:
             specs.append(reviewer)
             labels.append(f"reviewer {reviewer['id']}")
@@ -9323,18 +12499,19 @@ class WorkspaceDelivery(Delivery):
             if not os.path.isdir(home) or os.path.islink(home):
                 raise ContractError(f"isolated CLI home is missing or is a symlink: {home}")
             mode = os.stat(home, follow_symlinks=False).st_mode & 0o777
-            if mode & 0o077:
-                raise ContractError(f"isolated CLI home must be owner-only: {home}")
+            if mode != 0o700:
+                raise ContractError(f"isolated CLI home must have mode 0700: {home}")
+            if not offline_fake_enabled() and not os.listdir(home):
+                raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
+        for spec, label in zip(specs, labels):
             if role_cli(spec, label) == "kimi":
-                config = os.path.join(home, "config.toml")
+                config = os.path.join(spec["home"], "config.toml")
                 if os.path.isfile(config) and not os.path.islink(config):
                     with open(config, encoding="utf-8") as stream:
                         text = stream.read()
                     cleaned = strip_kimi_hooks(text)
                     if cleaned != text:
                         write_kimi_config_atomic(config, cleaned)
-            if not offline_fake_enabled() and not os.listdir(home):
-                raise ContractError(f"real CLI home must contain owner-prepared native authentication/configuration: {home}")
         if not offline_fake_enabled():
             for spec, label in zip(specs, labels):
                 if role_cli(spec, label) == "kimi" and spec.get("service_type") is not None:
@@ -9353,7 +12530,9 @@ class WorkspaceDelivery(Delivery):
                 "declared_evidence_gaps": copy.deepcopy(self.contract.get("declared_evidence_gaps") or []),
                 "workspace_root": self.workspace_root, "repository": self.workspace_root,
                 "assumptions": copy.deepcopy(self.state.get("assumptions") or []) if self.state else [],
-                "spec_gaps": copy.deepcopy(self.state.get("spec_gaps") or []) if self.state else []}
+                "spec_gaps": copy.deepcopy(self.state.get("spec_gaps") or []) if self.state else [],
+                "owner_accepted_phase0_findings": copy.deepcopy(
+                    (self.state or {}).get("accepted_phase0_findings") or [])}
         if kind == "reviewer":
             base["spec_sources"] = copy.deepcopy(self.state.get("spec_sources") or []) if self.state else []
             base["review_context"] = copy.deepcopy(self.contract["review_context"])
@@ -9362,6 +12541,12 @@ class WorkspaceDelivery(Delivery):
                             "Changes are already in worktrees; review the provided baseline diff and actual files.")
             if self.state and self.state.get("scope"):
                 base["scope"] = copy.deepcopy(self.state["scope"])
+            base["contract_matrix"] = copy.deepcopy((self.state or {}).get("contract_matrix") or [])
+            base["confirmed_examples"] = copy.deepcopy((self.state or {}).get("confirmed_examples") or [])
+            base["deferred_row_ids"] = copy.deepcopy((self.state or {}).get("deferred_row_ids") or [])
+            base["baseline_checks"] = {k: {"exit_code": v.get("exit_code"), "argv": v.get("argv"),
+                                           "cwd": v.get("cwd"), "baseline_may_fail": v.get("baseline_may_fail")}
+                                       for k, v in ((self.state or {}).get("baseline_checks") or {}).items()}
         elif kind == "executor":
             scope_repo = next((r for r in (self.state.get("scope") or {}).get("repos") or []
                                if r["repo"] == repo_rel), None)
@@ -9371,9 +12556,16 @@ class WorkspaceDelivery(Delivery):
             base["repository"] = repo_abs
             base["repo"] = repo_rel
             base["allowed_writes"] = copy.deepcopy(scope_repo["allowed_writes"])
+            base["document_paths"] = copy.deepcopy(scope_repo.get("document_paths") or [])
+            own_and_dep = {repo_rel} | set(scope_repo.get("depends_on") or [])
+            matrix_rows = [r for r in ((self.state or {}).get("contract_matrix") or [])
+                           if own_and_dep & set(r.get("repos") or [repo_rel])]
+            base["contract_matrix"] = copy.deepcopy(matrix_rows)
+            base["confirmed_examples"] = copy.deepcopy((self.state or {}).get("confirmed_examples") or [])
+            base["deferred_row_ids"] = copy.deepcopy((self.state or {}).get("deferred_row_ids") or [])
             allowed_check_ids = set(scope_repo["checks"])
             base["definition_of_done"] = {
-                "checks": [copy.deepcopy(c) for c in self.contract["definition_of_done"]["checks"]
+                "checks": [copy.deepcopy(c) for c in self.effective_checks()
                            if c["id"] in allowed_check_ids],
                 "artifacts": [],
             }
@@ -9384,8 +12576,20 @@ class WorkspaceDelivery(Delivery):
             raise DeliveryError(f"unsupported workspace role contract projection: {kind}")
         return base
 
+    def effective_checks(self):
+        base = list((self.contract.get("definition_of_done") or {}).get("checks") or [])
+        out = {c["id"]: copy.deepcopy(c) for c in base if isinstance(c, dict) and c.get("id")}
+        sources = [self.state.get("generated_checks") or [],
+                   (self.state.get("impact_map") or {}).get("generated_checks") or [],
+                   (self.state.get("scope") or {}).get("generated_checks") or []]
+        for gen_list in sources:
+            for gc in gen_list:
+                if isinstance(gc, dict) and gc.get("id"):
+                    out.setdefault(gc["id"], copy.deepcopy(gc))
+        return [out[k] for k in sorted(out)]
+
     def check_ids_list(self):
-        return {c["id"] for c in self.contract["definition_of_done"]["checks"]}
+        return {c["id"] for c in self.effective_checks()}
 
     def finish_initialization(self):
         contract_copy = os.path.join(self.state_dir, "contract.json")
@@ -9415,6 +12619,10 @@ class WorkspaceDelivery(Delivery):
         self.state["coverage_table"] = []
         self.state["coverage_ok"] = False
         self.state["external_status_deltas"] = {}
+        self.state["review_bases"] = {}
+        self.state["publish_passes"] = {}
+        self.state["publish_queue"] = []
+        self.state["published_versions"] = {}
         self.state["discovery_turns"] = 0
         self.state["discovery_protocol_failures"] = 0
         self.state["discovery_correction"] = None
@@ -9432,6 +12640,15 @@ class WorkspaceDelivery(Delivery):
                      "inventory_count": len(inventory)})
         self.state["workspace_initialized"] = True
         self.state["workspace_root"] = self.workspace_root
+        if self.policy("phase0_flow") == "pipeline":
+            self.state["phase0_pipeline_version"] = 2
+            self.state["phase0_step"] = "analysts"
+            self.state["phase0_correction_rounds"] = 0
+            self.state["analyst_lanes"] = {}
+            self.state["analyst_sessions"] = {}
+            self.state["analyst_lane_generations"] = {}
+            self.state["analyst_lane_protocol_failures"] = {}
+            self.state["analyst_lane_feedback"] = {}
         self.state["phase"] = "discover"
         self.state["status"] = "ready"
         self.save()
@@ -9449,20 +12666,59 @@ class WorkspaceDelivery(Delivery):
                 {"repository": repo_abs, "allowed_writes": patterns})
         return self._repo_exclusions_cache[cache_key]
 
-    def _repo_snapshot(self, repo_rel):
+    def _repo_snapshot(self, repo_rel, tolerate_missing=False):
         ex = self._excluded_dirs_for_repo(repo_rel)
         repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
-        snap = snapshot_tree(repo_abs, ex["skip_dirs"], ex["skip_files"])
+        snap = snapshot_tree(repo_abs, ex["skip_dirs"], ex["skip_files"], tolerate_missing=tolerate_missing)
         return {inner: record for inner, record in snap.items() if inner != "."}
+
+    def _snapshot_scope_repo_with_retry(self, repo_rel, attempts=4):
+        last_exc = None
+        for attempt in range(attempts):
+            try:
+                return self._repo_snapshot(repo_rel)
+            except OSError as exc:
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.05)
+        resume_phase = self.state.get("phase")
+        self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner",
+                           "pending_owner_action": {
+                               "kind": "scope_snapshot_unreadable", "repo": repo_rel,
+                               "resume_phase": resume_phase,
+                               "detail": (f"Scope repository {repo_rel} snapshot failed after {attempts} attempts: "
+                                          f"{last_exc}. Resume with run after checking the workspace filesystem."),
+                               "command": f"run --state-dir {getattr(self, 'state_dir', '')}"}})
+        self.save()
+        raise ScopeOwnerStop(f"scope repository snapshot unreadable for {repo_rel}: {last_exc}")
 
     def snapshot_for(self, root=None):
         scope = (self.state or {}).get("scope") or {}
         combined = {}
         for entry in scope.get("repos") or []:
             repo_rel = entry["repo"]
-            for inner, record in self._repo_snapshot(repo_rel).items():
+            for inner, record in self._snapshot_scope_repo_with_retry(repo_rel).items():
                 combined[f"{repo_rel}/{inner}"] = record
         return combined
+
+    def _effective_workspace_document_rules(self):
+        rules = copy.deepcopy((self.contract.get("deterministic_review") or {}).get("documents") or [])
+        if self.contract.get("deliverable_kind") != "mixed":
+            return rules
+        covered = set()
+        for rule in rules:
+            if isinstance(rule, dict):
+                for p in ([rule.get("path")] if rule.get("path") else []) + list(rule.get("paths") or []):
+                    if isinstance(p, str) and p:
+                        covered.add(p)
+        for row in ((self.state or {}).get("scope") or {}).get("repos") or []:
+            repo = row.get("repo") or ""
+            for doc_p in row.get("document_paths") or []:
+                full = doc_p if (repo and doc_p.startswith(repo + "/")) else (f"{repo}/{doc_p}" if repo else doc_p)
+                if full not in covered and doc_p not in covered:
+                    rules.append({"path": full})
+                    covered.add(full)
+        return rules
 
     def protected_state_hashes(self):
         paths = ["contract.json", "baseline.json", "impact-map.json"]
@@ -9505,23 +12761,31 @@ class WorkspaceDelivery(Delivery):
         combined = {}
         for entry in (self.state or {}).get("inventory") or []:
             rel = entry["path"]
-            for inner, record in self._repo_snapshot(rel).items():
+            for inner, record in self._repo_snapshot(rel, tolerate_missing=True).items():
                 combined[f"{rel}/{inner}"] = record
         repo_rels = {e["path"] for e in (self.state or {}).get("inventory") or []}
-        for item in os.scandir(self.workspace_root):
-            if item.name == ".git" or secret_file_path(item.name):
+        try:
+            with os.scandir(self.workspace_root) as it:
+                items = list(it)
+        except OSError:
+            return combined
+        for item in items:
+            try:
+                if item.name == ".git" or secret_file_path(item.name):
+                    continue
+                if item.is_file(follow_symlinks=False):
+                    combined[item.name] = {"type": "file", "mode": item.stat(follow_symlinks=False).st_mode & 0o7777,
+                                           "sha256": sha256_file(item.path)}
+                elif item.is_dir(follow_symlinks=False):
+                    tree = snapshot_tree(item.path, tolerate_missing=True)
+                    for inner, record in tree.items():
+                        if inner == ".":
+                            continue
+                        key = f"{item.name}/{inner}"
+                        if not any(key == r or key.startswith(r + "/") for r in repo_rels):
+                            combined[key] = record
+            except OSError:
                 continue
-            if item.is_file(follow_symlinks=False):
-                combined[item.name] = {"type": "file", "mode": item.stat(follow_symlinks=False).st_mode & 0o7777,
-                                       "sha256": sha256_file(item.path)}
-            elif item.is_dir(follow_symlinks=False):
-                tree = snapshot_tree(item.path)
-                for inner, record in tree.items():
-                    if inner == ".":
-                        continue
-                    key = f"{item.name}/{inner}"
-                    if not any(key == r or key.startswith(r + "/") for r in repo_rels):
-                        combined[key] = record
         return combined
 
     def _workspace_guard_snapshot(self, strict_all=True):
@@ -9533,9 +12797,36 @@ class WorkspaceDelivery(Delivery):
                 "status": status, "strict_all": strict_all, "guard_all": in_discover,
                 "protected_state": self.protected_state_hashes()}
 
+    def _workspace_root_non_repo_files(self):
+        combined = {}
+        repo_rels = {e["path"] for e in (self.state or {}).get("inventory") or []}
+        root_repo_names = {r.split("/", 1)[0] for r in repo_rels}
+        try:
+            items = list(os.scandir(self.workspace_root))
+        except OSError:
+            return combined
+        for item in items:
+            try:
+                if item.name == ".git" or secret_file_path(item.name):
+                    continue
+                if item.is_file(follow_symlinks=False):
+                    combined[item.name] = {"type": "file", "mode": item.stat(follow_symlinks=False).st_mode & 0o7777,
+                                           "sha256": sha256_file(item.path)}
+                elif item.is_dir(follow_symlinks=False):
+                    if item.name in root_repo_names:
+                        continue
+                    tree = snapshot_tree(item.path, tolerate_missing=True)
+                    for inner, record in tree.items():
+                        if inner != ".":
+                            combined[f"{item.name}/{inner}"] = record
+            except OSError:
+                continue
+        return combined
+
     def guard_unchanged(self, before, actor):
         self.guard_git()
         self.guard_secret_files(actor)
+        new_guard = bool(self.policy("external_guard_v2"))
         if isinstance(before, dict) and {"files", "status"} <= set(before):
             wrapper = before
         else:
@@ -9547,42 +12838,92 @@ class WorkspaceDelivery(Delivery):
             else:
                 wrapper = {"files": before, "status": {}, "strict_all": False, "guard_all": False,
                            "protected_state": self.protected_state_hashes()}
+        actor_is_discovery = str(actor).startswith("discovery") or str(actor).startswith("analyst")
         current_files = self._discovery_guard_files() if wrapper.get("guard_all") else self.snapshot_for()
         changed = changed_paths(wrapper["files"], current_files)
-        if changed:
-            raise DeliveryError(f"{actor} modified repository or workspace files during read-only turn: "
-                                + ", ".join(changed[:20]))
+        root_before = wrapper.get("root_files")
+        root_changed = []
+        if new_guard and root_before is not None:
+            root_changed = changed_paths(root_before, self._workspace_root_non_repo_files())
+
         scope_set = {r["repo"] for r in ((self.state or {}).get("scope") or {}).get("repos") or []}
         inventory = (self.state or {}).get("inventory") or []
         deltas = []
+        ext_store = self.state.setdefault("external_status_deltas", {})
         for entry in inventory:
             rel = entry["path"]
             current_status = repo_status_porcelain(os.path.realpath(os.path.join(self.workspace_root, rel)))
             prior_status = (wrapper.get("status") or {}).get(rel)
             if prior_status is not None and current_status != prior_status:
-                if wrapper.get("strict_all") or rel in scope_set:
+                if (wrapper.get("strict_all") or rel in scope_set) and not new_guard:
                     deltas.append(rel)
                 else:
-                    self.state.setdefault("external_status_deltas", {})[rel] = {
-                        "observed_by": actor, "observed_at": utcnow(),
-                        "before": prior_status, "after": current_status,
-                    }
-        if deltas:
-            raise DeliveryError(f"{actor} modified repository status during read-only turn: " + ", ".join(deltas[:20]))
+                    ext_store[rel] = {"observed_by": actor, "observed_at": utcnow(),
+                                      "before": prior_status, "after": current_status}
+
         turn = self.state.get("read_only_turn") or {}
         expected_protected = turn.get("protected_state", wrapper.get("protected_state"))
         if expected_protected and self.protected_state_hashes() != expected_protected:
             raise DeliveryError(f"{actor} changed protected state files during read-only turn")
+
+        if not new_guard:
+            if changed:
+                raise DeliveryError(f"{actor} modified repository or workspace files during read-only turn: "
+                                    + ", ".join(changed[:20]))
+            if deltas:
+                raise DeliveryError(f"{actor} modified repository status during read-only turn: "
+                                    + ", ".join(deltas[:20]))
+            return current_files
+
+        root_current = self._workspace_root_non_repo_files() if (new_guard and root_before is not None) else {}
+        for p in root_changed:
+            ext_store[p] = {"observed_by": actor, "observed_at": utcnow(),
+                            "before": root_before.get(p), "after": root_current.get(p)}
+
+        if actor_is_discovery:
+            for p in changed:
+                ext_store[p] = {"observed_by": actor, "observed_at": utcnow(),
+                                "before": wrapper["files"].get(p), "after": current_files.get(p)}
+            if changed or root_changed or deltas:
+                self.state["last_discovery_external_changes"] = sorted(set(changed) | set(root_changed))
+            return current_files
+
+        scope_changed = [p for p in changed if p in scope_set
+                         or any(p.startswith(r + "/") for r in scope_set)]
+        if scope_changed:
+            self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner", "read_only_turn": None,
+                               "pending_owner_action": {
+                                   "kind": "scope_tree_changed_in_review",
+                                   "files": list(scope_changed)[:200], "actor": actor,
+                                   "detail": f"{actor} or an external writer changed scope files during a "
+                                             "read-only turn; verdict discarded and not accepted. Resume with "
+                                             "run to rerun checks and review on the current tree."}})
+            self.end_read_only()
+            raise ScopeOwnerStop(f"{actor} scope files changed during read-only turn (verdict discarded): "
+                                 + ", ".join(scope_changed[:20]))
         return current_files
 
     def begin_read_only(self, actor, before):
+        new_guard = bool(self.policy("external_guard_v2"))
+        is_discovery = str(actor).startswith("discovery") or str(actor).startswith("analyst")
         if not (isinstance(before, dict) and {"files", "status"} <= set(before)):
             status = {e["path"]: repo_status_porcelain(os.path.realpath(os.path.join(self.workspace_root, e["path"])))
                       for e in (self.state.get("inventory") or [])}
-            strict_all = str(actor).startswith("reviewer")
-            files_snap = self._discovery_guard_files() if strict_all else before
+            if new_guard:
+                strict_all = False
+                guard_all = is_discovery
+                files_snap = self._discovery_guard_files() if is_discovery else before
+            else:
+                strict_all = str(actor).startswith("reviewer")
+                guard_all = strict_all
+                files_snap = self._discovery_guard_files() if strict_all else before
             before = {"files": files_snap, "status": status, "strict_all": strict_all,
-                      "guard_all": strict_all, "protected_state": self.protected_state_hashes()}
+                      "guard_all": guard_all, "protected_state": self.protected_state_hashes()}
+            if new_guard:
+                before["root_files"] = self._workspace_root_non_repo_files()
+        elif new_guard and "root_files" not in before:
+            before = dict(before)
+            before["root_files"] = self._workspace_root_non_repo_files()
         self.state["read_only_turn"] = {"actor": actor, "protected_state": before.get("protected_state"),
                                         "strict_all": before.get("strict_all", True)}
         atomic_json(os.path.join(self.state_dir, "read-only-before.json"), before)
@@ -9637,7 +12978,7 @@ class WorkspaceDelivery(Delivery):
         directory = os.path.join(self.state_dir, "discovery", f"turn-{number:04d}")
         os.makedirs(directory, mode=0o700, exist_ok=True)
         checks_brief = [{k: c[k] for k in ("id", "command", "repo", "cwd") if k in c}
-                        for c in self.contract["definition_of_done"]["checks"]]
+                        for c in self.effective_checks()]
         inventory_brief = [{k: e[k] for k in ("path", "branch", "head_sha", "excluded")} for e in self.state["inventory"]]
         ws_cfg = self.contract["workspace_config"]
         ws_brief = {k: v for k, v in ws_cfg.items() if k != "branch_required_template"}
@@ -9787,13 +13128,1397 @@ class WorkspaceDelivery(Delivery):
                      "allowed_writes": row["allowed_writes"], "checks": row["checks"],
                      "depends_on": sorted(d for d in (row.get("depends_on") or []) if d in change_rels),
                      "notes": row["reason"]}
-            for k in ("commit_title", "instruction"):
+            for k in ("commit_title", "instruction", "publish_after", "baseline_may_fail", "document_paths",
+                      "allow_public_repo"):
                 if k in row:
-                    entry[k] = row[k]
+                    entry[k] = copy.deepcopy(row[k])
             repos.append(entry)
         return {"repos": sorted(repos, key=lambda r: r["repo"]), "assumptions": []}
 
+    def architect_turn(self, prompt):
+        spec = self.contract.get("architect")
+        if not isinstance(spec, dict):
+            raise ContractError("architect role spec is required in contract.architect")
+        if role_cli(spec, "architect") != "kimi":
+            raise ContractError("architect role must use the kimi adapter")
+        number = self.state.get("architect_turns", 0) + 1
+        directory = os.path.join(self.state_dir, "architect", f"turn-{number:04d}")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        prompt_path = os.path.join(directory, "prompt.txt")
+        secure_write(prompt_path, prompt)
+        ensure_kimi_thinking_effort(spec["home"], spec["effort"])
+        command = list(spec["command"])
+        if self.state.get("architect_session_id"):
+            command += ["-S", self.state["architect_session_id"]]
+        else:
+            profile_path = os.path.join(self.state_dir, "architect-agent.md")
+            secure_write(profile_path, "---\nname: supervised-delivery-architect\n"
+                         "description: Read-only architect reviewer\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                         "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
+                         "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
+            command += ["--agent-file", profile_path]
+        command += ["-p", prompt_argument(prompt, prompt_path, "architect"),
+                    "--output-format", "stream-json", "--add-dir", self.state_dir,
+                    "--model", spec.get("model_alias") or spec["model"]]
+        binding = {"architect_turn": number, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+        intent = self.admit_call("architect", "", directory, command, binding)
+        self.state["status"] = "running"
+        self.save()
+        before = self._workspace_guard_snapshot(strict_all=True)
+        self.begin_read_only("discovery-architect", before)
+        result = None
+        failure = None
+        identity = None
+        session_id = None
+        raw_text = ""
+        try:
+            result = run_process(command, self.workspace_root, os.path.join(directory, "stdout.json"),
+                                 os.path.join(directory, "stderr.log"),
+                                 min(spec.get("timeout_seconds", 1800), self.remaining_seconds()),
+                                 lock_fd=self.repository_lock.stream.fileno()
+                                 if self.repository_lock is not None else None,
+                                 start_marker=os.path.join(directory, "started"), home=spec["home"])
+            result.update({"argv": command, "cwd": self.workspace_root,
+                           "stdout": relative_path(directory, self.state_dir) + "/stdout.json",
+                           "stderr": relative_path(directory, self.state_dir) + "/stderr.log"})
+            result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.json"))
+            result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
+                stdout_bytes = stream.read()
+            session_id, raw_text = parse_kimi_stream(stdout_bytes, expect_json=False)
+            identity, usage = verify_kimi_session(session_id, spec)
+            if identity.get("status") != "verified":
+                raise DeliveryError("architect session identity not verified")
+            result["usage"] = usage
+            result["architect_session_id"] = session_id
+            result["delegation_metrics"] = {"model_calls": 1, "tool_calls": 0,
+                                             "duration_seconds": result.get("duration_seconds"),
+                                             "reconciliation": "unavailable"}
+            if result["exit_code"] != 0 or result.get("timed_out"):
+                failure = f"architect CLI failed with exit {result['exit_code']}"
+        except (DeliveryError, OSError) as exc:
+            failure = str(exc)
+        guard_error = None
+        try:
+            self.guard_unchanged(before, "discovery-architect")
+        except (DeliveryError, ScopeOwnerStop) as exc:
+            guard_error = exc
+        finally:
+            self.end_read_only()
+        if result is None:
+            result = {"exit_code": 1, "duration_seconds": 0}
+        atomic_json(os.path.join(directory, "process.json"), result)
+        self.complete_intent(intent, result, save=False)
+        self.save()
+        if guard_error is not None:
+            raise guard_error
+        if failure is not None or identity is None or session_id is None:
+            return None, f"architect turn failed: {failure or 'identity not verified'}"
+        self.state["architect_session_id"] = session_id
+        self.save()
+        try:
+            candidate = parse_json_document(raw_text, "architect response")
+        except DeliveryError as exc:
+            return None, f"architect response is not valid JSON: {exc}"
+        if not isinstance(candidate, dict):
+            return None, "architect response must be a JSON object"
+        return candidate, None
+
+    def chief_phase0_turn(self, prompt):
+        spec = self.contract.get("controller")
+        if not isinstance(spec, dict):
+            raise ContractError("controller (chief) role spec is required for Phase 0")
+        number = self.state.get("controller_turns", 0) + 1
+        directory = os.path.join(self.state_dir, "chief", f"turn-{number:04d}")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        prompt_path = os.path.join(directory, "prompt.txt")
+        secure_write(prompt_path, prompt)
+        cli = role_cli(spec, "controller")
+        stdin_text = None
+        aux_path = None
+        pi_session_dir = None
+        prev_session = self.state.get("chief_session_id")
+        if cli == "kimi":
+            ensure_kimi_thinking_effort(spec["home"], spec["effort"])
+            command = list(spec["command"])
+            if prev_session:
+                command += ["-S", prev_session]
+            else:
+                profile_path = os.path.join(self.state_dir, "chief-agent.md")
+                secure_write(profile_path, "---\nname: supervised-delivery-chief\n"
+                             "description: Read-only Phase 0 chief\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                             "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
+                             "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
+                command += ["--agent-file", profile_path]
+            command += ["-p", prompt_argument(prompt, prompt_path, "chief"),
+                        "--output-format", "stream-json", "--add-dir", self.state_dir,
+                        "--model", spec.get("model_alias") or spec["model"]]
+        elif cli == "pi":
+            pi_session_dir = os.path.join(self.state_dir, "pi-sessions", "chief")
+            os.makedirs(pi_session_dir, mode=0o700, exist_ok=True)
+            pi_sid = prev_session or str(uuid.uuid4())
+            command = list(spec["command"]) + _pi_common_flags(spec) + [
+                "--tools", "read,grep,find,ls", "--no-mcp", "--session-dir", pi_session_dir,
+                "--session-id", pi_sid, "--", prompt_argument(prompt, prompt_path, "chief")]
+        else:
+            aux_path = os.path.join(directory, "last-message.fifo")
+            stdin_text = prompt
+            command = list(spec["command"])
+            if prev_session:
+                command += ["resume", prev_session]
+            command += ["--model", spec["model"], "-c", f'model_reasoning_effort="{spec["effort"]}"',
+                        "-c", f'model_provider="{spec["provider"]}"',
+                        "-c", 'cli_auth_credentials_store="auto"',
+                        "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
+                        "--strict-config"]
+            if prev_session:
+                command += ["-c", 'sandbox_mode="read-only"']
+            else:
+                command += ["--sandbox", "read-only", "-C", self.workspace_root, "--color", "never"]
+            command += ["--json", "--output-last-message", aux_path, "-"]
+        binding = {"kind": "phase0_chief", "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+        intent = self.admit_call("controller", "", directory, command, binding)
+        self.state["status"] = "running"
+        self.save()
+        before = self._workspace_guard_snapshot(strict_all=True)
+        self.begin_read_only("discovery-chief", before)
+        failure = None
+        session_id = None
+        raw_text = ""
+        try:
+            result = run_process(command, self.workspace_root, os.path.join(directory, "stdout.jsonl"),
+                                 os.path.join(directory, "stderr.log"),
+                                 min(spec.get("timeout_seconds", 1800), self.remaining_seconds()),
+                                 stdin_text=stdin_text,
+                                 lock_fd=self.repository_lock.stream.fileno()
+                                 if self.repository_lock is not None else None,
+                                 aux_path=aux_path, start_marker=os.path.join(directory, "started"),
+                                 home=None if cli == "pi" else spec["home"])
+            result.update({"argv": command, "cwd": self.workspace_root,
+                           "stdout": relative_path(directory, self.state_dir) + "/stdout.jsonl",
+                           "stderr": relative_path(directory, self.state_dir) + "/stderr.log"})
+            if cli == "codex":
+                message = redact_malformed_text(result.pop("aux_output", b"").decode("utf-8", errors="replace"))
+                last_path = os.path.join(directory, "last-message.txt")
+                secure_write(last_path, message)
+                result["last_message"] = relative_path(last_path, self.state_dir)
+                result["last_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+            result["stdout_sha256"] = sha256_file(os.path.join(directory, "stdout.jsonl"))
+            result["stderr_sha256"] = sha256_file(os.path.join(directory, "stderr.log"))
+            with open(os.path.join(directory, "stdout.jsonl"), "rb") as stream:
+                stdout_bytes = stream.read()
+            if cli == "kimi":
+                session_id, raw_text = parse_kimi_stream(stdout_bytes, expect_json=False)
+                identity, usage = verify_kimi_session(session_id, spec)
+                if identity.get("status") != "verified":
+                    failure = "chief session identity not verified"
+            elif cli == "pi":
+                session_id, raw_text, usage, meta = parse_pi_bytes(stdout_bytes)
+                identity = verify_pi_session(session_id, spec, pi_session_dir, self.workspace_root)
+                if not meta["completed"] or meta["is_error"]:
+                    failure = "Pi chief stream did not settle cleanly"
+            else:
+                with open(os.path.join(directory, "last-message.txt"), "rb") as stream:
+                    msg_bytes = stream.read()
+                session_id, response = parse_codex_bytes(stdout_bytes, msg_bytes)
+                raw_text = response["result"]
+                identity = verify_role_identity(spec, session_id, self.workspace_root)
+                usage = response.get("usage")
+                if not response["completed"] or response["is_error"]:
+                    failure = "Codex chief stream did not complete cleanly"
+            result["usage"] = usage
+            result["chief_session_id"] = session_id
+            result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                             "duration_seconds": result.get("duration_seconds"),
+                                             "reconciliation": "unavailable"}
+            if result["exit_code"] != 0 or result.get("timed_out"):
+                failure = failure or f"chief CLI failed with exit {result['exit_code']}"
+        except (DeliveryError, OSError) as exc:
+            failure = str(exc)
+            result = locals().get("result") or {"exit_code": 1, "duration_seconds": 0}
+        guard_error = None
+        try:
+            self.guard_unchanged(before, "discovery-chief")
+        except (DeliveryError, ScopeOwnerStop) as exc:
+            guard_error = exc
+        finally:
+            self.end_read_only()
+        atomic_json(os.path.join(directory, "process.json"), result)
+        self.complete_intent(intent, result, save=False)
+        self.save()
+        if guard_error is not None:
+            raise guard_error
+        if failure is not None:
+            self.save()
+            return None, failure
+        self.state["chief_session_id"] = session_id
+        self.save()
+        try:
+            candidate = parse_json_document(raw_text, "chief phase0 response")
+        except DeliveryError as exc:
+            return None, f"chief response is not valid JSON: {exc}"
+        if not isinstance(candidate, dict):
+            return None, "chief response must be a JSON object"
+        return candidate, None
+
+    def _analyst_lane_prompt(self, lane_id, share, lane_ids, spec_blocks, feedback):
+        inventory_brief = [{k: e[k] for k in ("path", "branch", "head_sha", "excluded") if k in e}
+                           for e in self.state["inventory"]]
+        checks_brief = [{k: c[k] for k in ("id", "command", "repo", "cwd") if k in c}
+                        for c in self.effective_checks()]
+        ws_cfg = self.contract["workspace_config"]
+        ws_brief = {k: v for k, v in ws_cfg.items() if k != "branch_required_template"}
+        task_size = self.contract.get("task_size", "M")
+        lo, hi = (1, 3) if task_size == "S" else (3, 7)
+        blocks_single = json.dumps([{"id": b["id"], "source": b["source"], "lines": b["lines"], "text": b["text"]}
+                                    for b in spec_blocks], ensure_ascii=False, separators=(",", ":"))
+        prompt = (
+            f"ANALYST LANE ID: {lane_id}\n"
+            f"ANALYST LANE SHARE:\n{json.dumps(list(share), ensure_ascii=False)}\n"
+            f"LANE COUNT: {len(lane_ids)}\n"
+            f"TASK SIZE: {task_size}\n"
+            f"INVENTORY REPOS JSON:\n{json.dumps([e['path'] for e in self.state['inventory']], ensure_ascii=False)}\n"
+            "ROLE: Read-only discovery analyst for your lane share of repositories. You may read any repository "
+            "in the workspace to trace consumers, but you own rows ONLY for repositories in ANALYST LANE SHARE.\n"
+            "Return ONE JSON object with keys: summary, repos, spec_gaps, spec_item_coverage, contract_matrix, "
+            "spec_block_dispositions, examples, cross_lane_notes.\n"
+            "Rules for your JSON:\n"
+            f"- repos: impact rows for repositories in your share only (never list a repo outside your share in repos). "
+            "Each change row has disposition, reason, evidence [{path, line, symbol}] in real files, allowed_writes, "
+            "expected_branch, base_branch, checks, depends_on. For checks: list declared IDs that belong to THIS "
+            "repository only (never a check targeting another repo). If no declared check fits, omit checks and "
+            "optionally set check_template (built-in template name) and check_params (typed values such as "
+            '{"module": "app"}); never supply command/argv. The launcher builds missing checks from build files; '
+            "a repository with no matching template becomes a single owner question in the same Phase 0 stop.\n"
+            "- contract_matrix: rows owned by your lane; every row needs the 7 matrix keys (id, spec_ref, field_case, "
+            "input_units_null, formula_guard, expected, test_spec), non-empty repos array containing ONLY repos from "
+            "your share, and at least one source: blocks (or source_blocks) listing block IDs from SPEC BLOCKS JSON, "
+            "or a non-empty owner_decision. Rows without a source are rejected as invented requirements. test_spec "
+            "names the smallest test that proves the row and, where possible, the existing test class to extend; "
+            "related rows share one parameterized test and rows with the same proof name the same test.\n"
+            "- spec_block_dispositions: give a disposition for EVERY block in SPEC BLOCKS JSON with respect to "
+            "your own share (every lane disposes every block): {block_id, disposition: 'matrix', row_ids: [local row "
+            "ids of your lane]} or {block_id, disposition: 'question', gap_id: one of your spec_gaps ids} or "
+            "{block_id, disposition: 'not_applicable', reason: non-empty reason}.\n"
+            "- spec_gaps: open questions you could not settle from spec and code: {id, question, spec_ref (required: "
+            "one exact block ID from SPEC BLOCKS JSON, never a section title or source path), optional options (list "
+            "of strings), optional why_it_matters, optional affects_rows (row ids)}. Never put run IDs, lane IDs, gap "
+            "IDs or other internal process IDs into question text, options or reasons.\n"
+            f"- examples: concrete worked examples for your rows ordered by importance (most important first; "
+            f"launcher selects up to {hi} total across all lanes alternating between lanes and records the "
+            f"unselected rest without spending model calls on excess; target {lo}-{hi} examples overall, expected "
+            "values come from the spec, never from current code). Each example: {inputs, expected, reasoning, "
+            "spec_block (block ID), matrix_row (one of your local matrix row IDs)}.\n"
+            "- cross_lane_notes: suspected consumers, dependencies or shared rules belonging to other lane shares.\n"
+            "- Read-only: never create, edit or delete files, never run Git write commands.\n\n"
+            f"TASK (verbatim):\n{self.contract['task']}\n\n"
+            f"WORKSPACE ROOT: {self.workspace_root}\n\n"
+            f"INVENTORY:\n{prompt_json_text(inventory_brief)}\n\n"
+            f"DECLARED CHECKS:\n{prompt_json_text(checks_brief)}\n\n"
+            f"DECLARED CHECKS JSON:\n{json.dumps(checks_brief, ensure_ascii=False, separators=(',', ':'))}\n\n"
+            f"WORKSPACE CONFIG:\n{prompt_json_text(ws_brief)}\n\n"
+            f"RULE FILES SNAPSHOT:\n{self.rule_block_text(all_rules=True)}\n\n"
+            f"VERBATIM SPEC SOURCES (authoritative):\n{self.spec_block_text()}\n\n"
+            f"SPEC BLOCKS JSON:\n{blocks_single}\n\n"
+            "CORRECTION / FINDINGS FOR THIS LANE:\n" + (feedback or "None.") + "\n"
+        )
+        return redact_text(prompt)
+
+    def _analyst_lane_input_digest(self, lane_id, share, generation, spec_blocks):
+        return canonical_digest({"lane_id": lane_id, "share": sorted(share), "generation": generation,
+                                 "spec_version": self.state.get("spec_version", 1),
+                                 "spec_blocks_sha256": canonical_digest(spec_blocks)})
+
+    def _prepare_analyst_lane_call(self, lane_id, share, lane_ids, spec_blocks):
+        gen_map = self.state.setdefault("analyst_lane_generations", {})
+        gen = gen_map.get(lane_id, 1)
+        feedback = (self.state.get("analyst_lane_feedback") or {}).get(lane_id)
+        feedback_text = feedback if isinstance(feedback, str) else (
+            prompt_json_text(feedback) if feedback is not None else None)
+        prompt = self._analyst_lane_prompt(lane_id, share, lane_ids, spec_blocks, feedback_text)
+        number = self.state.get("discovery_turns", 0) + 1
+        rel_dir = os.path.join("discovery", f"turn-{number:04d}-{lane_id}")
+        directory = os.path.join(self.state_dir, rel_dir)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        prompt_path = os.path.join(directory, "prompt.txt")
+        secure_write(prompt_path, prompt)
+        spec = self.contract["discovery"]
+        cli = role_cli(spec, "discovery")
+        prev_session = (self.state.get("analyst_sessions") or {}).get(lane_id)
+        stdin_text = None
+        aux_path = None
+        pi_session_dir = None
+        if cli == "kimi":
+            ensure_kimi_thinking_effort(spec["home"], spec["effort"])
+            command = list(spec["command"])
+            if prev_session:
+                command += ["-S", prev_session]
+            else:
+                profile_path = os.path.join(self.state_dir, "analyst-agent.md")
+                secure_write(profile_path, "---\nname: supervised-delivery-analyst\n"
+                             "description: Read-only discovery analyst\ntools:\n  - Read\n  - Grep\n  - Glob\n"
+                             "disallowedTools:\n  - Shell\n  - Bash\n  - Write\n  - Edit\n  - MultiEdit\n  - Agent\n"
+                             "  - MCP\n  - WebSearch\n  - FetchURL\n---\nRead only and return the requested JSON.\n")
+                command += ["--agent-file", profile_path]
+            command += ["-p", prompt_argument(prompt, prompt_path, "discovery"),
+                        "--output-format", "stream-json", "--add-dir", self.state_dir,
+                        "--model", spec.get("model_alias") or spec["model"]]
+        elif cli == "pi":
+            pi_session_dir = os.path.join(self.state_dir, "pi-sessions", f"analyst-{lane_id}")
+            os.makedirs(pi_session_dir, mode=0o700, exist_ok=True)
+            pi_sid = prev_session or str(uuid.uuid4())
+            command = list(spec["command"]) + _pi_common_flags(spec) + [
+                "--tools", "read,grep,find,ls", "--no-mcp", "--session-dir", pi_session_dir,
+                "--session-id", pi_sid, "--", prompt_argument(prompt, prompt_path, "discovery")]
+        else:
+            aux_path = os.path.join(directory, "last-message.fifo")
+            stdin_text = prompt
+            command = list(spec["command"])
+            if prev_session:
+                command += ["resume", prev_session]
+            command += ["--model", spec["model"], "-c", f'model_reasoning_effort="{spec["effort"]}"',
+                        "-c", f'model_provider="{spec["provider"]}"',
+                        "-c", 'cli_auth_credentials_store="auto"',
+                        "-c", 'sandbox_workspace_write.network_access=false', "--ignore-user-config", "--ignore-rules",
+                        "--strict-config"]
+            if prev_session:
+                command += ["-c", 'sandbox_mode="read-only"']
+            else:
+                command += ["--sandbox", "read-only", "-C", self.workspace_root, "--color", "never"]
+            command += ["--json", "--output-last-message", aux_path, "-"]
+        input_digest = self._analyst_lane_input_digest(lane_id, share, gen, spec_blocks)
+        return {"lane_id": lane_id, "directory": directory, "rel_dir": rel_dir, "argv": command,
+                "stdin_text": stdin_text, "aux_path": aux_path, "pi_session_dir": pi_session_dir, "cli": cli,
+                "timeout": min(spec.get("timeout_seconds", 3600), self.remaining_seconds()),
+                "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                "input_digest": input_digest, "prev_session": prev_session}
+
+    def _run_one_analyst_lane(self, plan):
+        spec = self.contract["discovery"]
+        cli = plan["cli"]
+        directory = plan["directory"]
+        timeout = plan["timeout"]
+
+        def mark_started_no_save():
+            plan["_intent"]["status"] = "started"
+
+        try:
+            result = run_process(plan["argv"], self.workspace_root, os.path.join(directory, "stdout.json"),
+                                 os.path.join(directory, "stderr.log"), timeout,
+                                 stdin_text=plan.get("stdin_text"),
+                                 lock_fd=self.repository_lock.stream.fileno()
+                                 if self.repository_lock is not None else None, aux_path=plan.get("aux_path"),
+                                 on_start=mark_started_no_save,
+                                 start_marker=os.path.join(directory, "started"),
+                                 home=None if cli == "pi" else spec["home"])
+            result.update({"argv": plan["argv"], "cwd": self.workspace_root,
+                           "stdout": plan["rel_dir"] + "/stdout.json",
+                           "stderr": plan["rel_dir"] + "/stderr.log"})
+            with open(os.path.join(directory, "stdout.json"), "rb") as stream:
+                stdout_bytes = stream.read()
+            session_id = None
+            raw_text = ""
+            failure = None
+            identity = None
+            if cli == "codex":
+                aux_bytes = result.pop("aux_output", b"")
+                msg = redact_malformed_text(aux_bytes.decode("utf-8", errors="replace"))
+                secure_write(os.path.join(directory, "last-message.txt"), msg)
+                session_id, response = parse_codex_bytes(stdout_bytes, msg.encode("utf-8"))
+                raw_text = response["result"]
+                result["usage"] = response.get("usage")
+                identity = verify_role_identity(spec, session_id, self.workspace_root)
+                result["delegation_metrics"] = codex_delegation_metrics(
+                    identity.get("path"), os.path.join(directory, "stdout.json"),
+                    result.get("usage"), result.get("duration_seconds"))
+                if not response["completed"] or response["is_error"]:
+                    failure = "Codex analyst lane stream did not complete cleanly"
+            elif cli == "kimi":
+                session_id, raw_text = parse_kimi_stream(stdout_bytes, expect_json=False)
+                identity, usage = verify_kimi_session(session_id, spec)
+                result["usage"] = usage
+                result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                                 "duration_seconds": result.get("duration_seconds"),
+                                                 "reconciliation": "unavailable"}
+            else:
+                session_id, raw_text, usage, meta = parse_pi_bytes(stdout_bytes)
+                identity = verify_pi_session(session_id, spec, plan["pi_session_dir"], self.workspace_root)
+                result["usage"] = usage
+                result["delegation_metrics"] = {"model_calls": None, "tool_calls": None,
+                                                 "duration_seconds": result.get("duration_seconds"),
+                                                 "reconciliation": "unavailable"}
+                if not meta["completed"] or meta["is_error"]:
+                    failure = "Pi analyst lane stream did not settle cleanly"
+            if not isinstance(identity, dict) or identity.get("status") != "verified":
+                failure = failure or f"{cli} analyst lane session identity not verified"
+            result["discovery_text"] = redact_text(raw_text)
+            if session_id:
+                result["discovery_session_id"] = session_id
+            verified_sid = session_id if (isinstance(identity, dict)
+                                          and identity.get("status") == "verified") else None
+            if result.get("exit_code") != 0 or result.get("timed_out") or failure:
+                return plan, result, verified_sid, raw_text, failure or f"{cli} analyst lane exit={result.get('exit_code')}"
+            return plan, result, verified_sid, raw_text, None
+        except Exception as exc:
+            result = locals().get("result") or {"exit_code": 1, "duration_seconds": 0}
+            return plan, result, None, locals().get("raw_text"), f"{type(exc).__name__}: {exc}"
+
+    def _reconcile_lane_intent_not_billed(self, intent, reason):
+        idir = os.path.join(self.state_dir, intent["directory"])
+        obs = {"observed_outcome": "not_started", "reason": reason}
+        obs_text = json.dumps(obs, ensure_ascii=True, sort_keys=True)
+        obs_sha = hashlib.sha256(obs_text.encode("utf-8")).hexdigest()
+        os.makedirs(idir, mode=0o700, exist_ok=True)
+        atomic_write(os.path.join(idir, "reconciliation-observation.json"), obs_text)
+        atomic_json(os.path.join(idir, "reconciliation.json"),
+                    {"intent_id": intent["intent_id"], "decision": "allow_retry",
+                     "observation_sha256": obs_sha})
+        intent["actual"] = {"availability": "not_applicable", "input_tokens": None, "output_tokens": None,
+                            "total_tokens": None, "cost_usd": None}
+        intent["reserved"] = {"estimated_tokens": 0, "estimated_cost_usd": None}
+        intent["status"] = "reconciled"
+        intent["reconciliation"] = {"decision": "allow_retry", "observed_outcome": "not_started",
+                                    "observation_sha256": obs_sha, "observation": obs,
+                                    "recorded_at": utcnow()}
+        self.update_intent_index(intent)
+
+    def _reconcile_lane_intent_unknown(self, intent, reason, observed_outcome="ambiguous"):
+        idir = os.path.join(self.state_dir, intent["directory"])
+        obs = {"observed_outcome": observed_outcome, "usage_availability": "unknown", "reason": reason}
+        obs_text = json.dumps(obs, ensure_ascii=True, sort_keys=True)
+        obs_sha = hashlib.sha256(obs_text.encode("utf-8")).hexdigest()
+        os.makedirs(idir, mode=0o700, exist_ok=True)
+        atomic_write(os.path.join(idir, "reconciliation-observation.json"), obs_text)
+        atomic_json(os.path.join(idir, "reconciliation.json"),
+                    {"intent_id": intent["intent_id"], "decision": "allow_retry",
+                     "observation_sha256": obs_sha})
+        intent["actual"] = {"availability": "unknown", "input_tokens": None, "output_tokens": None,
+                            "total_tokens": None, "cost_usd": None}
+        intent["status"] = "reconciled"
+        intent["reconciliation"] = {"decision": "allow_retry", "observed_outcome": observed_outcome,
+                                    "usage_availability": "unknown", "observation_sha256": obs_sha,
+                                    "observation": obs, "recorded_at": utcnow()}
+        self.update_intent_index(intent)
+
+    def run_analyst_lanes_wave(self, lane_ids, shares, spec_blocks):
+        recovered = False
+        for intent in self.state.get("intents", []):
+            if intent.get("kind") != "discovery" or intent.get("status") not in (
+                    "intended", "started", "reconciliation_required"):
+                continue
+            binding = intent.get("binding") or {}
+            if not binding.get("lane") or binding.get("wave") is None:
+                continue
+            started_marker = os.path.join(self.state_dir, intent["directory"], "started")
+            if intent.get("status") == "started" or os.path.isfile(started_marker):
+                self._reconcile_lane_intent_unknown(
+                    intent, "launcher exited during analyst lane wave after lane call started; outcome and usage unknown")
+            else:
+                self._reconcile_lane_intent_not_billed(
+                    intent, "launcher exited during analyst lane wave before lane call started")
+            recovered = True
+        if recovered:
+            self.save()
+        cached = self.state.setdefault("analyst_lanes", {})
+        to_run = []
+        skipped = []
+        for lid in lane_ids:
+            entry = cached.get(lid)
+            gen = (self.state.get("analyst_lane_generations") or {}).get(lid, 1)
+            expected_digest = self._analyst_lane_input_digest(lid, shares[lid], gen, spec_blocks)
+            if entry and entry.get("status") == "completed" and entry.get("input_digest") == expected_digest:
+                skipped.append(lid)
+            else:
+                to_run.append(lid)
+        self.state["analyst_lanes_last_skipped"] = skipped
+        lane_errors = {}
+        if not to_run:
+            return lane_errors
+
+        before = self._workspace_guard_snapshot(strict_all=True)
+        self.begin_read_only("analyst", before)
+        plans = []
+        wave_id = self.state.get("discovery_turns", 0) + 1
+        try:
+            for lid in to_run:
+                plan = self._prepare_analyst_lane_call(lid, shares[lid], lane_ids, spec_blocks)
+                intent = self.admit_call("discovery", "", plan["directory"], plan["argv"],
+                                         {"lane": lid, "wave": wave_id,
+                                          "prompt_sha256": plan["prompt_sha256"],
+                                          "input_digest": plan["input_digest"]})
+                plan["_intent"] = intent
+                plans.append(plan)
+            self.state["status"] = "running"
+            self.save()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(plans)) as pool:
+                futures = [pool.submit(self._run_one_analyst_lane, p) for p in plans]
+                for future in concurrent.futures.as_completed(futures):
+                    plan, result, session_id, raw_text, run_error = future.result()
+                    lid = plan["lane_id"]
+                    directory = plan["directory"]
+                    result["stdout_sha256"] = optional_sha256_file(os.path.join(directory, "stdout.json"))
+                    result["stderr_sha256"] = optional_sha256_file(os.path.join(directory, "stderr.log"))
+                    result["lane_id"] = lid
+                    result["argv"] = plan["argv"]
+                    result["cwd"] = self.workspace_root
+                    result.setdefault("stdout", plan["rel_dir"] + "/stdout.json")
+                    result.setdefault("stderr", plan["rel_dir"] + "/stderr.log")
+                    intent = plan["_intent"]
+                    atomic_json(os.path.join(directory, "process.json"), result)
+                    error = run_error
+                    if (error is not None or result.get("exit_code") != 0) \
+                            and self.usage_reconciled(intent, result).get("availability") == "unknown":
+                        self._reconcile_lane_intent_unknown(
+                            intent, f"lane CLI failed without settled usage data: {str(error)[:200]}",
+                            observed_outcome="failed")
+                    else:
+                        self.complete_intent(intent, result, save=False)
+                    cand = None
+                    norm = None
+                    if error is None:
+                        try:
+                            cand = parse_json_document(raw_text or "", f"{lid} analyst response")
+                        except DeliveryError as exc:
+                            error = f"{lid} response is not valid JSON: {exc}"
+                        if error is None:
+                            try:
+                                norm = validate_analyst_lane_output(
+                                    cand, lid, shares[lid], self.workspace_root, self.state["inventory"],
+                                    self.contract["workspace_config"], self.check_ids_list(), spec_blocks,
+                                    internal_ids=[self.state.get("run_id")] + list(lane_ids),
+                                    declared_checks=self.effective_checks())
+                            except ContractError as exc:
+                                error = str(exc)
+                    if error is not None:
+                        lane_errors[lid] = error
+                        failures = self.state.setdefault("analyst_lane_protocol_failures", {})
+                        failures[lid] = int(failures.get(lid) or 0) + 1
+                        prev_raw = (raw_text or "")[:40000]
+                        if prev_raw:
+                            self.state.setdefault("analyst_lane_last_output", {})[lid] = prev_raw
+                        else:
+                            prev_raw = (self.state.get("analyst_lane_last_output") or {}).get(lid, "")
+                        same_session = bool(session_id) and (
+                            not plan.get("prev_session") or plan.get("cli") == "codex"
+                            or session_id == plan.get("prev_session"))
+                        sessions_map = self.state.setdefault("analyst_sessions", {})
+                        if same_session:
+                            sessions_map[lid] = session_id
+                            feedback_text = (
+                                f"Previous output from your lane {lid} failed launcher validation. "
+                                f"All validation errors are listed below:\n{error}\n"
+                                "Fix ALL listed errors in one pass and return the complete corrected lane JSON "
+                                "object obeying your lane share and schema. Your verified session is resumed.")
+                        else:
+                            sessions_map.pop(lid, None)
+                            feedback_text = (
+                                f"Previous session for lane {lid} could not be resumed; a fresh session is started. "
+                                f"Previous lane output is included below because your new session cannot see it:\n"
+                                f"{prev_raw}\nAll launcher validation errors:\n{error}\n"
+                                "Return a complete corrected lane JSON object fixing all listed errors.")
+                        self.state.setdefault("analyst_lane_feedback", {})[lid] = feedback_text
+                        self.save()
+                        self.event("analyst_lane_rejected", lane=lid, reason=error[:1000])
+                    else:
+                        self.state.setdefault("analyst_sessions", {})[lid] = session_id
+                        self.state.get("analyst_lane_feedback", {}).pop(lid, None)
+                        self.state["analyst_lanes"][lid] = {
+                            "status": "completed", "candidate": norm, "input_digest": plan["input_digest"],
+                            "share": list(shares[lid]), "session_id": session_id, "turn_dir": plan["rel_dir"],
+                            "completed_at": utcnow()}
+                        self.state.setdefault("analyst_lane_protocol_failures", {})[lid] = 0
+                        self.save()
+            self.guard_unchanged(before, "analyst")
+        finally:
+            self.end_read_only()
+        return lane_errors
+
+    def _architect_phase0_turn1_prompt(self, feedback=None):
+        inv_brief = [{k: e[k] for k in ("path", "branch", "head_sha", "excluded") if k in e}
+                     for e in self.state["inventory"]]
+        prompt = (
+            "ARCHITECT PHASE0 TURN: independent\n"
+            "You are the architect. Read-only: inspect the real code in the workspace; never edit files and never run "
+            "Git write commands.\n"
+            "From the specification, rules and repository inventory below and the real code, work independently and "
+            "return ONE JSON object with keys:\n"
+            "- expected_change_repos: array of repository paths relative to workspace root that you expect to change\n"
+            "- consumers: array of strings or objects describing downstream consumers or affected callers\n"
+            "- dependency_order: array of repository strings in build/change dependency order\n"
+            "- key_rules: array of strings with the key rules and edge cases from the spec\n"
+            "Do not look for other agents' drafts; form your own list first.\n\n"
+            f"TASK (verbatim):\n{self.contract['task']}\n\n"
+            f"WORKSPACE ROOT: {self.workspace_root}\n\n"
+            f"INVENTORY:\n{prompt_json_text(inv_brief)}\n\n"
+            f"RULE FILES:\n{self.rule_block_text(all_rules=True)}\n\n"
+            f"VERBATIM SPEC SOURCES:\n{self.spec_block_text()}\n"
+        )
+        if feedback:
+            prompt += f"\nPROTOCOL FORMAT FEEDBACK (retry same independent format):\n{feedback}\n"
+        return redact_text(prompt)
+
+    def _architect_phase0_turn2_prompt(self, repo_differences, feedback=None):
+        st = self.state
+        t1 = (st.get("architect_turn1") or {}).get("candidate") or {}
+        prompt = (
+            "ARCHITECT PHASE0 TURN: review\n"
+            "You are the architect in the second turn of the SAME session. Read-only: read the real code, never edit "
+            "files, never run Git writes. Re-review covers only prior findings (if any) and what changed; later turns "
+            "of this session never restart turn 1.\n"
+            "Check: missed repos and consumers, dependency order and publication points, matrix rows against the "
+            "verbatim spec, missing null/unit/flag/error cases, whether declared checks can prove the rows, guesses "
+            "that should be spec gaps, spec blocks not implemented by this delivery, and worked examples.\n"
+            "Only a wrong or missing repo, dependency, row or check, or a hidden gap, may block. Taste and alternative "
+            "designs go to notes.\n"
+            "Return ONE JSON object: {decision: 'approve'|'reject', findings: [{id, severity, repo, spec_ref, problem, "
+            "evidence, required_change}], notes: [strings], repo_resolutions: [{repo, kind: 'evidence'|'finding', "
+            "evidence: non-empty explanation, optional finding_id}]}. decision 'approve' requires findings: [] "
+            "(put non-blocking remarks in notes; never approve while reporting a blocking defect). If decision is "
+            "approve, every repo in REPO DIFFERENCES TO RESOLVE must have a matching repo_resolutions entry with "
+            "evidence/reason (or a finding reference).\n\n"
+            f"TASK (verbatim):\n{self.contract['task']}\n\n"
+            f"DEFINITION OF DONE CHECKS:\n{prompt_json_text(self.contract['definition_of_done']['checks'])}\n\n"
+            f"MERGED IMPACT MAP JSON:\n{prompt_json_text(st.get('impact_map'))}\n\n"
+            f"CONTRACT MATRIX JSON:\n{prompt_json_text(st.get('contract_matrix'))}\n\n"
+            f"SPEC ITEM COVERAGE JSON:\n{prompt_json_text(st.get('spec_item_coverage'))}\n\n"
+            f"WORKED EXAMPLES JSON:\n{prompt_json_text(st.get('phase0_examples'))}\n\n"
+            f"SPEC BLOCKS NOT IMPLEMENTED BY THIS DELIVERY JSON:\n"
+            f"{prompt_json_text(st.get('not_implemented_blocks'))}\n\n"
+            f"CROSS-LANE NOTES JSON:\n{prompt_json_text(st.get('cross_lane_notes'))}\n\n"
+            f"YOUR SAVED TURN 1 ANSWER JSON:\n{prompt_json_text(t1)}\n\n"
+            "REPO DIFFERENCES TO RESOLVE:\n"
+            f"{json.dumps(list(repo_differences), ensure_ascii=False, separators=(',', ':'))}\n"
+        )
+        if st.get("phase0_rereview_note"):
+            prompt += f"\nREREVIEW SCOPE (prior findings and what changed):\n{st['phase0_rereview_note']}\n"
+        if feedback:
+            prompt += f"\nPROTOCOL / FORMAT FEEDBACK (retry turn-2 format, do not restart turn 1):\n{feedback}\n"
+        prompt += f"\nRULE FILES:\n{self.rule_block_text(all_rules=True)}\n\n"
+        prompt += f"\nVERBATIM SPEC SOURCES:\n{self.spec_block_text()}\n"
+        return redact_text(prompt)
+
+    def _architect_repo_differences(self):
+        inv = self.state["inventory"]
+        t1_cand = (self.state.get("architect_turn1") or {}).get("candidate") or {}
+        expected = {resolve_repo_name(r, inv) or r.strip() for r in architect_repo_list(t1_cand) if isinstance(r, str)}
+        changes = {r["repo"] for r in (self.state.get("impact_map") or {}).get("repos") or []
+                   if r.get("disposition") == "change"}
+        return sorted(expected ^ changes)
+
+    def _route_phase0_findings(self, findings, lane_ids, shares, matrix_rows):
+        grouped = {}
+        inv = self.state["inventory"]
+        for finding in findings or []:
+            target = None
+            if isinstance(finding.get("lane"), str) and finding["lane"] in lane_ids:
+                target = finding["lane"]
+            if target is None:
+                repo_val = finding.get("repo")
+                rel = resolve_repo_name(repo_val, inv) if isinstance(repo_val, str) else None
+                for lid in lane_ids:
+                    if rel and rel in shares[lid] or isinstance(repo_val, str) and repo_val in shares[lid]:
+                        target = lid
+                        break
+            if target is None:
+                blob = json.dumps(finding, ensure_ascii=False)
+                for row in matrix_rows or []:
+                    if row["id"] in blob and row.get("repos"):
+                        owner_rel = row["repos"][0]
+                        target = next((lid for lid in lane_ids if owner_rel in shares[lid]), None)
+                        if target:
+                            break
+            if target is None:
+                target = lane_ids[0]
+            grouped.setdefault(target, []).append(copy.deepcopy(finding))
+        return grouped
+
+    def _schedule_phase0_lane_feedback(self, feedback_by_lane, lane_ids):
+        gen_map = self.state.setdefault("analyst_lane_generations", {})
+        lane_fb = self.state.setdefault("analyst_lane_feedback", {})
+        touched = []
+        for lid, payload in feedback_by_lane.items():
+            if lid not in lane_ids or not payload:
+                continue
+            gen_map[lid] = int(gen_map.get(lid) or 1) + 1
+            lane_fb[lid] = payload if isinstance(payload, str) else prompt_json_text(payload)
+            touched.append(lid)
+        self.state["phase0_last_corrected_lanes"] = sorted(touched)
+        if touched:
+            self.state["phase0_step"] = "analysts"
+        self.save()
+
+    def _phase0_blocked_stop(self, findings=None, last_error=None, extra=None):
+        open_findings = copy.deepcopy(findings or [])
+        st = self.state
+        st["chief_acceptance"] = None
+        files = self._write_phase0_stop_files(unresolved_findings=open_findings,
+                                              extra_suggested={"accepted_findings": []})
+        has_valid_map = isinstance(st.get("impact_map"), dict) and bool(st["impact_map"].get("repos")) \
+            and bool(st.get("contract_matrix"))
+        action = {"kind": "phase0_blocked", "findings": open_findings,
+                  "rounds": int(st.get("phase0_correction_rounds") or 0),
+                  "valid_map": has_valid_map,
+                  "impact_map_path": os.path.join(self.state_dir, "impact-map.json"),
+                  "suggested_scope_path": files["suggested_path"],
+                  "matrix_path": os.path.join(self.state_dir, "contract-matrix.json"),
+                  "brief_path": files["brief_path"], "phase0_brief_path": files["brief_path"],
+                  "analyst_questions_path": files["questions_path"]}
+        if last_error:
+            action["last_error"] = str(last_error)[:2000]
+        if extra:
+            action.update(extra)
+        st.update({"phase": "awaiting_owner", "status": "awaiting_owner", "pending_owner_action": action})
+        self.save()
+        self.event("phase0_blocked", rounds=action["rounds"])
+        return 5
+
+    def _phase0_discovery_blocked_stop(self, last_error, lanes=None):
+        self.state.update({"phase": "awaiting_owner", "status": "awaiting_owner",
+                           "pending_owner_action": {
+                               "kind": "discovery_blocked",
+                               "failures": max((self.state.get("analyst_lane_protocol_failures") or {}).values()
+                                              or [0]),
+                               "lanes": list(lanes or []), "last_error": str(last_error)[:2000]}})
+        self.save()
+        return 5
+
+    def _validate_chief_phase0_candidate(self, cand, digest, allow_no_change=False, allow_accept=True):
+        if not isinstance(cand, dict):
+            return None, "chief response must be a JSON object"
+        dec = cand.get("decision")
+        if dec in ("correct", "change"):
+            dec = "reject"
+        allowed = ["reject"]
+        if allow_accept:
+            allowed.insert(0, "accept")
+        if allow_no_change:
+            allowed.append("no_change")
+        if dec not in allowed:
+            return None, f"chief decision must be one of {allowed}"
+        reasons = cand.get("reasons") or cand.get("reason") or cand.get("conclusion") or ""
+        if not isinstance(reasons, str):
+            reasons = str(reasons)
+        correction = cand.get("correction")
+        correction = correction if isinstance(correction, str) else ""
+        if dec == "accept" and cand.get("digest") != digest:
+            return None, f"chief accept must bind to exact PHASE0 DIGEST {digest} (got {cand.get('digest')!r})"
+        if dec == "no_change":
+            if not reasons.strip():
+                reasons = "Owner notes reviewed; map and matrix already cover them."
+        if dec == "reject" and not (correction.strip() or reasons.strip()):
+            return None, "chief reject requires a non-empty correction or reasons"
+        lanes = cand.get("lanes")
+        if lanes is not None and (not isinstance(lanes, list) or any(not isinstance(l, str) for l in lanes)):
+            return None, "chief lanes must be an array of lane IDs when present"
+        risks = cand.get("risks") if isinstance(cand.get("risks"), list) else []
+        return {"decision": dec, "digest": cand.get("digest"), "reasons": reasons.strip(),
+                "correction": correction.strip(), "lanes": list(lanes) if lanes is not None else None,
+                "conclusion": cand.get("conclusion") if isinstance(cand.get("conclusion"), str) else reasons.strip(),
+                "risks": [str(r) for r in risks], "at": utcnow()}, None
+
+    def _chief_phase0_prompt(self, digest, kind, include_owner_returns=False, allow_accept=True, allow_no_change=True):
+        st = self.state
+        is_return = kind == "owner_return"
+        opts = []
+        if allow_accept:
+            opts.append("accept (with digest copied verbatim)")
+        opts.append("reject (with one batched correction)")
+        if is_return and allow_no_change:
+            opts.append("no_change (with reasons why nothing in map or matrix needs to change)")
+        allowed = ", ".join(opts[:-1]) + (", or " if len(opts) > 1 else "") + opts[-1]
+        prompt = (
+            f"PHASE0 CHIEF TURN: {kind}\n"
+            + ("PHASE0 OWNER RETURN\n" if is_return else "")
+            + "You are the chief of Phase 0. Runs after architect approval (or on owner return). Read-only: never "
+            "edit files, never run Git writes. You cannot override an architect reject. Check that the result covers "
+            "the task and definition of done, that lanes do not contradict each other, and that open gaps are visible "
+            "to the owner. You do NOT review code diffs (controller_review_policy stays aggregate).\n"
+            f"Return ONE JSON object with decision in ({allowed}), digest (copy PHASE0 DIGEST for accept), "
+            "reasons (non-empty conclusion), correction (batched correction text for reject), optional lanes "
+            "(subset of lane IDs to run correction), optional risks (array of strings).\n"
+            + ("Owner return contains example_corrections: owner corrections must be applied to those examples "
+               "(no_change is forbidden for ignoring them).\n" if is_return else "")
+            + ("Architect must approve again after this return before you may accept; accept is not allowed now.\n"
+               if is_return and not allow_accept else "")
+            + f"PHASE0 DIGEST: {digest}\n\n"
+            f"TASK (verbatim):\n{self.contract['task']}\n\n"
+            f"DEFINITION OF DONE CHECKS:\n{prompt_json_text(self.contract['definition_of_done']['checks'])}\n\n"
+            f"IMPACT MAP JSON:\n{prompt_json_text(st.get('impact_map'))}\n\n"
+            f"CONTRACT MATRIX JSON:\n{prompt_json_text(st.get('contract_matrix'))}\n\n"
+            f"WORKED EXAMPLES JSON:\n{prompt_json_text(st.get('phase0_examples'))}\n\n"
+            f"OPEN QUESTIONS DETAIL JSON:\n{prompt_json_text(st.get('phase0_gaps_detail'))}\n\n"
+            f"SPEC BLOCKS NOT IMPLEMENTED BY THIS DELIVERY JSON:\n"
+            f"{prompt_json_text(st.get('not_implemented_blocks'))}\n\n"
+            f"CROSS-LANE NOTES JSON:\n{prompt_json_text(st.get('cross_lane_notes'))}\n"
+        )
+        if include_owner_returns:
+            prompt += "\nVERBATIM OWNER COMMENTS AND ANALYST ANSWERS (all returns, oldest first):\n"
+            for ret in st.get("phase0_owner_returns") or []:
+                notes = ret.get("notes") or {}
+                prompt += f"\n--- Return {ret.get('return_seq')} ---\n"
+                for key in ("comments", "notes"):
+                    val = notes.get(key)
+                    if isinstance(val, str):
+                        prompt += f"{key}:\n{val}\n"
+                    elif isinstance(val, list):
+                        prompt += f"{key}:\n" + "\n".join(str(v) for v in val) + "\n"
+                for item in notes.get("answers") or []:
+                    if isinstance(item, dict):
+                        prompt += f"question:\n{item.get('question', '')}\nanswer:\n{item.get('answer', '')}\n"
+                    else:
+                        prompt += f"answer:\n{item}\n"
+                if notes.get("example_corrections"):
+                    prompt += "example_corrections:\n" + prompt_json_text(notes["example_corrections"]) + "\n"
+        prompt += f"\nRULE FILES:\n{self.rule_block_text(all_rules=True)}\n\n"
+        prompt += f"\nVERBATIM SPEC SOURCES:\n{self.spec_block_text()}\n"
+        return redact_text(prompt)
+
+    def _write_phase0_stop_files(self, unresolved_findings=None, extra_suggested=None):
+        st = self.state
+        merged_map = st.get("impact_map") if isinstance(st.get("impact_map"), dict) else {"repos": []}
+        if not isinstance(merged_map.get("repos"), list):
+            merged_map = {"repos": []}
+        matrix_rows = st.get("contract_matrix") or []
+        acc = st.get("chief_acceptance") or {}
+        change_rels = [r["repo"] for r in merged_map["repos"] if r.get("disposition") == "change"]
+        suggested = self.suggested_scope_from_impact(merged_map)
+        suggested["contract_matrix"] = copy.deepcopy(matrix_rows)
+        if extra_suggested:
+            suggested.update(copy.deepcopy(extra_suggested))
+        suggested_path = os.path.join(self.state_dir, "suggested-scope.json")
+        atomic_json(suggested_path, suggested)
+        atomic_json(os.path.join(self.state_dir, "impact-map.json"), merged_map)
+        atomic_json(os.path.join(self.state_dir, "contract-matrix.json"), matrix_rows)
+        notes = st.get("coverage_notes") or {}
+        for row in merged_map["repos"]:
+            if row.get("disposition") == "not_required":
+                notes[row["repo"]] = {"reason": row["reason"], "evidence": row["evidence"]}
+        st["coverage_notes"] = notes
+        gaps_detail = st.get("phase0_gaps_detail") or []
+        questions_md, qmap = analyst_questions_markdown(gaps_detail, st.get("spec_blocks") or [])
+        unmatched_repos = sorted(set(merged_map.get("unmatched_check_repos") or [])
+                                 & set(change_rels))
+        if unmatched_repos:
+            extra_q = ["## Repositories without a declared check or matching check template", ""]
+            for urel in unmatched_repos:
+                extra_q.append(
+                    f"- `{urel}` has no declared check in the contract and no matching built-in check template. "
+                    f"Provide the local verification command (add an explicit contract check for `{urel}`) or "
+                    f"exclude `{urel}` from scope. Until then approval of `{urel}` with no check is refused.")
+            questions_md = questions_md.rstrip() + "\n\n" + "\n".join(extra_q) + "\n"
+        questions_path = os.path.join(self.state_dir, "analyst-questions.md")
+        secure_write(questions_path, questions_md)
+        st["analyst_questions_map"] = qmap
+        try:
+            waves = topological_waves([r for r in merged_map["repos"] if r["disposition"] == "change"])
+        except DeliveryError:
+            waves = [change_rels]
+        publish_after = [r["repo"] for r in merged_map["repos"] if r.get("publish_after")]
+        corrections_review = []
+        dis = st.get("example_corrections_disagreement")
+        if dis:
+            corrections_review.append("Owner example_corrections (applied; examples stay UNCONFIRMED): "
+                                      + _plain_brief_value(dis.get("corrections")))
+            corrections_review.append("Chief position/reason on disagreement: "
+                                      + str(dis.get("chief_reason") or ""))
+        elif st.get("phase0_example_corrections_detail"):
+            corrections_review.append("Owner example_corrections applied; updated examples stay UNCONFIRMED until "
+                                      "confirmed via confirmed_examples: "
+                                      + _plain_brief_value(st["phase0_example_corrections_detail"]))
+        brief_text = render_phase0_brief({
+            "task": self.contract["task"], "impact_map": merged_map, "matrix": matrix_rows,
+            "examples": st.get("phase0_examples") or [], "assumptions": st.get("assumptions") or [],
+            "not_implemented_blocks": st.get("not_implemented_blocks") or [],
+            "gaps_detail": gaps_detail, "waves": waves, "publish_after": publish_after,
+            "chief_conclusion": acc.get("conclusion") or acc.get("reasons") or "",
+            "chief_reasons": acc.get("reasons") or "", "chief_risks": acc.get("risks") or [],
+            "chief_digest": acc.get("digest"), "architect_history": st.get("phase0_architect_history") or [],
+            "cross_lane_notes": st.get("cross_lane_notes") or [],
+            "owner_returns": st.get("phase0_owner_returns") or [],
+            "unresolved_findings": unresolved_findings or [],
+            "example_corrections_review": corrections_review,
+            "checks_map": {c["id"]: c for c in self.effective_checks()},
+            "unmatched_check_repos": unmatched_repos,
+            "questions_filename": "analyst-questions.md"})
+        brief_path = os.path.join(self.state_dir, "phase0-brief.md")
+        secure_write(brief_path, brief_text)
+        return {"suggested_path": suggested_path, "questions_path": questions_path,
+                "brief_path": brief_path, "change_rels": change_rels,
+                "publish_after": publish_after, "matrix_rows": matrix_rows,
+                "unmatched_repos": unmatched_repos}
+
+    def _apply_owner_example_corrections(self, st, corrections):
+        examples = st.get("phase0_examples") or []
+        by_id = {e.get("id"): e for e in examples if isinstance(e, dict)}
+        for item in corrections or []:
+            ex = by_id.get(item.get("id"))
+            if ex is None:
+                continue
+            for key in ("inputs", "expected", "reasoning"):
+                if key in item:
+                    ex[key] = copy.deepcopy(item[key])
+            if isinstance(item.get("correction"), str) and item["correction"].strip() and "reasoning" not in item:
+                ex["reasoning"] = (str(ex.get("reasoning") or "") + "\nOwner example correction: "
+                                   + item["correction"].strip()).strip()
+            ex["confirmed"] = False
+        st["phase0_examples"] = examples
+        st["phase0_example_corrections_detail"] = copy.deepcopy(list(corrections or []))
+
+    def write_phase0_owner_stop(self):
+        st = self.state
+        files = self._write_phase0_stop_files()
+        change_rels = files["change_rels"]
+        matrix_rows = files["matrix_rows"]
+        acc = st.get("chief_acceptance") or {}
+        action = {"kind": "scope_approval",
+                  "impact_map_path": os.path.join(self.state_dir, "impact-map.json"),
+                  "suggested_scope_path": files["suggested_path"],
+                  "matrix_path": os.path.join(self.state_dir, "contract-matrix.json"),
+                  "contract_matrix_sha256": canonical_digest(matrix_rows),
+                  "change_repos": change_rels, "spec_gaps": copy.deepcopy(st.get("spec_gaps") or []),
+                  "phase0_brief_path": files["brief_path"], "brief_path": files["brief_path"],
+                  "analyst_questions_path": files["questions_path"],
+                  "examples": copy.deepcopy(st.get("phase0_examples") or []),
+                  "publish_after": files["publish_after"],
+                  "not_implemented_blocks": copy.deepcopy(st.get("not_implemented_blocks") or []),
+                  "chief_digest": acc.get("digest"),
+                  "unmatched_check_repos": files.get("unmatched_repos") or []}
+        st.update({"phase": "awaiting_scope", "status": "awaiting_owner", "pending_owner_action": action,
+                   "phase0_step": "await_owner", "phase0_resume_mode": None})
+        self.save()
+        self.event("phase0_scope_approval_ready", change_repos=change_rels, chief_digest=acc.get("digest"))
+        return 5
+
+    def phase_discover_phase0(self):
+        st = self.state
+        ws_cfg = self.contract["workspace_config"]
+        max_retries = ws_cfg["max_discovery_protocol_retries"]
+        spec_blocks = st.get("spec_blocks")
+        if not spec_blocks:
+            spec_blocks = split_spec_blocks(st.get("spec_sources"))
+            st["spec_blocks"] = spec_blocks
+            self.save()
+        if st.get("analyst_lane_shares") is None:
+            lane_ids, shares = compute_analyst_lane_split(
+                st["inventory"], ws_cfg, self.contract.get("task_size", "M"))
+            st["analyst_lane_shares"] = shares
+            st["analyst_lane_generations"] = {lid: 1 for lid in lane_ids}
+            st["analyst_lanes"] = {}
+            self.save()
+        shares = st["analyst_lane_shares"]
+        lane_ids = sorted(shares.keys())
+        gen_map = st.setdefault("analyst_lane_generations", {})
+        for lid in lane_ids:
+            gen_map.setdefault(lid, 1)
+        st.setdefault("analyst_lane_feedback", {})
+        st.setdefault("phase0_correction_rounds", 0)
+        outer_guard = 0
+        while True:
+            outer_guard += 1
+            if outer_guard > 500:
+                raise DeliveryError("Phase 0 exceeded safe iteration bound without owner decision")
+            step = st.get("phase0_step") or "analysts"
+            if step == "analysts":
+                lane_errors = self.run_analyst_lanes_wave(lane_ids, shares, spec_blocks)
+                if lane_errors:
+                    failures = st.setdefault("analyst_lane_protocol_failures", {})
+                    exhausted = [lid for lid in lane_errors if int(failures.get(lid) or 0) > max_retries]
+                    if exhausted:
+                        return self._phase0_discovery_blocked_stop(
+                            "; ".join(f"{lid}: {lane_errors[lid]}" for lid in sorted(lane_errors)), exhausted)
+                    self.save()
+                    continue
+                lane_results = {lid: st["analyst_lanes"][lid]["candidate"] for lid in lane_ids}
+                merged, merge_fb = merge_analyst_lane_results(
+                    lane_results, lane_ids, shares, spec_blocks, st["inventory"], ws_cfg,
+                    task_size=self.contract.get("task_size", "M"))
+                if merge_fb is not None:
+                    merge_failures = st.setdefault("analyst_merge_protocol_failures", {})
+                    exhausted = [lid for lid in merge_fb
+                                 if int(merge_failures.get(lid) or 0) + 1 > max_retries]
+                    if exhausted:
+                        all_err = "; ".join(msg for msgs in merge_fb.values() for msg in msgs)
+                        return self._phase0_discovery_blocked_stop(all_err, exhausted)
+                    bumped_fb = {}
+                    for lid, msgs in merge_fb.items():
+                        merge_failures[lid] = int(merge_failures.get(lid) or 0) + 1
+                        bumped_fb[lid] = "Merged Phase 0 validation feedback for your lane: " + "; ".join(msgs) \
+                            + ". Correct your lane output and return complete lane JSON."
+                    self._schedule_phase0_lane_feedback(bumped_fb, lane_ids)
+                    continue
+                st["analyst_merge_protocol_failures"] = {}
+                prev_confirmed = {(canonical_digest(e["inputs"]), canonical_digest(e["expected"])): bool(e.get("confirmed"))
+                                  for e in (st.get("phase0_examples") or [])}
+                examples = []
+                for ex in merged["examples"]:
+                    item = copy.deepcopy(ex)
+                    item["confirmed"] = prev_confirmed.get(
+                        (canonical_digest(item["inputs"]), canonical_digest(item["expected"])), False)
+                    examples.append(item)
+                st["impact_map"] = merged["impact_map"]
+                st["contract_matrix"] = merged["matrix"]
+                st["spec_gaps"] = merged["impact_map"]["spec_gaps"]
+                st["phase0_gaps_detail"] = merged["gaps_detail"]
+                st["phase0_examples"] = examples
+                if st.get("example_corrections_disagreement"):
+                    self._apply_owner_example_corrections(
+                        st, st["example_corrections_disagreement"].get("corrections") or [])
+                st["unselected_examples"] = merged.get("unselected_examples") or []
+                st["not_implemented_blocks"] = merged["not_implemented_blocks"]
+                st["cross_lane_notes"] = merged["cross_lane_notes"]
+                st["spec_item_coverage"] = merged["impact_map"]["spec_item_coverage"]
+                atomic_json(os.path.join(self.state_dir, "impact-map.json"), merged["impact_map"])
+                atomic_json(os.path.join(self.state_dir, "contract-matrix.json"), merged["matrix"])
+                st["phase0_step"] = "architect_t2" if st.get("architect_turn1") else "architect_t1"
+                self.save()
+                continue
+
+            if step == "architect_t1":
+                if st.get("architect_turn1"):
+                    st["phase0_step"] = "architect_t2"
+                    self.save()
+                    continue
+                t1_attempts = st.setdefault("architect_t1_protocol_failures", 0)
+                fb = None
+                while True:
+                    cand, err = self.architect_turn(self._architect_phase0_turn1_prompt(feedback=fb))
+                    if err is None:
+                        err = validate_architect_turn1(cand)
+                    if err is None:
+                        t1_cand = copy.deepcopy(cand)
+                        t1_cand["expected_change_repos"] = architect_repo_list(cand)
+                        st["architect_turn1"] = {"candidate": t1_cand,
+                                                 "sha256": canonical_digest(t1_cand), "at": utcnow()}
+                        st["architect_t1_protocol_failures"] = 0
+                        st["phase0_step"] = "architect_t2"
+                        self.save()
+                        break
+                    t1_attempts += 1
+                    st["architect_t1_protocol_failures"] = t1_attempts
+                    self.save()
+                    if t1_attempts > max_retries:
+                        return self._phase0_blocked_stop(last_error=f"architect turn 1 invalid: {err}",
+                                                         extra={"source": "architect_t1"})
+                    fb = err
+                continue
+
+            if step == "architect_t2":
+                repo_diffs = self._architect_repo_differences()
+                base_prompt = self._architect_phase0_turn2_prompt(repo_diffs)
+                input_digest = canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
+                                                 "round": st.get("phase0_correction_rounds", 0)})
+                attempts_map = st.setdefault("architect_t2_protocol_attempts", {})
+                used = int(attempts_map.get(input_digest) or 0)
+                fb = st.get("architect_t2_last_feedback")
+                t2_outcome = None
+                t2_last_err = None
+                while True:
+                    prompt = self._architect_phase0_turn2_prompt(repo_diffs, feedback=fb)
+                    cand, err = self.architect_turn(prompt)
+                    if err is None and isinstance(cand, dict):
+                        for res in cand.get("repo_resolutions") or []:
+                            if isinstance(res, dict) and isinstance(res.get("repo"), str):
+                                res["repo"] = resolve_repo_name(res["repo"], st["inventory"]) or res["repo"]
+                        err = validate_architect_turn2(cand, repo_diffs)
+                    if err is None:
+                        st.setdefault("phase0_architect_history", []).append(
+                            {"round": len(st.get("phase0_architect_history") or []) + 1, "kind": "architect_review",
+                             "decision": cand["decision"], "findings": copy.deepcopy(cand.get("findings") or []),
+                             "notes": copy.deepcopy(cand.get("notes") or []),
+                             "repo_resolutions": copy.deepcopy(cand.get("repo_resolutions") or []),
+                             "input_digest": input_digest, "at": utcnow()})
+                        st["phase0_rereview_note"] = None
+                        self.save()
+                        if cand["decision"] == "approve":
+                            st["phase0_step"] = "chief"
+                            st["architect_t2_last_feedback"] = None
+                            self.save()
+                            t2_outcome = "approved"
+                            break
+                        rounds = int(st.get("phase0_correction_rounds") or 0)
+                        if rounds >= 2:
+                            t2_outcome = "round_limit"
+                            break
+                        st["phase0_correction_rounds"] = rounds + 1
+                        st["architect_t2_last_feedback"] = None
+                        routed = self._route_phase0_findings(cand.get("findings") or [], lane_ids, shares,
+                                                            st.get("contract_matrix") or [])
+                        prior_findings = [f.get("id") for f in cand.get("findings") or []]
+                        st["phase0_rereview_note"] = (
+                            f"Re-check only prior findings {prior_findings} and rows changed by lanes "
+                            f"{sorted(routed.keys())}.")
+                        self._schedule_phase0_lane_feedback(routed, lane_ids)
+                        t2_outcome = "rerun"
+                        break
+                    used += 1
+                    attempts_map[input_digest] = used
+                    st["architect_t2_last_feedback"] = err
+                    t2_last_err = err
+                    self.save()
+                    if used > max_retries:
+                        t2_outcome = "protocol_exhausted"
+                        break
+                    fb = err
+                if t2_outcome in ("approved", "rerun"):
+                    continue
+                if t2_outcome == "protocol_exhausted":
+                    return self._phase0_blocked_stop(last_error=f"architect review invalid: {t2_last_err}",
+                                                     extra={"source": "architect_protocol",
+                                                            "repo_differences": repo_diffs})
+                cand_last = (st.get("phase0_architect_history") or [{}])[-1]
+                return self._phase0_blocked_stop(
+                    cand_last.get("findings") or [{"id": "architect-limit", "severity": "P1",
+                                                   "repo": "", "spec_ref": "", "problem": "Architect still rejects after 2 correction rounds",
+                                                   "evidence": "phase0_architect_history", "required_change": "Owner decision"}],
+                    extra={"source": "architect"})
+
+            if step == "chief":
+                digest = canonical_digest({"impact_map": st.get("impact_map"), "contract_matrix": st.get("contract_matrix")})
+                base_prompt = self._chief_phase0_prompt(digest, "review")
+                input_digest = canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
+                                                 "round": st.get("phase0_correction_rounds", 0)})
+                attempts_map = st.setdefault("chief_protocol_attempts", {})
+                used = int(attempts_map.get(input_digest) or 0)
+                fb = None
+                outcome = None
+                while True:
+                    prompt = self._chief_phase0_prompt(digest, "review")
+                    if fb:
+                        prompt += f"\nCHIEF PROTOCOL FORMAT FEEDBACK:\n{fb}\n"
+                    cand, err = self.chief_phase0_turn(prompt)
+                    if err is None:
+                        norm, err = self._validate_chief_phase0_candidate(cand, digest)
+                    if err is None:
+                        st.setdefault("phase0_chief_decisions", []).append(norm)
+                        self.save()
+                        if norm["decision"] == "accept":
+                            st["chief_acceptance"] = {
+                                "digest": digest, "map_sha256": canonical_digest(st.get("impact_map")),
+                                "matrix_sha256": canonical_digest(st.get("contract_matrix")),
+                                "reasons": norm["reasons"], "conclusion": norm["conclusion"],
+                                "risks": norm["risks"], "accepted_matrix": copy.deepcopy(st.get("contract_matrix") or []),
+                                "accepted_map": copy.deepcopy(st.get("impact_map")), "at": utcnow()}
+                            st["chief_protocol_attempts"] = {}
+                            self.save()
+                            outcome = "accepted"
+                            break
+                        rounds = int(st.get("phase0_correction_rounds") or 0)
+                        if rounds >= 2:
+                            st["chief_acceptance"] = None
+                            self.save()
+                            return self._phase0_blocked_stop(
+                                [{"id": f"chief-r{rounds + 1}", "severity": "P1", "repo": "", "spec_ref": "task",
+                                  "problem": norm["correction"] or norm["reasons"],
+                                  "evidence": "chief decision after 2 correction rounds",
+                                  "required_change": norm["correction"] or norm["reasons"]}],
+                                extra={"source": "chief"})
+                        st["phase0_correction_rounds"] = rounds + 1
+                        chosen_lanes = [l for l in (norm.get("lanes") or []) if l in lane_ids] or list(lane_ids)
+                        corr_payload = {"kind": "chief_correction", "round": rounds + 1,
+                                        "correction": norm["correction"] or norm["reasons"],
+                                        "reasons": norm["reasons"]}
+                        self._schedule_phase0_lane_feedback({lid: corr_payload for lid in chosen_lanes}, lane_ids)
+                        st["phase0_rereview_note"] = f"Re-check changes from chief correction round {rounds + 1} in lanes {chosen_lanes}."
+                        st["phase0_step"] = "analysts"
+                        self.save()
+                        outcome = "rerun"
+                        break
+                    used += 1
+                    attempts_map[input_digest] = used
+                    self.save()
+                    if used > max_retries:
+                        outcome = "protocol_exhausted"
+                        break
+                    fb = err
+                if outcome == "accepted":
+                    return self.write_phase0_owner_stop()
+                if outcome == "protocol_exhausted":
+                    return self._phase0_blocked_stop(last_error="chief output invalid after protocol retries",
+                                                     extra={"source": "chief_protocol"})
+                continue
+
+            if step == "owner_return_chief":
+                last_ret = (st.get("phase0_owner_returns") or [{}])[-1]
+                last_notes = last_ret.get("notes") or {}
+                has_ex_corr = bool(last_notes.get("example_corrections"))
+                from_blocked = bool(st.get("phase0_return_from_blocked"))
+                allow_chief_accept = not from_blocked
+                allow_chief_no_change = not has_ex_corr
+                if has_ex_corr and st.get("example_corrections_applied_seq") != last_ret.get("return_seq"):
+                    self._apply_owner_example_corrections(st, last_notes["example_corrections"])
+                    st["example_corrections_applied_seq"] = last_ret.get("return_seq")
+                    self.save()
+                digest = canonical_digest({"impact_map": st.get("impact_map"), "contract_matrix": st.get("contract_matrix")})
+                base_prompt = self._chief_phase0_prompt(digest, "owner_return", include_owner_returns=True,
+                                                       allow_accept=allow_chief_accept,
+                                                       allow_no_change=allow_chief_no_change)
+                input_digest = canonical_digest({"prompt_sha256": hashlib.sha256(base_prompt.encode("utf-8")).hexdigest(),
+                                                 "kind": "owner_return_chief"})
+                attempts_map = st.setdefault("chief_protocol_attempts", {})
+                used = int(attempts_map.get(input_digest) or 0)
+                fb = None
+                decision_norm = None
+                while True:
+                    prompt = self._chief_phase0_prompt(digest, "owner_return", include_owner_returns=True,
+                                                      allow_accept=allow_chief_accept,
+                                                      allow_no_change=allow_chief_no_change)
+                    if fb:
+                        prompt += f"\nCHIEF PROTOCOL FORMAT FEEDBACK:\n{fb}\n"
+                    cand, err = self.chief_phase0_turn(prompt)
+                    if err is None:
+                        norm, err = self._validate_chief_phase0_candidate(cand, digest, allow_no_change=allow_chief_no_change,
+                                                                         allow_accept=allow_chief_accept)
+                        if err is None and norm["decision"] == "accept" and norm.get("digest") != digest:
+                            err = "accept on owner return must bind current digest"
+                    if err is None:
+                        decision_norm = norm
+                        break
+                    used += 1
+                    attempts_map[input_digest] = used
+                    self.save()
+                    if used > max_retries:
+                        break
+                    fb = err
+                if decision_norm is None:
+                    return self._phase0_blocked_stop(last_error="chief owner-return decision invalid",
+                                                     extra={"source": "chief_owner_return"})
+                st.setdefault("phase0_chief_decisions", []).append(decision_norm)
+                if st.get("phase0_owner_returns"):
+                    st["phase0_owner_returns"][-1]["chief_decision"] = copy.deepcopy(decision_norm)
+                if has_ex_corr and decision_norm["decision"] == "reject":
+                    st["example_corrections_disagreement"] = {
+                        "corrections": copy.deepcopy(last_notes["example_corrections"]),
+                        "chief_reason": decision_norm["reasons"] or decision_norm["correction"]}
+                if decision_norm["decision"] in ("no_change", "accept"):
+                    st["phase0_return_from_blocked"] = False
+                    st["phase0_return_notes"] = None
+                    st["phase0_resume_mode"] = None
+                    if from_blocked:
+                        st["architect_t2_protocol_attempts"] = {}
+                        st["architect_t2_last_feedback"] = None
+                        st["phase0_rereview_note"] = (
+                            "Owner return from phase0_blocked; architect must approve again before chief may accept. "
+                            f"Chief owner-return position: {decision_norm.get('reasons') or ''}. "
+                            f"Owner return notes JSON: {prompt_json_text(last_notes)[:4000]}")
+                        st["phase0_step"] = "architect_t2"
+                        self.save()
+                        continue
+                    if not st.get("chief_acceptance"):
+                        st["chief_acceptance"] = {
+                            "digest": digest, "map_sha256": canonical_digest(st.get("impact_map")),
+                            "matrix_sha256": canonical_digest(st.get("contract_matrix")),
+                            "reasons": decision_norm["reasons"], "conclusion": decision_norm["reasons"],
+                            "risks": [], "accepted_matrix": copy.deepcopy(st.get("contract_matrix") or []),
+                            "accepted_map": copy.deepcopy(st.get("impact_map")), "at": utcnow()}
+                    st["phase0_step"] = "await_owner"
+                    self.save()
+                    return self.write_phase0_owner_stop()
+                chosen_lanes = [l for l in (decision_norm.get("lanes") or []) if l in lane_ids] or list(lane_ids)
+                corr_payload = {"kind": "owner_return_correction",
+                                "correction": decision_norm["correction"] or decision_norm["reasons"],
+                                "reasons": decision_norm["reasons"], "owner_notes_verbatim": copy.deepcopy(last_notes)}
+                self._schedule_phase0_lane_feedback({lid: corr_payload for lid in chosen_lanes}, lane_ids)
+                st["phase0_return_from_blocked"] = False
+                st["phase0_return_notes"] = None
+                st["phase0_resume_mode"] = None
+                st["phase0_step"] = "analysts"
+                st["phase0_rereview_note"] = f"Owner return correction applied to lanes {chosen_lanes}; re-check changed rows only."
+                self.save()
+                continue
+
+            if step == "await_owner":
+                st["phase0_step"] = "analysts"
+                self.save()
+                continue
+            raise DeliveryError(f"unknown Phase 0 step: {step}")
+
+    def run_baseline_checks(self):
+        scope_rows = (self.state.get("scope") or {}).get("repos") or []
+        selected = {c["id"]: c for c in self.effective_checks()}
+        check_ids = []
+        may_fail = set()
+        for row in scope_rows:
+            for cid in row.get("checks") or []:
+                if cid not in check_ids:
+                    check_ids.append(cid)
+            for cid in row.get("baseline_may_fail") or []:
+                may_fail.add(cid)
+        results = dict(self.state.get("baseline_checks") or {})
+        check_home = os.path.join(self.state_dir, "check-home")
+        os.makedirs(check_home, mode=0o700, exist_ok=True)
+        for cid in check_ids:
+            if cid not in selected:
+                raise ContractError(f"approved scope references unknown check id: {cid}")
+            check = selected[cid]
+            cwd = self.check_workdir(check)
+            before_hashes = self.repo_tree_hashes_map()
+            invocation = int(self.state.get("check_invocations") or 0) + 1
+            directory = os.path.join(self.state_dir, "baseline-checks", f"{cid}-turn-{invocation:04d}")
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            binding = {"baseline": True, "check": cid, "cwd": cwd, "before_repo_tree_hashes": before_hashes,
+                       "scope_version": self.state.get("scope_version")}
+            intent = self.admit_call("check", cid, directory, check["command"], binding,
+                                     external=check.get("external_call", True))
+
+            def mark_started_no_save():
+                intent["status"] = "started"
+
+            result = run_process(check["command"], cwd, os.path.join(directory, "stdout.log"),
+                                 os.path.join(directory, "stderr.log"),
+                                 min(check.get("timeout_seconds", 300), self.remaining_seconds()),
+                                 lock_fd=self.repository_lock.stream.fileno()
+                                 if self.repository_lock is not None else None,
+                                 on_start=mark_started_no_save,
+                                 start_marker=os.path.join(directory, "started"), home=check_home,
+                                 extra_env=check.get("env"))
+            self.guard_git()
+            self.guard_secret_files(f"baseline check {cid}")
+            after_hashes = self.repo_tree_hashes_map()
+            rel_dir = relative_path(directory, self.state_dir)
+            result.update({"id": cid, "argv": check["command"], "cwd": cwd,
+                           "stdout": rel_dir + "/stdout.log", "stderr": rel_dir + "/stderr.log",
+                           "before_repo_tree_hashes": before_hashes, "repo_tree_hashes": after_hashes,
+                           "tree_sha256": hashlib.sha256(json_text(after_hashes).encode("utf-8")).hexdigest(),
+                           "baseline_may_fail": cid in may_fail, "at": utcnow()})
+            result["stdout_sha256"] = optional_sha256_file(os.path.join(directory, "stdout.log"))
+            result["stderr_sha256"] = optional_sha256_file(os.path.join(directory, "stderr.log"))
+            with open(os.path.join(directory, "stdout.log"), "rb") as stream:
+                out_tail = stream.read()[-4000:].decode("utf-8", errors="replace")[-2000:]
+            with open(os.path.join(directory, "stderr.log"), "rb") as stream:
+                err_tail = stream.read()[-4000:].decode("utf-8", errors="replace")[-2000:]
+            result["stdout_tail"] = redact_text(out_tail)
+            result["stderr_tail"] = redact_text(err_tail)
+            if intent.get("paid"):
+                result["usage"] = external_check_usage(os.path.join(directory, "stdout.log"))
+            result["delegation_metrics"] = {"model_calls": 0, "tool_calls": 0,
+                                             "duration_seconds": result.get("duration_seconds"),
+                                             "reconciliation": "not_applicable"}
+            atomic_json(os.path.join(directory, "process.json"), result)
+            self.complete_intent(intent, result, save=False)
+            results[cid] = result
+            self.state["baseline_checks"] = results
+            self.save()
+        red = [results[cid] for cid in check_ids if results.get(cid, {}).get("exit_code") != 0 and cid not in may_fail]
+        if red:
+            action = {"kind": "baseline_checks_red",
+                      "checks": [{"id": r["id"], "command": r["argv"], "exit_code": r["exit_code"],
+                                  "stdout_tail": r["stdout_tail"], "stderr_tail": r["stderr_tail"]} for r in red],
+                      "baseline_results": {cid: {"exit_code": results[cid]["exit_code"]} for cid in check_ids},
+                      "message": "Baseline checks failed on the unchanged tree before any executor call. "
+                                 "Fix the environment and run again, or re-approve scope with baseline_may_fail "
+                                 "on the repo row for expected failures."}
+            self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner", "pending_owner_action": action})
+            self.save()
+            self.event("baseline_checks_red", checks=[r["id"] for r in red])
+            return 5
+        self.state["baseline_checks_done"] = True
+        self.save()
+        self.event("baseline_checks_green", checks=check_ids)
+        return None
+
     def phase_discover(self):
+        if self.policy("phase0_flow") == "pipeline":
+            return self.phase_discover_phase0()
         ws_cfg = self.contract["workspace_config"]
         max_retries = ws_cfg["max_discovery_protocol_retries"]
         correction = self.state.get("discovery_correction")
@@ -9823,7 +14548,9 @@ class WorkspaceDelivery(Delivery):
             if error is None:
                 try:
                     impact_map = validate_impact_map(candidate, self.workspace_root, self.state["inventory"],
-                                                     self.contract["workspace_config"], self.check_ids_list())
+                                                     self.contract["workspace_config"], self.check_ids_list(),
+                                                     enforce_matrix=bool(self.policy("matrix_binding")),
+                                                     declared_checks=self.effective_checks())
                 except ContractError as exc:
                     error = str(exc)
             if impact_map is not None:
@@ -9843,11 +14570,16 @@ class WorkspaceDelivery(Delivery):
                 suggested = self.suggested_scope_from_impact(impact_map)
                 suggested_path = os.path.join(self.state_dir, "suggested-scope.json")
                 atomic_json(suggested_path, suggested)
+                matrix_path = os.path.join(self.state_dir, "contract-matrix.json")
+                matrix_rows_now = self.state.get("contract_matrix") or []
+                atomic_json(matrix_path, matrix_rows_now)
                 self.state.update({"phase": "awaiting_scope", "status": "awaiting_owner",
                                    "pending_owner_action": {
                                        "kind": "scope_approval",
                                        "impact_map_path": os.path.join(self.state_dir, "impact-map.json"),
                                        "suggested_scope_path": suggested_path,
+                                       "matrix_path": matrix_path,
+                                       "contract_matrix_sha256": canonical_digest(matrix_rows_now),
                                        "change_repos": [r["repo"] for r in impact_map["repos"]
                                                         if r["disposition"] == "change"],
                                        "spec_gaps": impact_map["spec_gaps"]}})
@@ -9877,16 +14609,86 @@ class WorkspaceDelivery(Delivery):
         self.cleanup_stale_fifos()
         if self.state["status"] == "awaiting_owner":
             action_kind = (self.state.get("pending_owner_action") or {}).get("kind")
-            if action_kind in ("branch_required", "head_drift"):
+            if action_kind == "baseline_checks_red" and self.state.get("phase0_pipeline_version") == 2:
                 self.state["status"] = "ready"
                 self.state["pending_owner_action"] = None
+                self.state["phase"] = "preflight_scope"
+            elif action_kind == "discovery_blocked" and self.state.get("phase0_pipeline_version") == 2:
+                pend = self.state.get("pending_owner_action") or {}
+                retry_lanes = list(pend.get("lanes") or [])
+                self.state["status"] = "ready"
+                self.state["pending_owner_action"] = None
+                self.state["phase"] = "discover"
+                self.state["analyst_lane_protocol_failures"] = {}
+                self.state["analyst_merge_protocol_failures"] = {}
+                cached_lanes = self.state.setdefault("analyst_lanes", {})
+                for lid in (retry_lanes or list(cached_lanes.keys())):
+                    cached_lanes.pop(lid, None)
+                    gen_map = self.state.setdefault("analyst_lane_generations", {})
+                    gen_map[lid] = int(gen_map.get(lid) or 1) + 1
+                    self.state.setdefault("analyst_lane_feedback", {}).pop(lid, None)
+            elif action_kind in ("branch_required", "head_drift"):
+                self.state["status"] = "ready"
+                self.state["pending_owner_action"] = None
+            elif action_kind == "unchanged_tree_after_reject":
+                self.state["status"] = "ready"
+                self.state["pending_owner_action"] = None
+                self.state["phase"] = "executor"
+                self.state["active_attempt"] = None
+                clean_map = self.state.get("repo_clean_executor_tree") or {}
+                for rel in (self.state.get("correction_repos") or []):
+                    clean_map.pop(rel, None)
+            elif action_kind == "scope_tree_changed_in_review":
+                self.state["status"] = "ready"
+                self.state["pending_owner_action"] = None
+                self.state["phase"] = "checks"
+                self.state["read_only_turn"] = None
+                self.state["check_results_latest"] = {}
+                active = self.state.get("active_attempt")
+                if active is not None:
+                    active["reviews"] = []
+                    active["evidence"] = None
+                    active["evidence_sha256"] = None
+                    active["protocol_retries"] = {}
+                    active["reviewer_modes"] = {}
+                ro_path = os.path.join(self.state_dir, "read-only-before.json")
+                if os.path.isfile(ro_path):
+                    os.unlink(ro_path)
+            elif action_kind in ("review_base_evidence_missing", "scope_snapshot_unreadable"):
+                pend = self.state.get("pending_owner_action") or {}
+                self.state["phase"] = pend.get("resume_phase") or "checks"
+                self.state["status"] = "ready"
+                self.state["pending_owner_action"] = None
+                self.save()
+            elif action_kind == "phase0_blocked" and self.state.get("phase0_pipeline_version") == 2:
+                pend = self.state.get("pending_owner_action") or {}
+                source = pend.get("source")
+                retry_step = {"architect_t1": "architect_t1", "architect_protocol": "architect_t2",
+                              "chief_protocol": "chief", "chief_owner_return": "owner_return_chief"}.get(source)
+                if retry_step is None:
+                    return 5
+                self.state["status"] = "ready"
+                self.state["pending_owner_action"] = None
+                self.state["phase"] = "discover"
+                self.state["phase0_step"] = retry_step
+                self.state["architect_t1_protocol_failures"] = 0
+                self.state["architect_t2_protocol_attempts"] = {}
+                self.state["architect_t2_last_feedback"] = None
+                self.state["chief_protocol_attempts"] = {}
+                self.save()
             else:
                 return 5
         if self.state["phase"] == "awaiting_owner" or self.state["phase"] == "awaiting_scope":
             return 5
+        if self.state.get("scope") and self.state.get("phase") not in ("discover", "completed"):
+            if self._check_scope_commit_titles_or_stop():
+                return 5
         self.verify_interrupted_read_only()
         if os.path.isfile(self.baseline_path):
             self.baseline = load_json(self.baseline_path)
+        if self.state.get("scope") and self.state.get("phase") not in ("discover", "completed", "awaiting_scope"):
+            if not self._ensure_review_bases_from_saved_baseline():
+                return 5
         self.state["status"] = "running"
         self.save()
         while True:
@@ -9933,6 +14735,27 @@ class WorkspaceDelivery(Delivery):
             if current_hash != active["evidence_tree_sha256"]:
                 raise DeliveryError("workspace differs from the active evidence; budget amendment is unsafe")
 
+    def _check_scope_commit_titles_or_stop(self):
+        violations = []
+        for row in ((self.state.get("scope") or {}).get("repos") or []):
+            title = row.get("commit_title")
+            if title:
+                violations.extend(commit_title_trace_violations(
+                    title, row["repo"], run_id=self.state.get("run_id"), state_dir=self.state_dir))
+        if not violations:
+            return False
+        self.state.update({
+            "status": "awaiting_owner", "phase": "awaiting_owner",
+            "pending_owner_action": {
+                "kind": "scope_commit_title_invalid", "violations": violations[:50],
+                "detail": ("Approved commit_title contains forbidden process trace values. Commit titles belong "
+                           "to scope: fix commit_title in the scope file and re-approve via approve-scope. "
+                           "No executor correction is created for a title."),
+                "command": f"approve-scope --state-dir {shlex.quote(self.state_dir)} "
+                           "--scope-file <corrected-scope.json>"}})
+        self.save()
+        return True
+
     def phase_workspace_execution(self, phase):
         if phase == "preflight_scope":
             return self.phase_preflight_scope()
@@ -9959,11 +14782,15 @@ class WorkspaceDelivery(Delivery):
             return {}
         return load_json(os.path.join(self.state_dir, meta["snapshot_rel"]))
 
-    def _read_head_file_bytes(self, repo_abs, inner_rel):
-        completed = local_process(["git", "-C", repo_abs, "show", f"HEAD:{inner_rel}"], check=False)
+    def _read_commit_file_bytes(self, repo_abs, sha, inner_rel):
+        rev = f"{sha}:{inner_rel}" if sha else f"HEAD:{inner_rel}"
+        completed = local_process(["git", "-C", repo_abs, "show", rev], check=False)
         if completed.returncode != 0:
             return None
         return completed.stdout
+
+    def _read_head_file_bytes(self, repo_abs, inner_rel):
+        return self._read_commit_file_bytes(repo_abs, "HEAD", inner_rel)
 
     def _baseline_bytes_for(self, repo_rel, inner_rel):
         meta = (self.state.get("repo_baselines_meta") or {}).get(repo_rel) or {}
@@ -9975,7 +14802,169 @@ class WorkspaceDelivery(Delivery):
         if inner_rel in (meta.get("pre_dirty_paths") or []):
             raise DeliveryError(f"baseline backup missing for pre-dirty file {repo_rel}:{inner_rel}; refusing HEAD overwrite")
         repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
-        return self._read_head_file_bytes(repo_abs, inner_rel)
+        return self._read_commit_file_bytes(repo_abs, meta.get("head_sha") or "HEAD", inner_rel)
+
+    def _review_base_meta(self, repo_rel):
+        return (self.state.get("review_bases") or {}).get(repo_rel) or {}
+
+    def _review_base_snapshot(self, repo_rel):
+        meta = self._review_base_meta(repo_rel)
+        rel = meta.get("snapshot_rel")
+        if not rel:
+            return {}
+        cache = getattr(self, "_review_snap_cache", None)
+        if cache is None:
+            cache = self._review_snap_cache = {}
+        key = (repo_rel, rel, meta.get("tree_sha256"))
+        if key not in cache:
+            path = os.path.join(self.state_dir, rel)
+            cache[key] = load_json(path) if os.path.isfile(path) else {}
+        return cache[key]
+
+    def _review_base_bytes_for(self, repo_rel, inner_rel):
+        meta = self._review_base_meta(repo_rel)
+        slug = self._repo_slug(repo_rel)
+        blob_abs = os.path.join(self.state_dir, "review-base-blobs", slug, inner_rel)
+        if inner_rel in (meta.get("backed_up_paths") or []) and os.path.isfile(blob_abs):
+            with open(blob_abs, "rb") as stream:
+                return stream.read()
+        if inner_rel in (meta.get("pre_dirty_paths") or []) and inner_rel in (meta.get("backed_up_paths") or []):
+            raise DeliveryError(f"review_base blob missing for pre-dirty file {repo_rel}:{inner_rel}")
+        repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
+        return self._read_commit_file_bytes(repo_abs, meta.get("head_sha"), inner_rel)
+
+    def _review_base_combined_snapshot(self):
+        combined = {}
+        for entry in (self.state.get("scope") or {}).get("repos") or []:
+            repo_rel = entry["repo"]
+            for inner, record in self._review_base_snapshot(repo_rel).items():
+                combined[f"{repo_rel}/{inner}"] = record
+        return combined
+
+    def _changed_inner_for_review_base(self, repo_rel):
+        base_snap = self._review_base_snapshot(repo_rel)
+        current_snap = self._snapshot_scope_repo_with_retry(repo_rel)
+        return sorted(
+            inner for inner in set(base_snap) | set(current_snap)
+            if base_snap.get(inner) != current_snap.get(inner)
+            and (current_snap.get(inner) or base_snap.get(inner) or {}).get("type") != "dir"
+            and not secret_file_path(inner) and not contains_git_segment(inner))
+
+    def _ensure_review_bases_from_saved_baseline(self):
+        scope_repos = ((self.state or {}).get("scope") or {}).get("repos") or []
+        review_bases = self.state.setdefault("review_bases", {})
+        meta_all = self.state.get("repo_baselines_meta") or {}
+        restored_any = False
+        for entry in scope_repos:
+            repo_rel = entry["repo"]
+            existing = review_bases.get(repo_rel)
+            if isinstance(existing, dict) and existing.get("snapshot_rel") and existing.get("head_sha") \
+                    and os.path.isfile(os.path.join(self.state_dir, existing["snapshot_rel"])):
+                continue
+            meta = meta_all.get(repo_rel)
+            if not meta:
+                continue
+            head_sha = meta.get("head_sha")
+            pre_dirty = list(meta.get("pre_dirty_paths") or [])
+            backed_up = list(meta.get("backed_up_paths") or [])
+            snap = None
+            snap_rel = meta.get("snapshot_rel")
+            if snap_rel:
+                snap_abs = os.path.join(self.state_dir, snap_rel)
+                if os.path.isfile(snap_abs):
+                    try:
+                        snap = load_json(snap_abs)
+                    except (OSError, ValueError):
+                        snap = None
+            if snap is None and self.baseline:
+                prefix = f"{repo_rel}/"
+                extracted = {k[len(prefix):]: copy.deepcopy(v) for k, v in self.baseline.items()
+                             if isinstance(k, str) and k.startswith(prefix)}
+                if extracted:
+                    snap = extracted
+            slug = self._repo_slug(repo_rel)
+            missing_reason = None
+            if not head_sha:
+                missing_reason = f"saved baseline for {repo_rel} has no HEAD SHA (repo_baselines_meta incomplete)"
+            elif snap is None:
+                missing_reason = f"saved baseline snapshot for {repo_rel} is missing ({snap_rel or 'no snapshot_rel'})"
+            else:
+                for inner in backed_up:
+                    bpath = os.path.join(self.state_dir, "baseline-blobs", slug, inner)
+                    if not os.path.isfile(bpath):
+                        missing_reason = f"saved baseline blob missing for {repo_rel}:{inner}"
+                        break
+            if missing_reason:
+                resume_phase = self.state.get("phase")
+                self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner",
+                                   "pending_owner_action": {
+                                       "kind": "review_base_evidence_missing", "repo": repo_rel,
+                                       "resume_phase": resume_phase, "detail": (
+                                           missing_reason + ". Review base is never rebuilt from the current "
+                                           "worktree; restore the 0.10.2 baseline files and resume with run."),
+                                       "command": f"run --state-dir {self.state_dir}"}})
+                self.save()
+                return False
+            os.makedirs(os.path.join(self.state_dir, "review-base-blobs", slug), mode=0o700, exist_ok=True)
+            for inner in backed_up:
+                src = os.path.join(self.state_dir, "baseline-blobs", slug, inner)
+                dst = os.path.join(self.state_dir, "review-base-blobs", slug, inner)
+                os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+                secure_copy_stream(src, dst)
+                os.chmod(dst, 0o600)
+            os.makedirs(os.path.join(self.state_dir, "review-bases"), mode=0o700, exist_ok=True)
+            new_snap_rel = os.path.join("review-bases", slug + ".json")
+            atomic_write(os.path.join(self.state_dir, new_snap_rel), json_text(snap))
+            review_bases[repo_rel] = {
+                "snapshot_rel": new_snap_rel, "head_sha": head_sha,
+                "branch": meta.get("branch"),
+                "pre_dirty_paths": pre_dirty, "backed_up_paths": backed_up,
+                "tree_sha256": meta.get("tree_sha256") or hashlib.sha256(json_text(snap).encode("utf-8")).hexdigest(),
+                "restored_from_saved_baseline": True,
+            }
+            restored_any = True
+            self.event("review_base_restored_from_baseline", repo=repo_rel, head_sha=head_sha)
+        if restored_any:
+            self._review_snap_cache = {}
+            self.save()
+        return True
+
+    def _freeze_review_base(self, entry):
+        repo_rel = entry["repo"]
+        review_bases = self.state.setdefault("review_bases", {})
+        if repo_rel in review_bases:
+            return
+        repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
+        ex = self._excluded_dirs_for_repo(repo_rel)
+        snap = snapshot_tree(repo_abs, ex["skip_dirs"], ex["skip_files"])
+        snap.pop(".", None)
+        tracked = set(x for x in git_output(repo_abs, ["ls-files", "-z"]).split("\0") if x)
+        dirty = set(porcelain_paths(repo_status_porcelain(repo_abs)))
+        slug = self._repo_slug(repo_rel)
+        backed_up = []
+        for inner, rec in sorted(snap.items()):
+            if rec.get("type") != "file" or secret_file_path(inner) or rec.get("mode", 0) is None:
+                continue
+            if inner in tracked and inner not in dirty:
+                continue
+            full = os.path.join(repo_abs, inner)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            blob_abs = os.path.join(self.state_dir, "review-base-blobs", slug, inner)
+            os.makedirs(os.path.dirname(blob_abs), mode=0o700, exist_ok=True)
+            secure_copy_stream(full, blob_abs)
+            os.chmod(blob_abs, 0o600)
+            backed_up.append(inner)
+        os.makedirs(os.path.join(self.state_dir, "review-bases"), mode=0o700, exist_ok=True)
+        snap_rel = os.path.join("review-bases", slug + ".json")
+        atomic_write(os.path.join(self.state_dir, snap_rel), json_text(snap))
+        review_bases[repo_rel] = {
+            "snapshot_rel": snap_rel, "head_sha": repo_head_commit(repo_abs),
+            "branch": repo_branch_name(repo_abs),
+            "pre_dirty_paths": sorted(dirty), "backed_up_paths": sorted(backed_up),
+            "tree_sha256": hashlib.sha256(json_text(snap).encode("utf-8")).hexdigest(),
+        }
+        self.event("review_base_frozen", repo=repo_rel, head_sha=review_bases[repo_rel]["head_sha"])
 
     def _baseline_repo(self, entry):
         repo_rel = entry["repo"]
@@ -10021,6 +15010,7 @@ class WorkspaceDelivery(Delivery):
         atomic_json(self.baseline_path, self.baseline)
         self.state.setdefault("repo_progress", {})[repo_rel] = self.state["repo_progress"].get(repo_rel) \
             or {"status": "pending"}
+        self._freeze_review_base(entry)
 
     def _prepare_turn_isolation_guard(self, turn_repos):
         turn_set = set(turn_repos or [])
@@ -10259,16 +15249,27 @@ class WorkspaceDelivery(Delivery):
         repos = (self.state.get("scope") or {}).get("repos") or []
         if not repos:
             raise ContractError("approved scope has no repositories")
-        if self.state.get("rebaseline_requested"):
-            for entry in repos:
-                repo_rel = entry["repo"]
-                self.state.get("repo_baselines_meta", {}).pop(repo_rel, None)
-                self.state.get("repo_secret_ledgers", {}).pop(repo_rel, None)
-                self.state.get("repo_git_baselines", {}).pop(repo_rel, None)
-            self.baseline = {k: v for k, v in self.baseline.items()
-                             if not any(k.startswith(r["repo"] + "/") for r in repos)}
-            atomic_json(self.baseline_path, self.baseline)
-        missing_meta = [entry for entry in repos if entry["repo"] not in self.state.get("repo_baselines_meta", {})]
+        rebaseline_req = bool(self.state.get("rebaseline_requested"))
+        refresh_entries = []
+        missing_meta = []
+        for entry in repos:
+            repo_rel = entry["repo"]
+            repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
+            try:
+                sd_publication_boundary.check_public_remote_allowed(
+                    repo_abs, entry.get("allow_public_repo", False))
+            except ValueError as exc:
+                raise ContractError(str(exc)) from exc
+            meta = (self.state.get("repo_baselines_meta") or {}).get(repo_rel)
+            if meta is None:
+                missing_meta.append(entry)
+                refresh_entries.append(entry)
+            elif rebaseline_req:
+                cur_head = repo_head_commit(repo_abs)
+                cur_branch = repo_branch_name(repo_abs)
+                old_branch = meta.get("branch")
+                if cur_head != meta.get("head_sha") or cur_branch != old_branch:
+                    refresh_entries.append(entry)
         branch_mismatches = []
         for entry in repos:
             repo_rel = entry["repo"]
@@ -10298,16 +15299,25 @@ class WorkspaceDelivery(Delivery):
             return 5
         if self.check_scope_drift_or_stop():
             return 5
-        for entry in missing_meta:
+        for entry in refresh_entries:
             self._baseline_repo(entry)
         if self.state.get("rebaseline_requested"):
             self.state["rebaseline_requested"] = False
+        for entry in repos:
+            self._freeze_review_base(entry)
+        self._review_snap_cache = {}
         self.guard_git()
         self.guard_secret_files("preflight_scope")
         scope_set = {r["repo"] for r in repos}
         self.state["non_scope_status_baseline"] = {
             e["path"]: repo_status_porcelain(os.path.realpath(os.path.join(self.workspace_root, e["path"])))
             for e in self.state.get("inventory") or [] if e["path"] not in scope_set}
+        if self.state.get("phase0_pipeline_version") == 2 \
+                and (self.state.get("chief_acceptance") or self.state.get("owner_phase0_override")) \
+                and not self.state.get("baseline_checks_done") and not self.state.get("checkpoints"):
+            code = self.run_baseline_checks()
+            if code is not None:
+                return code
         self.state.update({"phase": "plan", "status": "ready"})
         self.save()
         self.event("workspace_scope_preflight_done", scope_version=self.state.get("scope_version"))
@@ -10375,6 +15385,27 @@ class WorkspaceDelivery(Delivery):
                 next_wave = pending_in_wave
                 break
         if next_wave is not None:
+            def has_unfinished_dependent(lib_repo):
+                for other in scope_map:
+                    if other == lib_repo or (self.state.get("repo_progress") or {}).get(other, {}).get("status") == "completed":
+                        continue
+                    deps_seen = set()
+                    stack = list(scope_map[other].get("depends_on") or [])
+                    while stack:
+                        dep = stack.pop()
+                        if dep in deps_seen or dep not in scope_map:
+                            continue
+                        if dep == lib_repo:
+                            return True
+                        deps_seen.add(dep)
+                        stack.extend(scope_map[dep].get("depends_on") or [])
+                return False
+
+            pub_in_wave = [r for r in next_wave
+                           if scope_map[r].get("publish_after") and has_unfinished_dependent(r)]
+            is_publish_gate = bool(pub_in_wave)
+            if pub_in_wave:
+                next_wave = sorted(pub_in_wave)
             check_ids = sorted({c for r in next_wave for c in scope_map[r]["checks"]}
                                | set(self.contract["workspace_config"]["wave_gate_checks"]))
             instruction = "; ".join(f"{r}: {scope_map[r].get('instruction') or scope_map[r].get('notes') or ''}"
@@ -10382,6 +15413,8 @@ class WorkspaceDelivery(Delivery):
             checkpoint = {"number": len(self.state["checkpoints"]) + 1, "name": f"wave-{len(self.state['checkpoints']) + 1}",
                           "instruction": instruction or self.contract["task"], "repos": next_wave, "checks": check_ids,
                           "artifacts": [], "final": False, "base_run_mode": "wave", "run_mode": "wave", "attempts": []}
+            if is_publish_gate:
+                checkpoint["publish_gate"] = True
             self.state["checkpoints"].append(checkpoint)
             self.state["current_checkpoint"] = checkpoint["number"]
             self.state["pending_instruction"] = checkpoint["instruction"]
@@ -10393,7 +15426,7 @@ class WorkspaceDelivery(Delivery):
 
         scope_check_union = {c for r in scope_repos for c in r["checks"]}
         scope_repo_set = set(scope_map)
-        applicable_dod = {c["id"] for c in self.contract["definition_of_done"]["checks"]
+        applicable_dod = {c["id"] for c in self.effective_checks()
                           if not c.get("repo")
                           or resolve_repo_name(c["repo"], self.state["inventory"]) in scope_repo_set}
         all_scope_ids = sorted(scope_check_union | applicable_dod)
@@ -10421,8 +15454,26 @@ class WorkspaceDelivery(Delivery):
         upstream = []
         for rel, prog in sorted((self.state.get("repo_progress") or {}).items()):
             if prog.get("status") == "completed" and rel != repo_rel:
-                upstream.append({"repo": rel, "status": "completed",
-                                 "summary": (prog.get("summary") or "")[:1000]})
+                item = {"repo": rel, "status": "completed",
+                        "summary": (prog.get("summary") or "")[:1000]}
+                if prog.get("artifact_version"):
+                    item["artifact_version"] = prog["artifact_version"]
+                upstream.append(item)
+        confirmed_ex = self.state.get("confirmed_examples") or []
+        confirmed_block = ("Implement each confirmed worked example below as an executed test with EXACTLY these "
+                           "values; never alter a confirmed value:\n" + prompt_json_text(confirmed_ex)) \
+            if confirmed_ex else "None confirmed."
+        deferred_rows = [r for r in (self.state.get("contract_matrix") or [])
+                         if r.get("id") in set(self.state.get("deferred_row_ids") or [])]
+        deferred_block = ("Do NOT implement these owner-deferred rows by guesswork until their deferred question is "
+                          "answered:\n" + prompt_json_text(deferred_rows)) if deferred_rows else "None deferred."
+        baseline_res = self.state.get("baseline_checks") or {}
+        baseline_block = prompt_json_text(
+            {k: {"exit_code": v.get("exit_code"), "baseline_may_fail": v.get("baseline_may_fail"),
+                 "command": v.get("argv")} for k, v in baseline_res.items()}) \
+            if baseline_res else "Baseline check results not present."
+        sf = self.state.get("pending_findings_structured") or []
+        sf_block = prompt_json_text(sf) if sf else "None (no rejected findings pending)."
         prompt = render(self.workspace_template("executor.md"), {
             "task": self.contract["task"],
             "contract": prompt_json_text(self.role_contract("executor", repo_rel)),
@@ -10431,12 +15482,21 @@ class WorkspaceDelivery(Delivery):
             "checkpoint": checkpoint["name"], "stage_name": checkpoint["name"],
             "instruction": instruction or self.contract["task"],
             "impact_json": prompt_json_text(impact_row or {}),
+            "matrix_block": prompt_json_text(self.role_contract("executor", repo_rel)["contract_matrix"]),
             "upstream_json": prompt_json_text(upstream),
             "assumptions_block": prompt_json_text(self.state.get("assumptions") or []),
             "spec_gaps_block": prompt_json_text(self.state.get("spec_gaps") or []),
             "rules_block": self.rule_block_text(repo_rel=repo_rel),
             "spec_block": self.spec_block_text(),
-            "correction": correction or "None."})
+            "correction": correction or "None.",
+            "executor_check_policy": self.policy("executor_check_policy"),
+            "confirmed_examples_block": confirmed_block,
+            "deferred_rows_block": deferred_block,
+            "baseline_checks_block": baseline_block,
+            "structured_findings_block": sf_block,
+            "document_section": getattr(self, "_document_executor_section_text", lambda: "")()})
+        prompt += self._executor_spec_gap_prompt_block()
+        prompt += self._accepted_phase0_findings_prompt_block()
         prompt = redact_text(prompt)
         global_turn = self.state.get("executor_turns", 0) + index + 1
         lane_dir_rel = os.path.join(active["directory"], f"repo-{index}-executor-turn-{global_turn:04d}")
@@ -10536,6 +15596,8 @@ class WorkspaceDelivery(Delivery):
         response_text = (result.get("executor_response") or {}).get("result") or ""
         requests = self.parse_scope_expansion_requests(response_text)
         lane["scope_expansions"] = copy.deepcopy(requests)
+        lane["spec_gap_report"] = sd_spec_gaps.parse_spec_gap_markers(response_text) \
+            if self.policy("spec_gap_stop") and response_text else {"gaps": [], "malformed": []}
         return lane, requests
 
     def lane_public_from_saved_process(self, lane, result):
@@ -10545,6 +15607,9 @@ class WorkspaceDelivery(Delivery):
                     "executor_failure", "executor_session_id", "last_message", "executor_log"):
             if result.get(key) is not None or key in lane_obj:
                 lane_obj[key] = result.get(key)
+        if self.policy("spec_gap_stop"):
+            resp = (result.get("executor_response") or {}).get("result") or ""
+            lane_obj["spec_gap_report"] = sd_spec_gaps.parse_spec_gap_markers(resp)
         lane_obj["executor_stdout_sha256"] = result.get("stdout_sha256") or result.get("executor_stdout_sha256")
         lane_obj["executor_stderr_sha256"] = result.get("stderr_sha256") or result.get("executor_stderr_sha256")
         if lane_obj.get("executor_session_id"):
@@ -10829,6 +15894,49 @@ class WorkspaceDelivery(Delivery):
         self.guard_secret_files("executor")
         self.save()
 
+        if self.policy("spec_gap_stop"):
+            all_gaps = []
+            gap_malformed = []
+            for lane_public in lane_out:
+                report = lane_public.get("spec_gap_report") or {}
+                for item in report.get("malformed") or []:
+                    gap_malformed.append(dict(item, repo=lane_public["repo"]))
+                for gap_item in report.get("gaps") or []:
+                    all_gaps.append(dict(gap_item, repo=lane_public["repo"]))
+            if gap_malformed:
+                self._record_malformed_spec_gaps(gap_malformed)
+            if all_gaps:
+                unanswered, already = sd_spec_gaps.split_answered_gaps(
+                    all_gaps, self.state.get("spec_gap_answers"))
+                if already:
+                    self._note_repeat_spec_gaps(already)
+                if unanswered:
+                    self.state["pending_spec_gaps"] = copy.deepcopy(unanswered)
+                    self.state["active_attempt"] = None
+                    self.state["gap_resume_repos"] = sorted(targets)
+                    self.state["pending_owner_action"] = {
+                        "kind": "spec_gap", "gaps": unanswered,
+                        "resume_repos": sorted(targets),
+                        "malformed_spec_gaps": copy.deepcopy(self.state.get("malformed_spec_gap_markers") or []),
+                        "command": f"answer-spec-gap --state-dir {self.state_dir} --file <answers.json>"}
+                    self.state["phase"] = "awaiting_owner"
+                    self.state["status"] = "awaiting_owner"
+                    self.event("spec_gap_stop", count=len(unanswered), repos=sorted(targets))
+                    self.save()
+                    return 5
+
+        if self.policy("review_convergence"):
+            texts = []
+            for lane_public in lane_out:
+                proc_path = os.path.join(self.state_dir, lane_public["directory"], "process.json")
+                if os.path.isfile(proc_path):
+                    proc_doc = load_json(proc_path)
+                    texts.append((proc_doc.get("executor_response") or {}).get("result") or "")
+            if self._dispute_and_unchanged_check(
+                    self.workspace_root, "\n".join(texts),
+                    bool(active.get("executor_failure")), active):
+                return 5
+
         if expansions:
             suggested_repos = []
             first_branch = next((r["expected_branch"] for r in self.state["scope"]["repos"]), "feature/change")
@@ -10839,7 +15947,10 @@ class WorkspaceDelivery(Delivery):
                          "expected_branch": cand.get("expected_branch") or (existing or {}).get("expected_branch") or first_branch,
                          "base_branch": cand.get("base_branch") or (existing or {}).get("base_branch") or default_base,
                          "allowed_writes": (existing or {}).get("allowed_writes") or [],
-                         "checks": (existing or {}).get("checks") or list(self.check_ids_list())[:1],
+                         "checks": (existing or {}).get("checks") or sorted(
+                             c["id"] for c in self.effective_checks()
+                             if c.get("repo") not in WORKSPACE_CHECK_REPO_VALUES
+                             and (resolve_repo_name(c.get("repo"), self.state["inventory"]) or c.get("repo")) == cand["repo"]),
                          "depends_on": (existing or {}).get("depends_on") or [], "notes": cand["reason"]}
                 ev_inner = os.path.relpath(os.path.join(self.workspace_root, cand["evidence"][0]["path"]),
                                           os.path.join(self.workspace_root, cand["repo"]))
@@ -10895,7 +16006,7 @@ class WorkspaceDelivery(Delivery):
         return result
 
     def run_dod_checks(self, check_ids, active):
-        selected = {c["id"]: c for c in self.contract["definition_of_done"]["checks"]}
+        selected = {c["id"]: c for c in self.effective_checks()}
         unknown = sorted(set(check_ids) - set(selected))
         if unknown:
             raise ContractError(f"unknown DoD check ids referenced: {unknown}")
@@ -11011,6 +16122,41 @@ class WorkspaceDelivery(Delivery):
             return 5
         if self.state.get("active_attempt") is not active:
             active = self.state["active_attempt"]
+        doc_rules = self._effective_workspace_document_rules()
+        if ok and not active.get("executor_failure"):
+            doc_violations = (sd_document_checks.evaluate_documents(self.workspace_root, doc_rules)
+                              if doc_rules else [])
+            trace_violations = self._process_trace_violations()
+            if doc_violations or trace_violations:
+                all_violations = list(doc_violations) + list(trace_violations)
+                active["deterministic_review_violations"] = all_violations
+                lines = ["Deterministic pre-review checks failed before reviewer calls (fix all items):"]
+                lines.extend(f"- {v}" for v in all_violations)
+                source = "documents_deterministic" if doc_violations and not trace_violations else "publication_boundary"
+                self.reject_workspace_attempt(
+                    checkpoint, utf8_byte_prefix("\n".join(lines), 32000), source,
+                    active.get("target_repos") or checkpoint["repos"],
+                    active.get("evidence"), active.get("evidence_sha256"))
+                return None
+
+        if checkpoint.get("publish_gate"):
+            if not ok or active.get("executor_failure") or active.get("scope_violations_this_attempt"):
+                correction = self._check_failure_text(active)
+                self.reject_workspace_attempt(checkpoint, correction, "publish_checks",
+                                              active.get("target_repos") or checkpoint["repos"],
+                                              active.get("evidence"), active.get("evidence_sha256"),
+                                              keep_mode_for_wave=True)
+                checkpoint["run_mode"] = "targeted"
+                self.save()
+                return None
+            active["evidence_tree_sha256"] = hashlib.sha256(json_text(self.snapshot_for()).encode("utf-8")).hexdigest()
+            evidence = self.write_evidence(checkpoint)
+            if evidence is None:
+                return None
+            self.state["phase"] = "review"
+            self.state["status"] = "running"
+            self.save()
+            return None
 
         if active.get("final_stage"):
             if not ok or active.get("executor_failure"):
@@ -11075,6 +16221,10 @@ class WorkspaceDelivery(Delivery):
 
         targets = failed_targets or verify_repos or list(checkpoint["repos"])
         correction = self._check_failure_text(active)
+        if self.state.get("late_batch_active"):
+            self._late_batch_abort_to_stop(checkpoint, "Checks failed during the late findings batch round: "
+                                                     + (correction or "")[:1500])
+            return 5
         if checkpoint.get("base_run_mode") == "final" and (
                 checkpoint.get("run_mode") == "targeted" or self.state.get("correction_repos")):
             prior_corr = self.state.get("correction_repos") or list(active.get("target_repos") or targets)
@@ -11089,6 +16239,18 @@ class WorkspaceDelivery(Delivery):
             checkpoint["run_mode"] = "targeted"
             self.state["phase"] = "executor"
             self.state["status"] = "running"
+            rounds = self._bump_correction_round(checkpoint)
+            self.state["last_rejected_findings"] = copy.deepcopy(structured_rejected_findings(active, self.state_dir))
+            self.state["last_rejected_tree_sha256"] = self._convergence_tree_hash(self.workspace_root)
+            if self._correction_cap_reached(rounds):
+                self.state["status"] = "blocked_budget"
+                self.state["pending_owner_action"] = {
+                    "kind": "budget_amendment", "budget": "max_attempts_per_checkpoint",
+                    "used": str(rounds), "required": str(rounds + 1)}
+                self.event("workspace_subwave_checks_failed", checkpoint=checkpoint["number"],
+                           failed_targets=targets, remaining_corr=self.state["correction_repos"])
+                self.save()
+                return 5
             self.event("workspace_subwave_checks_failed", checkpoint=checkpoint["number"],
                        failed_targets=targets, remaining_corr=self.state["correction_repos"])
             self.save()
@@ -11103,7 +16265,7 @@ class WorkspaceDelivery(Delivery):
         for result in active.get("checks") or []:
             if result.get("exit_code") == 0:
                 continue
-            check = next((c for c in self.contract["definition_of_done"]["checks"] if c["id"] == result["id"]), None)
+            check = next((c for c in self.effective_checks() if c["id"] == result["id"]), None)
             if check and check.get("repo"):
                 rel = resolve_repo_name(check["repo"], self.state["inventory"])
                 if rel and rel not in repos:
@@ -11135,14 +16297,26 @@ class WorkspaceDelivery(Delivery):
 
     def reject_workspace_attempt(self, checkpoint, correction, source, target_repos,
                                  evidence=None, evidence_sha256=None, keep_mode_for_wave=False):
+        if self._late_batch_abort_to_stop(checkpoint, "Late findings batch attempt rejected: " + (correction or "")[:1500]):
+            return None
         active = self.state.get("active_attempt") or {}
         number = active.get("number") or (len(checkpoint["attempts"]) + 1)
+        repeat_note = self._repeat_gap_notes_text()
+        if repeat_note:
+            correction = (correction or "") + "\n\n" + repeat_note
+        structured = structured_rejected_findings(active, self.state_dir)
         attempt = {"number": number, "decision": "rejected", "evidence": evidence,
                    "evidence_sha256": evidence_sha256, "tree_sha256": active.get("evidence_tree_sha256"),
-                   "correction": correction, "decision_source": source, "review_summary": []}
+                   "correction": correction, "decision_source": source, "review_summary": [],
+                   "structured_findings": copy.deepcopy(structured)}
         checkpoint["attempts"].append(attempt)
+        rounds = self._bump_correction_round(checkpoint)
         self.state["active_attempt"] = None
         self.state["pending_correction"] = correction
+        self.state["pending_findings_structured"] = structured
+        self.state["last_rejected_findings"] = copy.deepcopy(structured)
+        self.state["last_rejected_tree_sha256"] = active.get("evidence_tree_sha256") \
+            or self._convergence_tree_hash(self.workspace_root)
         self.state["correction_repos"] = list(dict.fromkeys(target_repos or checkpoint["repos"]))
         clean_map = self.state.get("repo_clean_executor_tree") or {}
         for rel in self.state["correction_repos"]:
@@ -11154,11 +16328,13 @@ class WorkspaceDelivery(Delivery):
         self.state["phase"] = "executor"
         self.state["status"] = "awaiting_correction"
         self.state["pending_controller_decision"] = None
-        if number >= self.max_attempts_per_checkpoint():
+        if self._correction_cap_reached(rounds) or (not self.policy("correction_cap")
+                                                   and number >= self.max_attempts_per_checkpoint()):
+            used_val = rounds if self.policy("correction_cap") else number
             self.state.update({"phase": "executor", "status": "blocked_budget",
                                "pending_owner_action": {
                                    "kind": "budget_amendment", "budget": "max_attempts_per_checkpoint",
-                                   "used": str(number), "required": str(number + 1)}})
+                                   "used": str(used_val), "required": str(used_val + 1)}})
         self.event("workspace_attempt_rejected", checkpoint=checkpoint["number"], attempt=number,
                    source=source, targets=self.state["correction_repos"])
         self.save()
@@ -11250,7 +16426,7 @@ class WorkspaceDelivery(Delivery):
                 repo_rel, inner_rel = matched_repo, item["path"][len(matched_repo) + 1:]
             else:
                 repo_rel, inner_rel = item["path"].split("/", 1) if "/" in item["path"] else ("", item["path"])
-            base_bytes = self._baseline_bytes_for(repo_rel, inner_rel) if include_contents else None
+            base_bytes = self._review_base_bytes_for(repo_rel, inner_rel) if include_contents else None
             base_text = base_bytes.decode("utf-8", errors="replace") if base_bytes is not None else ""
             if include_contents and isinstance(current_view.get("content"), str):
                 after_lines = current_view["content"].splitlines()
@@ -11276,24 +16452,41 @@ class WorkspaceDelivery(Delivery):
             record.update(self.review_text(absolute, include_contents))
             required_artifacts.append(record)
         scope = (self.state.get("scope") or {}).get("repos") or []
+        prior_passes = []
+        for rel, pp in sorted((self.state.get("publish_passes") or {}).items()):
+            prior_passes.append({k: copy.deepcopy(pp.get(k)) for k in
+                                 ("repo", "artifact_version", "evidence_sha256", "review_bundle_sha256",
+                                  "tree_sha256", "published", "published_head") if k in pp})
+            prior_passes[-1]["repo"] = rel
         return {
             "version": 2, "checkpoint": evidence["checkpoint"], "attempt": evidence["attempt"],
             "task": self.contract["task"],
             "review_requirements": [{"id": reviewer["id"], "requirements": reviewer["requirements"]}
                                     for reviewer in self.contract["reviewers"]],
+            "contract_matrix": copy.deepcopy(self.state.get("contract_matrix") or []),
+            "confirmed_examples": copy.deepcopy(self.state.get("confirmed_examples") or []),
+            "baseline_checks": {k: {"exit_code": v.get("exit_code"), "argv": v.get("argv"), "cwd": v.get("cwd")}
+                                for k, v in (self.state.get("baseline_checks") or {}).items()},
             "tree_sha256": evidence["tree_sha256"],
             "changed_files": changed,
             "tracked_diff": "\n\n".join(c.get("baseline_diff") or "" for c in changed),
+            "external_commits": self._external_commits_for_bundle(),
+            "prior_publish_passes": prior_passes,
+            "publish_review": bool(((self.state.get("active_attempt") or {}).get("publish_gate"))
+                                   or ((self.state["checkpoints"][-1]).get("publish_gate")
+                                       if self.state.get("checkpoints") else False)),
             "required_artifacts": required_artifacts,
             "context_sources": self.review_context_sources(include_contents),
             "checks": checks, "required_changes": evidence["required_changes"], "artifacts": evidence["artifacts"],
             "git_status": evidence["git_status"],
             "assumptions": copy.deepcopy(self.state.get("assumptions") or []),
             "spec_gaps": copy.deepcopy(self.state.get("spec_gaps") or []),
+            "owner_accepted_phase0_findings": copy.deepcopy(self.state.get("accepted_phase0_findings") or []),
             "rule_sources": [{"path": r["path"], "content": r["content"]} if include_contents
                              else {"path": r["path"], "sha256": r["sha256"]}
                              for r in (self.state.get("rule_sources") or [])],
-            "workspace_scope": [{"repo": r["repo"], "allowed_writes": r["allowed_writes"]} for r in scope],
+            "workspace_scope": [{"repo": r["repo"], "allowed_writes": r["allowed_writes"],
+                                 "document_paths": list(r.get("document_paths") or [])} for r in scope],
             "coverage": evidence.get("coverage"),
             "executor_lane_identities": [
                 {"repo": lane.get("repo"), "rollout_identity": lane.get("rollout_identity")}
@@ -11336,10 +16529,11 @@ class WorkspaceDelivery(Delivery):
             self.event("workspace_evidence_invalidated_tree_changed", checkpoint=checkpoint["number"])
             self.save()
             return None
-        changes = changed_paths(self.baseline, current)
-        changed_entries = [{"path": p, "before": self.baseline.get(p), "after": current.get(p)}
+        rb_baseline = self._review_base_combined_snapshot()
+        changes = changed_paths(rb_baseline, current)
+        changed_entries = [{"path": p, "before": rb_baseline.get(p), "after": current.get(p)}
                            for p in changes
-                           if (current.get(p) or self.baseline.get(p) or {}).get("type") != "dir"]
+                           if (current.get(p) or rb_baseline.get(p) or {}).get("type") != "dir"]
         lanes_for_evidence = active.get("lanes") or self.state.get("last_executor_lanes") or []
         lane_summaries = []
         for lane in lanes_for_evidence:
@@ -11353,19 +16547,20 @@ class WorkspaceDelivery(Delivery):
             })
         first_lane = lane_summaries[0] if lane_summaries else None
         required_results = evaluate_required_changes(active.get("required_changes") or [],
-                                                      self.baseline, self.workspace_root)
+                                                      rb_baseline, self.workspace_root)
         active["required_change_results"] = required_results
         active["required_change_failures"] = [item["path"] + ": " + item["reason"] for item in required_results
                                               if not item["pass"]]
-        violations = evaluate_deterministic_review(self.workspace_root, self.contract["deterministic_review"])
+        violations = list(evaluate_deterministic_review(self.workspace_root, self.contract["deterministic_review"])) \
+            + self._process_trace_violations()
         active["deterministic_review_violations"] = violations
         repo_hashes = self.repo_tree_hashes_map()
         coverage = compute_workspace_coverage(
-            self.state, self.workspace_root, self.state["inventory"], self.baseline, current,
+            self.state, self.workspace_root, self.state["inventory"], rb_baseline, current,
             repo_hashes, self.state.get("check_results_latest") or {},
             self.contract["workspace_config"]["required_coverage_repos"],
             self.contract["workspace_config"]["required_coverage_spec_items"],
-            required_dod_checks=self.contract["definition_of_done"]["checks"])
+            required_dod_checks=self.effective_checks())
         evidence = {
             "checkpoint": checkpoint["number"], "attempt": active["number"],
             "executor_failure": active.get("executor_failure"),
@@ -11391,7 +16586,11 @@ class WorkspaceDelivery(Delivery):
             "diff_numstat": "",
             "deterministic_review": {"violations": violations},
             "coverage": coverage,
+            "baseline_checks": copy.deepcopy(self.state.get("baseline_checks") or {}),
+            "confirmed_examples": copy.deepcopy(self.state.get("confirmed_examples") or []),
         }
+        self.state["test_line_counts"] = self.compute_test_line_counts()
+        evidence["test_line_counts"] = copy.deepcopy(self.state["test_line_counts"])
         failures = ([evidence["executor_failure"]] if evidence["executor_failure"] else []) \
             + list(active["required_change_failures"]) \
             + [f"check {x['id']} exited {x['exit_code']}" for x in evidence["checks"] if x["exit_code"] != 0] \
@@ -11423,7 +16622,8 @@ class WorkspaceDelivery(Delivery):
         evidence["evidence_gaps"] = self.evidence_gaps(evidence)
         base_hash = hashlib.sha256(json_text(self.reviewer_evidence(evidence)).encode("utf-8")).hexdigest()
         for review in active["reviews"]:
-            if review["verdict"] is not None and review["verdict"].get("evidence_sha256") != base_hash:
+            if not review.get("carried") and review["verdict"] is not None \
+                    and review["verdict"].get("evidence_sha256") != base_hash:
                 raise DeliveryError("evidence content or log hashes changed after an independent review")
         self.verify_acceptance_identities(evidence)
         evidence_text = json_text(evidence)
@@ -11440,6 +16640,16 @@ class WorkspaceDelivery(Delivery):
 
     def phase_evaluate(self, checkpoint):
         active = self.state["active_attempt"]
+        if self.state.get("late_batch_active") and active.get("reviews"):
+            rc_late = self._finish_late_findings_batch_round(checkpoint)
+            if rc_late is not None:
+                return rc_late
+            active = self.state["active_attempt"]
+            if active is None or not active.get("evidence"):
+                self.state["phase"] = "checks"
+                self.state["status"] = "running"
+                self.save()
+                return None
         current_hash = hashlib.sha256(json_text(self.snapshot_for()).encode("utf-8")).hexdigest()
         if current_hash != active.get("evidence_tree_sha256"):
             self.invalidate_active_evidence()
@@ -11453,24 +16663,34 @@ class WorkspaceDelivery(Delivery):
         evidence = load_json(evidence_path)
         self.verify_evidence_logs(evidence)
         coverage = compute_workspace_coverage(
-            self.state, self.workspace_root, self.state["inventory"], self.baseline, self.snapshot_for(),
+            self.state, self.workspace_root, self.state["inventory"],
+            self._review_base_combined_snapshot(), self.snapshot_for(),
             self.repo_tree_hashes_map(), self.state.get("check_results_latest") or {},
             self.contract["workspace_config"]["required_coverage_repos"],
             self.contract["workspace_config"]["required_coverage_spec_items"],
-            required_dod_checks=self.contract["definition_of_done"]["checks"])
+            required_dod_checks=self.effective_checks())
         cur_hashes = self.repo_tree_hashes_map()
         done_check_ids = {r.get("id") for r in (active.get("checks") or [])}
         checks_ok = bool(active.get("checks")) and not (set(active.get("check_ids") or []) - done_check_ids) and all(
             r.get("exit_code") == 0 and (r.get("repo_tree_hashes") or {}) == cur_hashes for r in active["checks"])
-        reviewers_ok = len(active.get("reviews") or []) == len(self.contract["reviewers"]) and all(
+        bmf_ids = sorted({c for row in (self.state.get("scope") or {}).get("repos") or []
+                          for c in (row.get("baseline_may_fail") or [])}) \
+            if not checkpoint.get("publish_gate") and checkpoint.get("final", True) else []
+        latest_checks = self.state.get("check_results_latest") or {}
+        bmf_red = [cid for cid in bmf_ids if not (
+            latest_checks.get(cid) and latest_checks[cid].get("exit_code") == 0
+            and (latest_checks[cid].get("repo_tree_hashes") or {}) == cur_hashes)]
+        reviewers_ok = self._reviewers_acceptance_ok(active) and len(active.get("reviews") or []) == len(self.contract["reviewers"]) and all(
             r.get("exit_code") == 0 and not r.get("verdict_error") and (r.get("verdict") or {}).get("verdict") == "pass"
             for r in (active.get("reviews") or []))
         required_failures = active.get("required_change_failures") or []
-        deterministic_violations = evaluate_deterministic_review(
-            self.workspace_root, self.contract["deterministic_review"])
+        deterministic_violations = list(evaluate_deterministic_review(
+            self.workspace_root, self.contract["deterministic_review"])) + self._process_trace_violations()
         missing_artifacts = [a["path"] for a in (active.get("artifacts") or []) if not a.get("exists")]
-        if checks_ok and reviewers_ok and not active.get("executor_failure") \
+        if checks_ok and reviewers_ok and not bmf_red and not active.get("executor_failure") \
                 and not required_failures and not deterministic_violations and not missing_artifacts:
+            if checkpoint.get("publish_gate"):
+                return self.complete_publish_review_pass(checkpoint, evidence)
             if not coverage["ok"]:
                 self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner",
                                    "pending_owner_action": {
@@ -11479,6 +16699,11 @@ class WorkspaceDelivery(Delivery):
                 self.event("coverage_notes_required", errors=coverage["errors"])
                 self.save()
                 return 5
+            if self._maybe_start_test_ratio_prompt(checkpoint) == "started":
+                return None
+            gate = self._late_findings_before_completion(checkpoint, "evaluate")
+            if gate == "started":
+                return None
             return self.finish_workspace_completed(evidence, coverage)
 
         lines = []
@@ -11502,6 +16727,8 @@ class WorkspaceDelivery(Delivery):
             lines.append("Deterministic review violation: " + str(item))
         for item in missing_artifacts:
             lines.append("Missing required artifact: " + str(item))
+        for cid in bmf_red:
+            lines.append(f"Check {cid} is listed in baseline_may_fail and must be green at completion")
         if not lines:
             lines = self._check_failure_text(active).splitlines()
         correction = utf8_byte_prefix("\n".join(lines), 32000)
@@ -11531,15 +16758,133 @@ class WorkspaceDelivery(Delivery):
                             matched.append(best)
         return sorted(matched) if matched else sorted(set(active.get("target_repos") or scope_paths))
 
+    def _external_commits_for_bundle(self):
+        external = []
+        scope = (self.state.get("scope") or {}).get("repos") or []
+        for entry in scope:
+            repo_rel = entry["repo"]
+            base_meta = self._review_base_meta(repo_rel)
+            base_head = base_meta.get("head_sha")
+            repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
+            cur_head = repo_head_commit(repo_abs)
+            if not base_head or not cur_head or base_head == cur_head:
+                continue
+            proc = local_process(["git", "-C", repo_abs, "diff", "--name-only", "-z", base_head, cur_head],
+                                 check=False)
+            if proc.returncode != 0:
+                continue
+            for p in sorted({x for x in proc.stdout.decode("utf-8", "replace").split("\0") if x}):
+                if not allowed(p, entry.get("allowed_writes") or []) and not secret_file_path(p):
+                    external.append({"repo": repo_rel, "path": p, "from_sha": base_head, "to_sha": cur_head,
+                                     "authored_by_delivery": False})
+        return sorted(external, key=lambda item: (item["repo"], item["path"]))
+
+    def _verify_completion_review_invariant(self, evidence):
+        current = self.snapshot_for()
+        current_hash = hashlib.sha256(json_text(current).encode("utf-8")).hexdigest()
+        if current_hash != evidence.get("tree_sha256"):
+            raise DeliveryError("refusing completion: current workspace differs from reviewed evidence tree")
+        rb_snap = self._review_base_combined_snapshot()
+        expected_paths = {p for p in changed_paths(rb_snap, current)
+                          if (current.get(p) or rb_snap.get(p) or {}).get("type") != "dir"}
+        bundle_meta = evidence.get("review_bundle") or {}
+        bundle_path = bundle_meta.get("path")
+        full_path = bundle_path if bundle_path and os.path.isabs(bundle_path) \
+            else os.path.join(self.state_dir, bundle_path or "")
+        bundle = load_json(full_path) if bundle_path and os.path.isfile(full_path) else {}
+        listed = {c["path"] for c in (bundle.get("changed_files") or []) if isinstance(c, dict) and c.get("path")}
+        if listed != expected_paths or bundle.get("tree_sha256") != evidence.get("tree_sha256"):
+            missing = sorted(expected_paths - listed)
+            extra = sorted(listed - expected_paths)
+            raise DeliveryError(f"refusing completion: reviewed bundle does not list exact review_base changes "
+                                f"(missing={missing[:20]}, extra={extra[:20]})")
+
+    def complete_publish_review_pass(self, checkpoint, evidence):
+        active = self.state["active_attempt"]
+        repo_hashes = self.repo_tree_hashes_map()
+        passes = self.state.setdefault("publish_passes", {})
+        queue = self.state.setdefault("publish_queue", [])
+        ready_repos = []
+        for repo_rel in checkpoint["repos"]:
+            inner_changed = self._changed_inner_for_review_base(repo_rel)
+            if not inner_changed:
+                self.state["repo_progress"][repo_rel] = {"status": "completed"}
+                continue
+            repo_snap = self._repo_snapshot(repo_rel)
+            passes[repo_rel] = {
+                "repo": repo_rel, "files": inner_changed,
+                "repo_snapshot": repo_snap,
+                "repo_tree_sha256": repo_hashes.get(repo_rel),
+                "evidence": active.get("evidence"), "evidence_sha256": active.get("evidence_sha256"),
+                "review_bundle": copy.deepcopy(evidence.get("review_bundle")),
+                "review_bundle_sha256": (evidence.get("review_bundle") or {}).get("sha256"),
+                "tree_sha256": evidence.get("tree_sha256"),
+                "base_head_sha": self._review_base_meta(repo_rel).get("head_sha"),
+                "reviewed_at": utcnow(), "published": False,
+            }
+            if repo_rel not in queue:
+                queue.append(repo_rel)
+            ready_repos.append(repo_rel)
+        self.state["repo_progress"].update(
+            {rel: {"status": "awaiting_publish"} for rel in queue if rel in passes})
+        if not queue:
+            self.state["active_attempt"] = None
+            self.state["correction_repos"] = None
+            self.state["pending_correction"] = None
+            self.state["phase"] = "plan"
+            self.state["status"] = "running"
+            self.save()
+            return None
+        next_repo = sorted(queue)[0]
+        scope_entry = next(r for r in self.state["scope"]["repos"] if r["repo"] == next_repo)
+        title = scope_entry.get("commit_title") or (
+            f"feat: publish {next_repo}" if next_repo.isascii() else "Publish library change")
+        self.state.update({"phase": "awaiting_owner", "status": "awaiting_owner",
+                           "pending_owner_action": {
+                               "kind": "publish_required", "repo": next_repo,
+                               "files": passes[next_repo]["files"], "commit_title": title,
+                               "reviewed_evidence_sha256": passes[next_repo]["evidence_sha256"],
+                               "reviewed_tree_sha256": passes[next_repo]["repo_tree_sha256"],
+                           }})
+        self.event("publish_required", repo=next_repo)
+        self.save()
+        return 5
+
+    def _publish_content_matches_review(self, repo_rel, pass_record):
+        repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
+        repo_snap = pass_record.get("repo_snapshot") or {}
+        mismatches = []
+        for inner in pass_record.get("files") or []:
+            reviewed_rec = repo_snap.get(inner)
+            full = os.path.join(repo_abs, inner)
+            work_bytes = None
+            if os.path.isfile(full) and not os.path.islink(full):
+                with open(full, "rb") as stream:
+                    work_bytes = stream.read()
+            head_bytes = self._read_commit_file_bytes(repo_abs, "HEAD", inner)
+            if reviewed_rec is None:
+                if work_bytes is not None or head_bytes is not None:
+                    mismatches.append({"path": inner, "reason": "file exists but was absent at review"})
+                continue
+            if reviewed_rec.get("type") == "file":
+                if work_bytes is None or hashlib.sha256(work_bytes).hexdigest() != reviewed_rec.get("sha256"):
+                    mismatches.append({"path": inner, "reason": "worktree content differs from reviewed content"})
+                if head_bytes is None or hashlib.sha256(head_bytes).hexdigest() != reviewed_rec.get("sha256"):
+                    mismatches.append({"path": inner, "reason": "committed HEAD content differs from reviewed content"})
+            elif work_bytes != head_bytes:
+                mismatches.append({"path": inner, "reason": "worktree differs from HEAD for non-regular entry"})
+        return (not mismatches), mismatches
+
     def write_owner_handover(self):
         plan_repos = []
         script_lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
         scope_map = {r["repo"]: r for r in self.state["scope"]["repos"]}
         handover_rows = []
+        any_add = False
         for repo_rel in sorted(scope_map):
             entry = scope_map[repo_rel]
-            meta = self.state.get("repo_baselines_meta", {}).get(repo_rel) or {}
-            baseline_snap = self._baseline_snapshot_for(repo_rel)
+            base_meta = self._review_base_meta(repo_rel)
+            baseline_snap = self._review_base_snapshot(repo_rel)
             current_snap = self._repo_snapshot(repo_rel)
             inner_changed = sorted(
                 inner for inner in set(baseline_snap) | set(current_snap)
@@ -11549,6 +16894,16 @@ class WorkspaceDelivery(Delivery):
             if not inner_changed:
                 continue
             repo_abs = os.path.realpath(os.path.join(self.workspace_root, repo_rel))
+            staged_files = []
+            for inner in inner_changed:
+                full = os.path.join(repo_abs, inner)
+                work_bytes = None
+                if os.path.isfile(full) and not os.path.islink(full):
+                    with open(full, "rb") as stream:
+                        work_bytes = stream.read()
+                head_bytes = self._read_commit_file_bytes(repo_abs, "HEAD", inner)
+                if work_bytes != head_bytes:
+                    staged_files.append(inner)
             task_first = self.contract["task"].splitlines()[0].strip()
             default_title = task_first[:72] if (task_first.isascii() and re.search(r"[A-Za-z]", task_first)) \
                 else "Update repository files"
@@ -11556,17 +16911,20 @@ class WorkspaceDelivery(Delivery):
             if "\n" in title or "\r" in title or not title.isascii():
                 title = default_title
             shown_branch = entry.get("expected_branch") or repo_branch_name(repo_abs) or "current"
-            pre_dirty_included = sorted(set(meta.get("pre_dirty_paths") or []) & set(inner_changed))
+            pre_dirty_included = sorted(set(base_meta.get("pre_dirty_paths") or []) & set(inner_changed))
             plan_repos.append({"repo": repo_rel, "service": repo_rel, "branch": shown_branch,
                                "from_branch": entry["base_branch"], "commit_title": title,
-                               "files": inner_changed, "pre_dirty_included": pre_dirty_included})
+                               "files": inner_changed, "staged_files": staged_files,
+                               "pre_dirty_included": pre_dirty_included})
             handover_rows.append({"service": repo_rel, "branch": shown_branch,
                                   "from_branch": entry["base_branch"], "commit_title": title})
-            script_lines.append(f"# {repo_rel}: branch {shown_branch}")
-            script_lines.append(f"git -C {shlex.quote(repo_abs)} add -- " + " ".join(shlex.quote(p) for p in inner_changed))
-            script_lines.append(f"git -C {shlex.quote(repo_abs)} commit -m {shlex.quote(title)}")
-            script_lines.append("")
-        if not plan_repos:
+            if staged_files:
+                any_add = True
+                script_lines.append(f"# {repo_rel}: branch {shown_branch}")
+                script_lines.append(f"git -C {shlex.quote(repo_abs)} add -- " + " ".join(shlex.quote(p) for p in staged_files))
+                script_lines.append(f"git -C {shlex.quote(repo_abs)} commit -m {shlex.quote(title)}")
+                script_lines.append("")
+        if not any_add:
             script_lines.append('echo "No changed files to commit." >&2')
         return plan_repos, script_lines, handover_rows
 
@@ -11581,6 +16939,8 @@ class WorkspaceDelivery(Delivery):
                 }
 
     def finish_workspace_completed(self, evidence, coverage):
+        self.state["test_line_counts"] = self.compute_test_line_counts()
+        self._verify_completion_review_invariant(evidence)
         self.record_non_scope_status_deltas()
         plan_repos, script_lines, handover_rows = self.write_owner_handover()
         script_path = os.path.join(self.state_dir, "owner-commit.sh")
@@ -11589,7 +16949,8 @@ class WorkspaceDelivery(Delivery):
         os.chmod(script_path, 0o700)
         local_process(["bash", "-n", script_path], check=True)
         plan_doc = {"workspace_root": self.workspace_root, "generated_at": utcnow(), "repos": plan_repos,
-                    "script": script_path, "note": "Launcher never executes this script; owner reviews and runs it."}
+                    "script": script_path, "note": "Launcher never executes this script; owner reviews and runs it.",
+                    "test_line_counts": copy.deepcopy(self.state.get("test_line_counts") or {})}
         atomic_json(os.path.join(self.state_dir, "owner-commit-plan.json"), plan_doc)
         self.state["coverage_table"] = coverage["rows"]
         self.state["coverage_ok"] = True
@@ -11597,13 +16958,15 @@ class WorkspaceDelivery(Delivery):
         self.state["status"] = "completed"
         self.state["phase"] = "completed"
         self.state["completed_at"] = utcnow()
+        self.state["pending_findings_structured"] = []
         self.state["pending_owner_action"] = None
         summary_doc = session_summary(self.state, self.contract.get("task"), contract=self.contract)
         summary_doc.update({"coverage_table": coverage["rows"], "coverage_ok": True,
                             "workspace_repos": [r["repo"] for r in self.state["scope"]["repos"]],
                             "handover_table": handover_rows, "assumptions": self.state.get("assumptions") or [],
                             "spec_gaps": self.state.get("spec_gaps") or [],
-                            "external_status_deltas": self.state.get("external_status_deltas") or {}})
+                            "external_status_deltas": self.state.get("external_status_deltas") or {},
+                            "test_line_counts": copy.deepcopy(self.state.get("test_line_counts") or {})})
         atomic_json(os.path.join(self.state_dir, "session-summary.json"), summary_doc)
         self.save()
         self.event("completed", workspace_repos=len(self.state["scope"]["repos"]))
@@ -11811,6 +17174,9 @@ def workspace_owner_confirmation_summary(contract):
         role_limits.append(("controller", "", contract["controller"], contract["budgets"]["controller_turns"]))
     role_limits.append(("executor", "", contract["executor"], contract["budgets"]["executor_turns"]))
     role_limits.append(("discovery", "", contract["discovery"], contract["budgets"]["discovery_turns"]))
+    if contract.get("architect") is not None:
+        role_limits.append(("architect", "", contract["architect"],
+                            contract["budgets"].get("architect_turns", 20)))
     role_limits += [("reviewer", reviewer["id"], reviewer,
                      min(reviewer["max_calls"], contract["budgets"]["reviewer_calls"]))
                     for reviewer in contract["reviewers"]]
@@ -11839,6 +17205,11 @@ def workspace_owner_confirmation_summary(contract):
         source_items.append(info)
     summary_budgets = copy.deepcopy(contract["budgets"])
     summary_budgets.setdefault("max_attempts_per_checkpoint", 3)
+    task_size = contract.get("task_size", "M")
+    ws_cfg = contract.get("workspace_config") or {}
+    lanes = 1 if task_size == "S" else min(2, ws_cfg.get("max_parallel_discovery", 2))
+    phase0_calls = {"analyst_calls": lanes, "architect_turns": 2, "chief_calls": 1,
+                    "expected_without_corrections": lanes + 3, "max_without_corrections": 5}
     return {"confirmation_question": "Run this workspace delivery contract?",
             "workspace_root": contract["workspace_root"],
             "task": contract["task"], "sources": source_items,
@@ -11849,8 +17220,12 @@ def workspace_owner_confirmation_summary(contract):
             "forbidden_actions": copy.deepcopy(contract["forbidden_actions"]),
             "checks": checks, "roles": roles, "budgets": summary_budgets,
             "max_parallel_executors": contract.get("max_parallel_executors", 2),
-            "task_size": contract.get("task_size", "M"),
+            "max_parallel_discovery": 1 if task_size == "S" else min(2, ws_cfg.get("max_parallel_discovery", 2)),
+            "task_size": task_size, "phase0_model_calls": phase0_calls,
             "budget_analysis": budget_analysis(contract),
+            "operator_profile": sd_operator_profile.profile_summary_info(),
+            "reviewer_model_warnings": sd_operator_profile.reviewer_model_warnings(
+                contract["reviewers"], contract.get("executor")),
             "authorized_external_actions": copy.deepcopy(contract["authorized_external_actions"])}
 
 
@@ -11908,13 +17283,15 @@ def owner_confirmation_summary(contract):
             "deterministic_review": copy.deepcopy(contract["deterministic_review"]),
             "declared_evidence_gaps": copy.deepcopy(contract["declared_evidence_gaps"]),
             "budget_analysis": budget_analysis(contract),
+            "operator_profile": sd_operator_profile.profile_summary_info(),
+            "reviewer_model_warnings": sd_operator_profile.reviewer_model_warnings(
+                contract["reviewers"], contract.get("executor")),
             "authorized_external_actions": copy.deepcopy(contract["authorized_external_actions"])}
 
 
 def validate_dry_run(contract_path, state_dir):
     global WALL_DEADLINE
-    if sys.platform not in ("darwin", "linux") or not (3, 9) <= sys.version_info[:2] < (3, 14):
-        raise ContractError("supported runtime is macOS/Linux with Python 3.9 through 3.13")
+    check_runtime()
     path = os.path.realpath(os.path.abspath(contract_path))
     with open(path, "rb") as stream:
         contract_bytes = stream.read()
@@ -11929,14 +17306,25 @@ def validate_dry_run(contract_path, state_dir):
         result["contract_sha256"] = hashlib.sha256(contract_bytes).hexdigest()
         result.update({"spawned_roles": 0, "spawned_checks": 0, "product_writes": 0, "state_writes": 0})
         return result
+    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+    raw_root = source.get("workspace_root") or source.get("repository") if isinstance(source, dict) else None
+    if isinstance(raw_root, str) and raw_root.strip():
+        root_abs = os.path.realpath(os.path.abspath(os.path.expanduser(raw_root)))
+        pre_home_probs = collect_home_problems(
+            source, root_abs, canonical_state, check_filesystem=not offline_fake_enabled())
+        if pre_home_probs:
+            raise ContractError("\n".join(pre_home_probs))
+    profile_info = _load_operator_profile_checked()
     contract = validate_contract(source, os.path.dirname(path))
     if contract.get("workspace_root"):
-        canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
         return validate_workspace_dry_run(contract, contract_bytes, canonical_state, path)
     load_spec_sources(contract.get("spec_paths") or [], os.path.dirname(path))
-    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
     if same_or_inside(canonical_state, contract["repository"]):
         raise ContractError("state directory must be outside the target repository")
+    try:
+        sd_publication_boundary.ensure_outside_git_worktree(canonical_state)
+    except ValueError as exc:
+        raise ContractError(str(exc)) from exc
     if os.path.lexists(canonical_state):
         if os.path.islink(canonical_state) or not os.path.isdir(canonical_state):
             raise ContractError("state directory must be a real directory")
@@ -11951,12 +17339,15 @@ def validate_dry_run(contract_path, state_dir):
         parent = next_parent
     if os.stat(parent).st_dev != os.stat(contract["repository"]).st_dev:
         raise ContractError("state directory and repository must be on the same filesystem")
-    specs = [contract["controller"], contract["executor"]] + contract["reviewers"]
+    specs = [contract["controller"], contract["executor"]] + contract["reviewers"] \
+        + ([contract["architect"]] if contract.get("architect") else [])
     validate_home_boundaries([spec["home"] for spec in specs], contract["repository"], canonical_state)
     _, inspection = inspect_repository(contract)
     status = inspection["status"]
     binaries = {"controller": validate_cli(contract["controller"], "controller"),
                 "executor": validate_cli(contract["executor"], "executor")}
+    if contract.get("architect"):
+        binaries["architect"] = validate_cli(contract["architect"], "architect")
     for reviewer in contract["reviewers"]:
         binaries["reviewer:" + reviewer["id"]] = validate_cli(reviewer, "reviewer")
     for check in contract["definition_of_done"]["checks"]:
@@ -11966,7 +17357,8 @@ def validate_dry_run(contract_path, state_dir):
     for kind, name, spec, maximum in [
         ("controller", "", contract["controller"], contract["budgets"]["controller_turns"]),
         ("executor", "", contract["executor"], contract["budgets"]["executor_turns"]),
-    ]:
+    ] + ([("architect", "", contract["architect"], contract["budgets"].get("architect_turns", 20))]
+         if contract.get("architect") else []):
         planned.append({"kind": kind, "name": name, "max_calls": maximum, "action": role_action(kind, name, spec)})
     for reviewer in contract["reviewers"]:
         planned.append({"kind": "reviewer", "name": reviewer["id"],
@@ -11992,6 +17384,8 @@ def validate_dry_run(contract_path, state_dir):
     summary["build"] = build_identity()
     summary.update({"state_dir": canonical_state, "git_status": copy.deepcopy(status)})
     return {"valid": True, "schema_version": SCHEMA_VERSION, "plugin_version": VERSION,
+            "operator_profile": profile_summary_or_info(profile_info),
+            "reviewer_model_warnings": summary.get("reviewer_model_warnings") or [],
             "contract_sha256": hashlib.sha256(contract_bytes).hexdigest(), "repository": contract["repository"],
             "state_dir": canonical_state, "git_status": status, "binaries": binaries, "planned_calls": planned,
             "build": build_identity(),
@@ -12282,6 +17676,8 @@ def amend_budgets(contract_path, state_dir, confirmed_sha256):
         candidate = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
             seconds=new_contract["budgets"]["wall_seconds"])
         new_state["wall_deadline_at"] = max(old_deadline, candidate).isoformat()
+        if (state.get("policies") or {}).get("active_wall_clock"):
+            new_state["active_clock_resumed_at"] = None
 
     home = pwd.getpwuid(os.getuid()).pw_dir
     locks = os.path.join(home, ".local", "state", "supervised-delivery", "locks")
@@ -12621,11 +18017,13 @@ def validate_reconciled_process(instance, intent, process):
                 verdict, load_json(input_path),
                 {"number": intent["binding"]["checkpoint"]}, intent["binding"]["attempt"],
                 intent["binding"]["evidence_sha256"], reviewer_mode,
-                allowed_refs=instance.observation_reference_set(full_evidence, reviewer_mode))
+                allowed_refs=instance.observation_reference_set(full_evidence, reviewer_mode),
+                reviewer_id=(reviewer or {}).get("id"))
         else:
             instance.validate_reviewer_verdict(verdict, load_json(input_path),
                                                {"number": intent["binding"]["checkpoint"]}, intent["binding"]["attempt"],
-                                               intent["binding"]["evidence_sha256"])
+                                               intent["binding"]["evidence_sha256"],
+                                               reviewer_id=(reviewer or {}).get("id"))
         if reviewer_cli == "codex":
             if response.get("usage") != process.get("usage") or not response["completed"] or response["is_error"]:
                 raise DeliveryError("reconciled reviewer Codex response is invalid")
@@ -12827,7 +18225,8 @@ def doctor_report(state_dir):
     if os.path.isfile(contract_path):
         contract = load_json(contract_path)
         controller_rows = [("controller", "", contract["controller"])] if contract.get("controller") else []
-        for kind, name, spec in controller_rows + [("executor", "", contract["executor"])] + [
+        arch_rows = [("architect", "", contract["architect"])] if contract.get("architect") else []
+        for kind, name, spec in controller_rows + [("executor", "", contract["executor"])] + arch_rows + [
                                     ("reviewer", reviewer["id"], reviewer)
                                     for reviewer in contract["reviewers"]]:
             roles.append({"kind": kind, "name": name, "model": spec["model"],
@@ -12888,6 +18287,19 @@ def print_status(state_dir, as_json=False):
         print(f"EXECUTOR_SESSION={state['executor_session_id'] or '-'}")
         print(f"UNRESOLVED_INTENTS={sum(item.get('status') in ('intended', 'started', 'reconciliation_required') for item in state.get('intents', []))}")
         print(f"ACTUAL_TOTAL_TOKENS={summary_doc['tokens']['total']}")
+        late_findings = summary_doc.get("late_findings") or []
+        print(f"LATE_FINDINGS={len(late_findings)}")
+        frozen_profile = state.get("operator_profile") or {}
+        prof_digest = frozen_profile.get("digest")
+        if not prof_digest or prof_digest == "no profile":
+            prof_text = "no profile"
+        elif prof_digest == "legacy-not-frozen":
+            prof_text = "legacy-not-frozen"
+        else:
+            prof_text = f"{frozen_profile.get('path')} sha256={prof_digest}"
+        print(f"OPERATOR_PROFILE={prof_text}")
+        for item in late_findings:
+            print("LATE_FINDING=" + json.dumps(item, ensure_ascii=True, sort_keys=True))
         for reviewer_id in sorted(summary_doc.get("reviewers") or {}):
             rstats = summary_doc["reviewers"][reviewer_id]
             rv = rstats["verdicts"]
@@ -12916,7 +18328,9 @@ def _scope_eligible(state, expansion, rebaseline=False):
         if state.get("phase") == "awaiting_scope":
             return True
         action = state.get("pending_owner_action") or {}
-        if state.get("phase") == "awaiting_owner" and action.get("kind") in ("scope_approval", "discovery_blocked"):
+        if state.get("phase") == "awaiting_owner" and action.get("kind") in (
+                "scope_approval", "discovery_blocked", "baseline_checks_red",
+                "phase0_blocked", "scope_commit_title_invalid"):
             return True
         return bool(rebaseline and state.get("status") == "awaiting_owner"
                     and action.get("kind") in ("head_drift", "branch_required"))
@@ -12935,6 +18349,544 @@ def _scope_summary(built, expansion, applied):
             "spec_gaps_count": len((built.get("scope") or {}).get("spec_gaps") or [])}
 
 
+def matrix_approval_action(canonical_state, scope_file_real, confirm_sha256=None, dry_run=False, contract=None):
+    state_path = os.path.join(canonical_state, "state.json")
+    initial = load_json(state_path)
+
+    def build_for(state):
+        pend = state.get("pending_owner_action") or {}
+        eligible = state.get("status") == "awaiting_owner" and pend.get("kind") == "matrix_approval"
+        if not eligible:
+            raise ContractError("approve-scope for matrix_approval requires a pending matrix_approval owner stop")
+        doc = load_json(scope_file_real)
+        if not isinstance(doc, dict) or set(doc) - {"contract_matrix"}:
+            raise ContractError("matrix approval file accepts only optional contract_matrix key")
+        raw_rows = doc.get("contract_matrix", state.get("contract_matrix") or [])
+        rows = normalize_matrix_rows(raw_rows, inventory=None, require_repos=False)
+        if not rows:
+            raise ContractError("matrix approval requires at least one approved matrix row")
+        matrix_sha = canonical_digest(rows)
+        scope_sha = canonical_digest({"kind": "matrix_approval", "matrix_sha256": matrix_sha,
+                                      "gate_id": pend.get("gate_id")})
+        return rows, matrix_sha, scope_sha
+
+    rows, matrix_sha, scope_sha = build_for(initial)
+    if confirm_sha256 is None or dry_run:
+        return {"applied": False, "dry_run": True, "scope_sha256": scope_sha, "matrix_sha256": matrix_sha,
+                "contract_matrix": rows, "phase": initial.get("phase")}
+    with FileLock(os.path.join(canonical_state, "run.lock")):
+        state = load_json(state_path)
+        rows, matrix_sha, scope_sha = build_for(state)
+        if confirm_sha256 != scope_sha:
+            raise ContractError("matrix approval sha256 does not match --confirm-scope-sha256; re-run dry-run")
+        state["contract_matrix"] = rows
+        atomic_json(os.path.join(canonical_state, "contract-matrix.json"), rows)
+        checkpoint = state.pop("matrix_gate_checkpoint", None)
+        if checkpoint is not None:
+            checkpoint = copy.deepcopy(checkpoint)
+            state["checkpoints"].append(checkpoint)
+            state["current_checkpoint"] = checkpoint["number"]
+            state["pending_instruction"] = checkpoint["instruction"]
+        state["pending_correction"] = None
+        state["active_attempt"] = None
+        state["pending_owner_action"] = None
+        state["status"] = "ready"
+        state["phase"] = "executor"
+        state["matrix_gate_done"] = True
+        state["matrix_gate_feedback"] = None
+        state.setdefault("matrix_approval_history", []).append(
+            {"matrix_sha256": matrix_sha, "at": utcnow(), "rows": len(rows)})
+        state["updated_at"] = utcnow()
+        atomic_json(state_path, state)
+        append_json(os.path.join(canonical_state, "events.jsonl"),
+                    {"time": utcnow(), "kind": "matrix_approved", "matrix_sha256": matrix_sha})
+    return {"applied": True, "dry_run": False, "scope_sha256": scope_sha, "matrix_sha256": matrix_sha,
+            "phase": "executor", "status": "ready"}
+
+
+def return_phase0_action(state_dir, notes_file, confirm_sha256=None, dry_run=False):
+    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+    state_path = os.path.join(canonical_state, "state.json")
+    if not os.path.isfile(state_path):
+        raise ContractError(f"state.json is missing in {canonical_state}")
+    notes_path = os.path.realpath(os.path.abspath(os.path.expanduser(notes_file)))
+    doc = load_json(notes_path)
+    if not isinstance(doc, dict):
+        raise ContractError("return-phase0 notes file must be a JSON object")
+    allowed = {"comments", "notes", "answers", "example_corrections", "partial"}
+    if set(doc) - allowed:
+        raise ContractError(f"return-phase0 notes has unsupported keys: {sorted(set(doc) - allowed)}")
+    for key in ("comments", "notes"):
+        val = doc.get(key)
+        if val is not None and not (isinstance(val, str) and val.strip()
+                                    or isinstance(val, list) and val and all(isinstance(s, str) and s.strip() for s in val)):
+            raise ContractError(f"return-phase0 {key} must be a non-empty string or array of non-empty strings")
+    if "answers" in doc and (not isinstance(doc["answers"], list) or not doc["answers"]):
+        raise ContractError("return-phase0 answers must be a non-empty array when present")
+    if "partial" in doc and type(doc["partial"]) is not bool:
+        raise ContractError("return-phase0 partial must be a boolean when present")
+    if not any(doc.get(k) for k in ("comments", "notes", "answers", "example_corrections")):
+        raise ContractError("return-phase0 notes must contain comments, notes, answers or example_corrections")
+
+    def digest_for(state):
+        seq = len(state.get("phase0_owner_returns") or []) + 1
+        return canonical_digest({"kind": "return-phase0", "return_seq": seq, "notes": verbatim_notes,
+                                 "acceptance_digest": (state.get("chief_acceptance") or {}).get("digest")})
+
+    if "example_corrections" in doc and doc["example_corrections"] is not None:
+        ec_raw = doc["example_corrections"]
+        if not isinstance(ec_raw, list) or not ec_raw:
+            raise ContractError("return-phase0 example_corrections must be a non-empty array when present")
+        norm_ec = []
+        for item in ec_raw:
+            if not isinstance(item, dict):
+                raise ContractError("each example_corrections item must be an object with id or example_id")
+            ex_ref = item.get("id") or item.get("example_id")
+            if not isinstance(ex_ref, str) or not ex_ref.strip():
+                raise ContractError("each example_corrections item requires non-empty id (or example_id)")
+            norm_item = {k: copy.deepcopy(v) for k, v in item.items() if k != "example_id"}
+            norm_item["id"] = ex_ref.strip()
+            if len(norm_item) <= 1:
+                raise ContractError(f"example_corrections item {ex_ref} must include correction fields "
+                                    "(expected, inputs and/or reasoning)")
+            norm_ec.append(norm_item)
+        doc["example_corrections"] = norm_ec
+    verbatim_notes = copy.deepcopy(doc)
+
+    def check_eligible(state):
+        pend = state.get("pending_owner_action") or {}
+        if state.get("phase0_pipeline_version") != 2 or state.get("status") != "awaiting_owner" \
+                or pend.get("kind") not in ("scope_approval", "phase0_blocked"):
+            raise ContractError("return-phase0 requires a pending Phase 0 scope_approval or phase0_blocked owner stop")
+        ec_items = doc.get("example_corrections") or []
+        if ec_items:
+            known_ex = {e.get("id") for e in (state.get("phase0_examples") or []) if isinstance(e, dict)}
+            bad_ex = [it["id"] for it in ec_items if it["id"] not in known_ex]
+            if bad_ex:
+                raise ContractError(f"example_corrections references unknown Phase 0 example IDs: {bad_ex}")
+
+    initial = load_json(state_path)
+    check_eligible(initial)
+    ret_sha = digest_for(initial)
+    seq = len(initial.get("phase0_owner_returns") or []) + 1
+    if confirm_sha256 is None or dry_run:
+        return {"applied": False, "dry_run": True, "return_sha256": ret_sha,
+                "notes": verbatim_notes, "return_seq": seq}
+
+    with FileLock(os.path.join(canonical_state, "run.lock")):
+        state = load_json(state_path)
+        check_eligible(state)
+        ret_sha = digest_for(state)
+        if confirm_sha256 != ret_sha:
+            raise ContractError("return sha256 does not match --confirm-return-sha256; re-run dry-run")
+        seq = len(state.get("phase0_owner_returns") or []) + 1
+        hist_dir = os.path.join(canonical_state, "phase0-history", f"{seq:04d}")
+        os.makedirs(hist_dir, mode=0o700, exist_ok=True)
+        os.chmod(hist_dir, 0o700)
+        for name in ("phase0-brief.md", "analyst-questions.md", "impact-map.json", "contract-matrix.json"):
+            src = os.path.join(canonical_state, name)
+            if os.path.isfile(src):
+                with open(src, "rb") as stream:
+                    raw = stream.read()
+                dst = os.path.join(hist_dir, name)
+                secure_write(dst, raw.decode("utf-8", errors="replace") if name.endswith(".md") else raw.decode("utf-8"))
+        atomic_json(os.path.join(hist_dir, "notes.json"), verbatim_notes)
+        atomic_json(os.path.join(hist_dir, "chief-acceptance.json"), state.get("chief_acceptance"))
+        hist_entry = {"return_seq": seq, "at": utcnow(), "directory": relative_path(hist_dir, canonical_state),
+                      "notes": verbatim_notes, "chief_acceptance": copy.deepcopy(state.get("chief_acceptance")),
+                      "chief_decisions_so_far": copy.deepcopy(state.get("phase0_chief_decisions") or [])}
+        state.setdefault("phase0_history", []).append(hist_entry)
+        ret_entry = {"return_seq": seq, "at": utcnow(), "notes": verbatim_notes}
+        state.setdefault("phase0_owner_returns", []).append(ret_entry)
+        state["phase0_correction_rounds"] = 0
+        pend_kind_before_return = ((state.get("pending_owner_action") or {}).get("kind"))
+        state["phase0_return_from_blocked"] = pend_kind_before_return == "phase0_blocked"
+        state["architect_t2_protocol_attempts"] = {}
+        state["architect_t2_last_feedback"] = None
+        state["architect_t1_protocol_failures"] = 0
+        state["chief_protocol_attempts"] = {}
+        state.pop("example_corrections_disagreement", None)
+        state["phase0_return_notes"] = copy.deepcopy(verbatim_notes)
+        state["phase0_resume_mode"] = "owner_return"
+        state["phase0_step"] = "owner_return_chief"
+        state["pending_owner_action"] = None
+        state["status"] = "ready"
+        state["phase"] = "discover"
+        state["updated_at"] = utcnow()
+        atomic_json(state_path, state)
+        append_json(os.path.join(canonical_state, "events.jsonl"),
+                    {"time": utcnow(), "kind": "phase0_returned_to_chief", "return_seq": seq})
+    return {"applied": True, "dry_run": False, "return_sha256": ret_sha,
+            "return_seq": seq, "phase": "discover", "status": "ready"}
+
+
+def resolve_findings_action(state_dir, resolution_file, confirm_sha256=None, dry_run=False):
+    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+    state_path = os.path.join(canonical_state, "state.json")
+    if not os.path.isfile(state_path):
+        raise ContractError(f"state.json is missing in {canonical_state}")
+    doc = load_json(os.path.realpath(os.path.abspath(os.path.expanduser(resolution_file))))
+    try:
+        raw_items = sd_disputes.normalize_resolutions(doc)
+    except sd_disputes.DisputeInputError as exc:
+        raise ContractError(str(exc)) from exc
+
+    def digest_for(state, resolved_items):
+        pend = state.get("pending_owner_action") or {}
+        return canonical_digest({
+            "kind": "resolve-findings", "run_id": state["run_id"],
+            "seq": len(state.get("finding_resolutions") or []),
+            "resolutions": resolved_items,
+            "disputes_sha256": canonical_digest(pend.get("disputes") or [])})
+
+    def dispute_aliases(d):
+        f = d.get("finding") or {}
+        values = [d.get("id"), d.get("origin_id")]
+        if isinstance(f, dict):
+            values.extend([f.get("id"), f.get("origin_id")])
+        return {v for v in values if isinstance(v, str) and v}
+
+    def plan_for(state):
+        pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
+        is_late = pend.get("kind") == "late_findings_decision"
+        if is_late:
+            if state.get("status") != "awaiting_owner":
+                raise ContractError("late_findings_decision resolution requires awaiting_owner status")
+        elif state.get("status") != "awaiting_owner" or pend.get("kind") != "finding_dispute" \
+                or not (state.get("policies") or {}).get("review_convergence"):
+            raise ContractError("resolve-findings requires a pending finding_dispute or late_findings_decision owner stop")
+        if is_late:
+            mapped_items = []
+            for r in raw_items:
+                dec = {"accept": "accept", "dismiss": "accept", "return": "return", "uphold": "return"}[r["decision"]]
+                mapped_items.append({"id": r["id"], "decision": dec, "reason": r["reason"]})
+            raw_use = mapped_items
+        else:
+            if any(r["decision"] not in ("uphold", "dismiss") for r in raw_items):
+                raise ContractError("finding_dispute resolution decision must be uphold or dismiss")
+            raw_use = raw_items
+        disputes = pend.get("disputes") or []
+        pend_by_id = {d["id"]: d for d in disputes if isinstance(d, dict) and d.get("id")}
+        pend_origin = {}
+        for d in disputes:
+            if not isinstance(d, dict) or not d.get("id"):
+                continue
+            for oid in {d.get("origin_id"), (d.get("finding") or {}).get("origin_id")}:
+                if isinstance(oid, str) and oid:
+                    pend_origin.setdefault(oid, set()).add(d["id"])
+        out = []
+        seen_canon = set()
+        for r in raw_use:
+            rid = r["id"]
+            if rid in pend_by_id:
+                canon = rid
+            elif rid in pend_origin:
+                if len(pend_origin[rid]) != 1:
+                    raise ContractError(f"ambiguous resolution id {rid!r}; use the exact finding tracking ID")
+                canon = next(iter(pend_origin[rid]))
+            else:
+                raise ContractError(f"resolution id {rid!r} does not name a pending disputed finding")
+            if canon in seen_canon:
+                raise ContractError(f"duplicate resolution for finding {canon}")
+            seen_canon.add(canon)
+            out.append({"id": canon, "decision": r["decision"], "reason": r["reason"]})
+        pending_ids = set(pend_by_id)
+        if pending_ids != {r["id"] for r in out}:
+            raise ContractError(f"resolutions must cover exactly the pending disputed IDs: {sorted(pending_ids)}")
+        return sorted(out, key=lambda r: r["id"])
+
+    initial = load_json(state_path)
+    items = plan_for(initial)
+    res_sha = digest_for(initial, items)
+    if confirm_sha256 is None or dry_run:
+        return {"applied": False, "dry_run": True, "resolution_sha256": res_sha, "resolutions": items}
+
+    with FileLock(os.path.join(canonical_state, "run.lock")):
+        state = load_json(state_path)
+        items = plan_for(state)
+        res_sha = digest_for(state, items)
+        if confirm_sha256 != res_sha:
+            raise ContractError("resolution sha256 does not match --confirm-resolution-sha256; re-run dry-run")
+        pend = state.get("pending_owner_action") or {}
+        dispute_map = {d["id"]: d for d in pend.get("disputes") or []}
+        if pend.get("kind") == "late_findings_decision":
+            resolved_map = state.setdefault("late_findings_resolved_keys", {})
+            late_entries = state.get("late_findings") or []
+            accept_items = [r for r in items if r["decision"] == "accept"]
+            return_items = [r for r in items if r["decision"] == "return"]
+            for r in accept_items:
+                f = dispute_map[r["id"]].get("finding") or {}
+                k = late_finding_key(f)
+                resolved_map[k] = {"resolution": "accepted", "reason": r["reason"], "at": utcnow()}
+                state.setdefault("accepted_late_findings", []).append(
+                    {"id": r["id"], "key": k, "reason": r["reason"], "at": utcnow()})
+            for r in return_items:
+                f = dispute_map[r["id"]].get("finding") or {}
+                k = late_finding_key(f)
+                resolved_map[k] = {"resolution": "returned_to_executor", "reason": r["reason"], "at": utcnow()}
+            for entry in late_entries:
+                if isinstance(entry, dict):
+                    k = late_finding_key(entry)
+                    hit = next((r for r in items if late_finding_key(dispute_map[r["id"]].get("finding") or {}) == k), None)
+                    if hit is not None:
+                        entry["late_status"] = "accepted" if hit["decision"] == "accept" else "returned"
+                        entry["owner_reason"] = hit["reason"]
+            state.setdefault("finding_resolutions", []).append(
+                {"seq": len(state.get("finding_resolutions") or []) + 1, "resolutions": items,
+                 "resolution_sha256": res_sha, "kind": "late_findings_decision", "at": utcnow()})
+            state["pending_owner_action"] = None
+            state["status"] = "ready"
+            if return_items:
+                lines = ["Owner RETURNED these late P1 findings (fix them now):"]
+                structured = []
+                ret_repos = []
+                scope_rels = [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]
+                for r in return_items:
+                    f = copy.deepcopy(dispute_map[r["id"]].get("finding") or {})
+                    lines.append(f"- [{r['id']}] owner reason: {r['reason']} | expected={f.get('expected')} "
+                                 f"actual={f.get('actual')} file={f.get('file') or f.get('location')}")
+                    sitem = {"id": str(f.get("id") or r["id"]), "scenario": str(f.get("scenario") or ""),
+                             "expected": str(f.get("expected") or ""), "actual": str(f.get("actual") or ""),
+                             "location": str(f.get("location") or f.get("file") or ""),
+                             "owner_uphold_reason": r["reason"]}
+                    if f.get("origin_id"):
+                        sitem["origin_id"] = str(f["origin_id"])
+                    structured.append(sitem)
+                    fpath = str(f.get("file") or "").split(":", 1)[0].strip()
+                    for rel in scope_rels:
+                        if (fpath == rel or fpath.startswith(rel + "/") or f.get("repo") == rel) and rel not in ret_repos:
+                            ret_repos.append(rel)
+                state["pending_correction"] = "\n".join(lines)
+                state["pending_findings_structured"] = structured
+                state["last_rejected_findings"] = copy.deepcopy(structured)
+                state.pop("last_rejected_tree_sha256", None)
+                state.pop("pending_dispute_context", None)
+                state["phase"] = "executor"
+                state["active_attempt"] = None
+                if state.get("workspace_root"):
+                    state["correction_repos"] = ret_repos or scope_rels
+                    checkpoint = (state.get("checkpoints") or [{}])[-1]
+                    if checkpoint:
+                        checkpoint["run_mode"] = "targeted"
+                    clean_map = state.setdefault("repo_clean_executor_tree", {})
+                    for rel in state["correction_repos"]:
+                        clean_map.pop(rel, None)
+            else:
+                state["pending_correction"] = None
+                state["phase"] = "evaluate"
+            state["updated_at"] = utcnow()
+            atomic_json(state_path, state)
+            append_json(os.path.join(canonical_state, "events.jsonl"),
+                        {"time": utcnow(), "kind": "late_findings_decision_resolved",
+                         "accepted": [r["id"] for r in accept_items],
+                         "returned": [r["id"] for r in return_items]})
+            return {"applied": True, "dry_run": False, "resolution_sha256": res_sha,
+                    "resolutions": items, "phase": state["phase"]}
+        upheld_items = [r for r in items if r["decision"] == "uphold"]
+        dismissed_items = [r for r in items if r["decision"] == "dismiss"]
+        upheld_ids = state.setdefault("upheld_disputed_ids", [])
+        upheld_aliases = state.setdefault("upheld_disputed_aliases", [])
+        for r in upheld_items:
+            if r["id"] not in upheld_ids:
+                upheld_ids.append(r["id"])
+            for alias in dispute_aliases(dispute_map[r["id"]]):
+                if alias not in upheld_aliases:
+                    upheld_aliases.append(alias)
+        dismissed_list = state.setdefault("dismissed_findings", [])
+        existing_dismissed = {d.get("id") for d in dismissed_list if isinstance(d, dict)}
+        for r in dismissed_items:
+            if r["id"] not in existing_dismissed:
+                f = dispute_map[r["id"]].get("finding")
+                aliases = dispute_aliases(dispute_map[r["id"]])
+                dismissed_list.append({
+                    "id": r["id"],
+                    "origin_id": dispute_map[r["id"]].get("origin_id")
+                    or (f.get("origin_id") if isinstance(f, dict) else None),
+                    "aliases": sorted(aliases),
+                    "finding": copy.deepcopy(f),
+                    "reason": r["reason"], "at": utcnow()})
+        all_dismissed_aliases = _dismissed_finding_aliases(state)
+        state.setdefault("finding_resolutions", []).append(
+            {"seq": len(state.get("finding_resolutions") or []) + 1, "resolutions": items,
+             "resolution_sha256": res_sha, "at": utcnow()})
+        upheld_reason = {r["id"]: r["reason"] for r in upheld_items}
+        for r in upheld_items:
+            for alias in dispute_aliases(dispute_map[r["id"]]):
+                upheld_reason.setdefault(alias, r["reason"])
+        prior_struct = [item for item in (state.get("pending_findings_structured") or []) if isinstance(item, dict)]
+        merged_struct = []
+        kept_struct_ids = set()
+        for item in prior_struct:
+            iid = item.get("id")
+            iorigin = item.get("origin_id")
+            if iid in all_dismissed_aliases or (iorigin and iorigin in all_dismissed_aliases):
+                continue
+            entry = copy.deepcopy(item)
+            reason = upheld_reason.get(iid) or (upheld_reason.get(iorigin) if iorigin else None)
+            if reason and "owner_uphold_reason" not in entry:
+                entry["owner_uphold_reason"] = reason
+            merged_struct.append(entry)
+            if iid:
+                kept_struct_ids.add(iid)
+        for r in upheld_items:
+            if r["id"] in kept_struct_ids:
+                continue
+            f = dispute_map[r["id"]].get("finding") or {}
+            entry = {
+                "id": r["id"], "scenario": str(f.get("scenario") or ""), "expected": str(f.get("expected") or ""),
+                "actual": str(f.get("actual") or ""), "location": str(f.get("location") or f.get("file") or ""),
+                "owner_uphold_reason": r["reason"]}
+            if f.get("origin_id"):
+                entry["origin_id"] = str(f["origin_id"])
+            merged_struct.append(entry)
+            kept_struct_ids.add(r["id"])
+        state["pending_findings_structured"] = merged_struct
+        state["last_rejected_findings"] = [
+            item for item in (state.get("last_rejected_findings") or [])
+            if isinstance(item, dict) and item.get("id") not in all_dismissed_aliases
+            and not (item.get("origin_id") and item.get("origin_id") in all_dismissed_aliases)]
+        lines = []
+        if upheld_items:
+            lines.append("Owner UPHELD these disputed findings (fix them now; they cannot be disputed again):")
+            lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in upheld_items)
+        if dismissed_items:
+            lines.append("Owner DISMISSED these findings (owner decision: no longer blocking):")
+            lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in dismissed_items)
+        if lines:
+            state["pending_correction"] = "\n".join(lines)
+        state.pop("last_rejected_tree_sha256", None)
+        state.pop("pending_dispute_context", None)
+        state["pending_owner_action"] = None
+        state["status"] = "ready"
+        if upheld_items:
+            state["phase"] = "executor"
+            state["active_attempt"] = None
+            if state.get("workspace_root"):
+                clean_map = state.setdefault("repo_clean_executor_tree", {})
+                for rel in (state.get("correction_repos")
+                            or [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]):
+                    clean_map.pop(rel, None)
+        else:
+            active = state.get("active_attempt")
+            if isinstance(active, dict) and not active.get("executor_failure"):
+                state["phase"] = "checks"
+                active["reviews"] = []
+                active["evidence"] = None
+                active["evidence_sha256"] = None
+            else:
+                state["phase"] = "executor"
+                state["active_attempt"] = None
+        state["updated_at"] = utcnow()
+        atomic_json(state_path, state)
+        append_json(os.path.join(canonical_state, "events.jsonl"),
+                    {"time": utcnow(), "kind": "finding_disputes_resolved",
+                     "upheld": [r["id"] for r in upheld_items],
+                     "dismissed": [r["id"] for r in dismissed_items]})
+    return {"applied": True, "dry_run": False, "resolution_sha256": res_sha,
+            "resolutions": items, "phase": "executor" if upheld_items else "checks"}
+
+
+def answer_spec_gap_action(state_dir, answers_file=None, confirm_sha256=None, dry_run=False,
+                           question=None, answer=None, blocked_rows=None):
+    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+    state_path = os.path.join(canonical_state, "state.json")
+    if not os.path.isfile(state_path):
+        raise ContractError(f"state.json is missing in {canonical_state}")
+    if answers_file:
+        doc = load_json(os.path.realpath(os.path.abspath(os.path.expanduser(answers_file))))
+    elif question and answer:
+        doc = {"question": question, "answer": answer}
+        if blocked_rows:
+            doc["blocked_rows"] = list(blocked_rows)
+    else:
+        raise ContractError("answer-spec-gap requires --file or both --question and --answer")
+
+    def digest_for(state, items):
+        return canonical_digest({
+            "kind": "spec_gap_answer", "run_id": state["run_id"],
+            "seq": len(state.get("spec_gap_answers") or []),
+            "items": items,
+            "prior_matrix_sha256": canonical_digest(state.get("contract_matrix") or [])})
+
+    def plan_for(state):
+        pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
+        if state.get("status") != "awaiting_owner" or pend.get("kind") != "spec_gap" \
+                or not (state.get("policies") or {}).get("spec_gap_stop"):
+            raise ContractError("answer-spec-gap requires a pending spec_gap owner stop")
+        try:
+            return sd_spec_gaps.resolve_answer_plan(
+                state.get("contract_matrix") or [], pend.get("gaps") or [], doc)
+        except sd_spec_gaps.SpecGapInputError as exc:
+            raise ContractError(str(exc)) from exc
+
+    initial = load_json(state_path)
+    initial_items = plan_for(initial)
+    answer_sha = digest_for(initial, initial_items)
+    if confirm_sha256 is None or dry_run:
+        return {"applied": False, "dry_run": True, "answer_sha256": answer_sha,
+                "answers": initial_items}
+
+    with FileLock(os.path.join(canonical_state, "run.lock")):
+        state = load_json(state_path)
+        items = plan_for(state)
+        answer_sha = digest_for(state, items)
+        if confirm_sha256 != answer_sha:
+            raise ContractError("answer sha256 does not match --confirm-answer-sha256; re-run dry-run")
+        pend = state.get("pending_owner_action") or {}
+        state["assumptions"] = normalize_assumptions(
+            list(state.get("assumptions") or [])
+            + [{"question": it["question"], "answer": it["answer"]} for it in items])
+        matrix = state.get("contract_matrix") or []
+        all_updated = []
+        prior_answers = state.setdefault("spec_gap_answers", [])
+        for it in items:
+            matrix, changed = sd_spec_gaps.apply_gap_answer_to_matrix(
+                matrix, it["blocked_rows"], it["question"], it["answer"])
+            all_updated.extend(changed)
+            prior_answers.append({
+                "question": it["question"], "answer": it["answer"],
+                "blocked_rows": list(it["blocked_rows"]), "updated_rows": list(changed),
+                "assumption_sha256": canonical_digest({"question": it["question"], "answer": it["answer"]}),
+                "at": utcnow()})
+        state["contract_matrix"] = matrix
+        if matrix:
+            atomic_json(os.path.join(canonical_state, "contract-matrix.json"), matrix)
+        impact_map = state.get("impact_map")
+        if isinstance(impact_map, dict) and "contract_matrix" in impact_map:
+            impact_map["contract_matrix"] = copy.deepcopy(matrix)
+        impact_path = os.path.join(canonical_state, "impact-map.json")
+        if isinstance(impact_map, dict) and os.path.isfile(impact_path):
+            disk_map = load_json(impact_path)
+            if isinstance(disk_map, dict) and "contract_matrix" in disk_map:
+                disk_map["contract_matrix"] = copy.deepcopy(matrix)
+                atomic_json(impact_path, disk_map)
+
+        answer_lines = ["Owner answered spec gaps (binding assumptions; apply them and do not re-ask):"]
+        answer_lines.extend(f"- {it['question']} -> {it['answer']}" for it in items)
+        prior_corr = state.get("pending_correction")
+        state["pending_correction"] = "\n".join(answer_lines) + (f"\n\n{prior_corr}" if prior_corr else "")
+        state["pending_owner_action"] = None
+        state["status"] = "ready"
+        state["phase"] = "executor"
+        state["active_attempt"] = None
+        state.pop("pending_spec_gaps", None)
+        if state.get("workspace_root"):
+            resume_repos = list(dict.fromkeys(
+                pend.get("resume_repos") or state.get("gap_resume_repos")
+                or [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]))
+            clean_map = state.setdefault("repo_clean_executor_tree", {})
+            for rel in resume_repos:
+                clean_map.pop(rel, None)
+            state["correction_repos"] = resume_repos
+        state["updated_at"] = utcnow()
+        atomic_json(state_path, state)
+        append_json(os.path.join(canonical_state, "events.jsonl"),
+                    {"time": utcnow(), "kind": "spec_gap_answered", "count": len(items),
+                     "updated_rows": sorted(set(all_updated))})
+    return {"applied": True, "dry_run": False, "answer_sha256": answer_sha,
+            "answers": items, "phase": "executor", "status": "ready"}
+
+
 def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expansion=False,
                  request_id=None, confirm_request_sha256=None):
     canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
@@ -12947,17 +18899,34 @@ def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expa
     contract = validate_contract(
         saved_contract, original_contract_base_dir(load_json(state_path), canonical_state),
         enforce_reviewer_floor=False)
+    scope_file_real = os.path.realpath(os.path.abspath(os.path.expanduser(scope_file)))
+    if not contract.get("workspace_root"):
+        return matrix_approval_action(canonical_state, scope_file_real, confirm_sha256, dry_run, contract)
     ws_root = contract["workspace_root"]
     ws_cfg = contract["workspace_config"]
     check_ids = {c["id"] for c in contract["definition_of_done"]["checks"]}
-    scope_file_real = os.path.realpath(os.path.abspath(os.path.expanduser(scope_file)))
     scope_doc = load_json(scope_file_real)
     rebaseline_req = bool(scope_doc.get("rebaseline", False))
 
     def build_for(current_state):
+        pend = current_state.get("pending_owner_action") or {}
+        if current_state.get("phase0_pipeline_version") == 2 and not expansion \
+                and current_state.get("chief_acceptance") and pend.get("kind") != "phase0_blocked":
+            acc = current_state["chief_acceptance"]
+            impact_file = os.path.join(canonical_state, "impact-map.json")
+            matrix_file = os.path.join(canonical_state, "contract-matrix.json")
+            disk_map = load_json(impact_file) if os.path.isfile(impact_file) else None
+            disk_matrix = load_json(matrix_file) if os.path.isfile(matrix_file) else None
+            if disk_map is None or disk_matrix is None \
+                    or canonical_digest(disk_map) != acc.get("map_sha256") \
+                    or canonical_digest(current_state.get("contract_matrix") or []) != acc.get("matrix_sha256") \
+                    or canonical_digest(disk_matrix) != acc.get("matrix_sha256"):
+                raise ContractError("impact map or contract matrix changed after chief acceptance; "
+                                    "chief acceptance invalidated and approval refused")
         inventory = scan_workspace_inventory(ws_root, ws_cfg["repo_scan_depth"], ws_cfg)
-        state_view = dict(current_state, workspace_root=ws_root)
-        built = build_normalized_scope(scope_doc, state_view, inventory, ws_cfg, check_ids, expansion=expansion)
+        state_view = dict(current_state, workspace_root=ws_root, state_dir=canonical_state)
+        built = build_normalized_scope(scope_doc, state_view, inventory, ws_cfg, check_ids, expansion=expansion,
+                                       declared_checks=contract["definition_of_done"]["checks"])
         return built, inventory
 
     def request_info_for(current_state, built_sha):
@@ -12981,7 +18950,9 @@ def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expa
     if not has_confirm or dry_run:
         built, _inventory = build_for(initial_state)
         result = _scope_summary(built, expansion, applied=False)
-        result.update({"scope": built["scope"], "scope_version": built["scope_version"]})
+        result.update({"scope": built["scope"], "scope_version": built["scope_version"],
+                       "contract_matrix_sha256": built.get("contract_matrix_sha256"),
+                       "matrix_path": os.path.join(canonical_state, "contract-matrix.json")})
         if expansion:
             rid, req_sha = request_info_for(initial_state, built["scope_sha256"])
             result.update({"request_id": rid, "request_sha256": req_sha})
@@ -13002,14 +18973,30 @@ def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expa
             raise ContractError("scope sha256 does not match --confirm-scope-sha256; re-run approve-scope dry-run")
         was_expansion = expansion and bool(state.get("scope_ever_approved"))
         state["scope"] = built["scope"]
+        state["generated_checks"] = built.get("generated_checks") or []
         state["scope_version"] = built["scope_version"]
         state["assumptions"] = built["assumptions"]
         state["spec_item_coverage"] = built["spec_item_coverage"]
         state["spec_gap_policy"] = built["spec_gap_policy"]
         state["coverage_notes"] = built["coverage_notes"]
         state["inventory"] = inventory
+        if built.get("contract_matrix") is not None:
+            state["contract_matrix"] = built["contract_matrix"]
+            atomic_json(os.path.join(canonical_state, "contract-matrix.json"), built["contract_matrix"])
         state["rebaseline_requested"] = built["rebaseline"]
         state["scope_ever_approved"] = True
+        if state.get("phase0_pipeline_version") == 2 and not expansion:
+            state["confirmed_examples"] = built["confirmed_examples"]
+            state["question_dispositions"] = built["question_dispositions"]
+            state["deferred_row_ids"] = built["deferred_row_ids"]
+            state["owner_matrix_diff"] = built["owner_matrix_diff"]
+            state["owner_approval_digest"] = built["owner_approval_digest"]
+            state["accepted_phase0_findings"] = built.get("accepted_findings") or []
+            state.pop("example_corrections_disagreement", None)
+            if ((state.get("pending_owner_action") or {}).get("kind")) == "phase0_blocked":
+                state["owner_phase0_override"] = {"scope_sha256": built["scope_sha256"], "at": utcnow()}
+            atomic_json(os.path.join(canonical_state, "confirmed-examples.json"), built["confirmed_examples"])
+            state["baseline_checks_done"] = False
         state["pending_owner_action"] = None
         state["status"] = "ready"
         state["phase"] = "preflight_scope"
@@ -13023,10 +19010,154 @@ def scope_action(state_dir, scope_file, confirm_sha256=None, dry_run=False, expa
     result = _scope_summary(built, expansion, applied=True)
     result["phase"] = "preflight_scope"
     result["scope_version"] = state["scope_version"]
+    result["contract_matrix_sha256"] = built.get("contract_matrix_sha256")
+    result["matrix_path"] = os.path.join(canonical_state, "contract-matrix.json")
     if expansion:
         result["request_id"] = _rid
         result["request_sha256"] = req_sha
     return result
+
+
+def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None, dry_run=False):
+    canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
+    state_path = os.path.join(canonical_state, "state.json")
+    if not os.path.isfile(state_path):
+        raise ContractError(f"state.json is missing in {canonical_state}")
+    if not isinstance(artifact_version, str) or not artifact_version.strip() \
+            or "\n" in artifact_version or "\r" in artifact_version or len(artifact_version) > 128:
+        raise ContractError("artifact-version must be a single-line non-empty string of at most 128 characters")
+    artifact_version = artifact_version.strip()
+    initial = load_json(state_path)
+    saved_contract_path = os.path.join(canonical_state, "contract.json")
+    contract = validate_contract(load_json(saved_contract_path),
+                                 original_contract_base_dir(initial, canonical_state),
+                                 enforce_reviewer_floor=False)
+    if not contract.get("workspace_root"):
+        raise ContractError("record-publish is only for workspace_root runs")
+    ws_root = contract["workspace_root"]
+    ws_cfg = contract["workspace_config"]
+    inventory = scan_workspace_inventory(ws_root, ws_cfg["repo_scan_depth"], ws_cfg)
+    repo_rel = resolve_repo_name(repo, inventory) or repo
+    scope_entry = next((r for r in (initial.get("scope") or {}).get("repos") or [] if r["repo"] == repo_rel), None)
+    if scope_entry is None:
+        raise ContractError(f"repo is outside approved scope: {repo}")
+
+    probe = object.__new__(WorkspaceDelivery)
+    probe.workspace_root = ws_root
+    probe.state_dir = canonical_state
+    probe.contract = contract
+    probe._repo_exclusions_cache = {}
+    probe._review_snap_cache = {}
+
+    def evaluate(st):
+        passes = st.get("publish_passes") or {}
+        pass_record = passes.get(repo_rel)
+        if not pass_record:
+            raise ContractError(f"no reviewed publish pass for {repo_rel}")
+        matches, mismatches = probe._publish_content_matches_review(repo_rel, pass_record)
+        digest_payload = {"repo": repo_rel, "artifact_version": artifact_version,
+                          "evidence_sha256": pass_record.get("evidence_sha256"),
+                          "reviewed_tree_sha256": pass_record.get("repo_tree_sha256")}
+        digest = canonical_digest(digest_payload)
+        pend = st.get("pending_owner_action") or {}
+        eligible = st.get("status") == "awaiting_owner" and pend.get("kind") == "publish_required" \
+            and pend.get("repo") == repo_rel
+        last = st.get("last_recorded_publish") or {}
+        idempotent_replay = bool(last and last.get("publish_sha256") == digest
+                                 and last.get("repo") == repo_rel
+                                 and last.get("artifact_version") == artifact_version)
+        return matches, mismatches, digest, eligible, idempotent_replay
+
+    initial_eval = evaluate(initial)
+    if initial_eval[4] and (confirm_sha256 is None or confirm_sha256 == initial_eval[2]):
+        if confirm_sha256 is None or dry_run:
+            return {"applied": False, "idempotent": True, "dry_run": True,
+                    "publish_sha256": initial_eval[2], "repo": repo_rel,
+                    "artifact_version": artifact_version, "content_matches_review": initial_eval[0]}
+        return {"applied": True, "idempotent": True, "dry_run": False,
+                "publish_sha256": initial_eval[2], "repo": repo_rel,
+                "artifact_version": artifact_version, "content_matches_review": True}
+    if not initial_eval[3]:
+        raise ContractError("record-publish requires the matching pending publish_required owner stop")
+
+    if confirm_sha256 is None or dry_run:
+        return {"applied": False, "dry_run": True, "publish_sha256": initial_eval[2], "repo": repo_rel,
+                "artifact_version": artifact_version, "content_matches_review": initial_eval[0],
+                "mismatches": initial_eval[1][:20]}
+
+    with FileLock(os.path.join(canonical_state, "run.lock")):
+        state = load_json(state_path)
+        matches, mismatches, digest, eligible, _ = evaluate(state)
+        if not eligible:
+            raise ContractError("run state changed before record-publish; re-run dry-run")
+        if confirm_sha256 != digest:
+            raise ContractError("publish sha256 mismatch; re-run record-publish dry-run")
+        instance = make_delivery(saved_contract_path, canonical_state, state.get("contract_sha256"))
+        instance.state = state
+        instance.baseline = load_json(instance.baseline_path) if os.path.isfile(instance.baseline_path) else {}
+        instance._review_snap_cache = {}
+        checkpoint = next((c for c in state["checkpoints"] if c["number"] == state.get("current_checkpoint")),
+                          (state["checkpoints"][-1] if state.get("checkpoints") else None))
+        if not matches:
+            instance._baseline_repo(scope_entry)
+            atomic_json(instance.baseline_path, instance.baseline)
+            state.setdefault("repo_progress", {})[repo_rel] = {"status": "pending"}
+            state["publish_queue"] = [r for r in (state.get("publish_queue") or []) if r != repo_rel]
+            state["pending_owner_action"] = None
+            state["status"] = "ready"
+            correction = ("Owner-committed publish content does not match the reviewed tree for "
+                          f"{repo_rel}: " + json.dumps(mismatches[:10])
+                          + ". Restore the reviewed change and let checks and external review run again.")
+            instance.reject_workspace_attempt(
+                checkpoint, correction, "publish_content_mismatch", [repo_rel],
+                (state.get("active_attempt") or {}).get("evidence"),
+                (state.get("active_attempt") or {}).get("evidence_sha256"), keep_mode_for_wave=True)
+            return {"applied": True, "idempotent": False, "dry_run": False, "publish_sha256": digest,
+                    "repo": repo_rel, "artifact_version": artifact_version,
+                    "content_matches_review": False, "routed_to": "correction_and_review",
+                    "status": instance.state["status"]}
+
+        instance._baseline_repo(scope_entry)
+        atomic_json(instance.baseline_path, instance.baseline)
+        head_sha = repo_head_commit(os.path.realpath(os.path.join(ws_root, repo_rel)))
+        pass_record = state["publish_passes"][repo_rel]
+        pass_record.update({"published": True, "artifact_version": artifact_version,
+                            "published_head": head_sha, "published_at": utcnow()})
+        state.setdefault("published_versions", {})[repo_rel] = artifact_version
+        state["publish_queue"] = [r for r in (state.get("publish_queue") or []) if r != repo_rel]
+        state.setdefault("repo_progress", {})[repo_rel] = {
+            "status": "completed",
+            "summary": (f"Published {repo_rel} artifact version {artifact_version} in owner commit {head_sha}; "
+                        f"externally reviewed before publication (evidence {pass_record.get('evidence_sha256')})."),
+            "artifact_version": artifact_version, "publish_commit": head_sha}
+        state["last_recorded_publish"] = {"repo": repo_rel, "artifact_version": artifact_version,
+                                          "publish_sha256": digest}
+        if state["publish_queue"]:
+            nxt = sorted(state["publish_queue"])[0]
+            nxt_entry = next(r for r in state["scope"]["repos"] if r["repo"] == nxt)
+            nxt_pass = state["publish_passes"][nxt]
+            state["pending_owner_action"] = {
+                "kind": "publish_required", "repo": nxt, "files": nxt_pass["files"],
+                "commit_title": nxt_entry.get("commit_title") or f"Publish {nxt}",
+                "reviewed_evidence_sha256": nxt_pass.get("evidence_sha256"),
+                "reviewed_tree_sha256": nxt_pass.get("repo_tree_sha256")}
+            state["phase"] = "awaiting_owner"
+            state["status"] = "awaiting_owner"
+        else:
+            state["pending_owner_action"] = None
+            state["status"] = "ready"
+            state["phase"] = "plan"
+            state["active_attempt"] = None
+            state["pending_correction"] = None
+            state["correction_repos"] = None
+        state["updated_at"] = utcnow()
+        atomic_json(state_path, state)
+        append_json(os.path.join(canonical_state, "events.jsonl"),
+                    {"time": utcnow(), "kind": "publish_recorded", "repo": repo_rel,
+                     "artifact_version": artifact_version, "publish_sha256": digest})
+    return {"applied": True, "idempotent": False, "dry_run": False, "publish_sha256": confirm_sha256,
+            "repo": repo_rel, "artifact_version": artifact_version, "content_matches_review": True,
+            "status": state["status"], "phase": state["phase"]}
 
 
 def make_delivery(contract_path, state_dir, confirmed_sha256=None):
@@ -13042,6 +19173,10 @@ def validate_workspace_dry_run(contract, contract_bytes, canonical_state, contra
     ws_cfg = contract["workspace_config"]
     if same_or_inside(canonical_state, ws_root):
         raise ContractError("state directory must be outside workspace_root")
+    try:
+        sd_publication_boundary.ensure_outside_git_worktree(canonical_state)
+    except ValueError as exc:
+        raise ContractError(str(exc)) from exc
     if os.path.lexists(canonical_state):
         if os.path.islink(canonical_state) or not os.path.isdir(canonical_state):
             raise ContractError("state directory must be a real directory")
@@ -13056,6 +19191,8 @@ def validate_workspace_dry_run(contract, contract_bytes, canonical_state, contra
         labeled_specs.append(("controller", contract["controller"]))
     labeled_specs += [("executor", contract["executor"]), ("discovery", contract["discovery"])]
     labeled_specs += [(f"reviewer {r['id']}", r) for r in contract["reviewers"]]
+    if contract.get("architect"):
+        labeled_specs.append(("architect", contract["architect"]))
     validate_home_boundaries([s["home"] for _l, s in labeled_specs], ws_root, canonical_state)
     ingest_rule_sources(ws_cfg["rule_files"], ws_root)
     base_dir = os.path.dirname(contract_path)
@@ -13102,9 +19239,10 @@ def validate_workspace_dry_run(contract, contract_bytes, canonical_state, contra
             raise ContractError(f"required check executable is unavailable: {check['id']}")
     planned = []
     for kind, name, spec in [("discovery", "", contract["discovery"]), ("executor", "", contract["executor"])] \
-            + ([("controller", "", contract["controller"])] if contract.get("controller") is not None else []):
+            + ([("controller", "", contract["controller"])] if contract.get("controller") is not None else []) \
+            + ([("architect", "", contract["architect"])] if contract.get("architect") is not None else []):
         budget_key = "discovery_turns" if kind == "discovery" else kind + "_turns"
-        planned.append({"kind": kind, "name": name, "max_calls": contract["budgets"][budget_key],
+        planned.append({"kind": kind, "name": name, "max_calls": contract["budgets"].get(budget_key, 20),
                         "action": role_action(kind, name, spec)})
     for reviewer in contract["reviewers"]:
         planned.append({"kind": "reviewer", "name": reviewer["id"],
@@ -13140,6 +19278,8 @@ def validate_workspace_dry_run(contract, contract_bytes, canonical_state, contra
             "inventory": [{"path": e["path"], "branch": e["branch"], "excluded": e["excluded"]} for e in inventory],
             "binaries": binaries, "planned_calls": planned, "build": build_identity(),
             "owner_summary": summary,
+            "operator_profile": summary.get("operator_profile"),
+            "reviewer_model_warnings": summary.get("reviewer_model_warnings") or [],
             "maximum_counts": {key: contract["budgets"][key]
                                for key in ("controller_turns", "executor_turns", "reviewer_calls",
                                            "check_invocations", "discovery_turns")},
@@ -13296,7 +19436,8 @@ def refresh_sources_action(state_dir, confirm_sha256=None, dry_run=False):
                         "repo_baselines_meta", "repo_git_baselines", "repo_secret_ledgers", "repo_secret_paths",
                         "repo_progress", "repo_executor_sessions", "repo_executor_started",
                         "repo_clean_executor_tree", "active_attempt", "check_results_latest",
-                        "coverage_table", "handover_table", "last_executor_lanes"):
+                        "coverage_table", "handover_table", "last_executor_lanes", "review_bases",
+                        "publish_passes", "publish_queue", "published_versions"):
                 state[key] = [] if key in ("contract_matrix", "coverage_table", "spec_item_coverage") else \
                     (None if key in ("scope", "active_attempt", "impact_map") else {})
             state["coverage_notes"] = {}
@@ -13315,6 +19456,14 @@ def refresh_sources_action(state_dir, confirm_sha256=None, dry_run=False):
             state["pending_instruction"] = None
             state["discovery_protocol_failures"] = 0
             state["discovery_correction"] = None
+            state.update({"phase0_step": "analysts", "analyst_lanes": {}, "analyst_lane_shares": None,
+                          "analyst_lane_generations": {}, "analyst_lane_feedback": {},
+                          "analyst_lane_protocol_failures": {}, "analyst_merge_protocol_failures": {},
+                          "architect_turn1": None, "architect_session_id": None,
+                          "architect_t2_protocol_attempts": {}, "architect_t2_last_feedback": None,
+                          "chief_protocol_attempts": {}, "chief_acceptance": None, "baseline_checks_done": False,
+                          "phase0_examples": [], "phase0_correction_rounds": 0, "phase0_rereview_note": None,
+                          "not_implemented_blocks": [], "cross_lane_notes": [], "phase0_gaps_detail": []})
             atomic_json(os.path.join(canonical_state, "baseline.json"), {})
             state["pending_owner_action"] = None
             state["phase"] = "discover"
@@ -13423,6 +19572,38 @@ def main(argv=None):
     refresh_parser.add_argument("--confirm-refresh-sha256")
     refresh_parser.add_argument("--dry-run", action="store_true")
     refresh_parser.add_argument("--json", action="store_true")
+    publish_parser = subparsers.add_parser("record-publish",
+                                          help="record owner publication of an externally reviewed publish_after repo")
+    publish_parser.add_argument("--state-dir", required=True)
+    publish_parser.add_argument("--repo", required=True)
+    publish_parser.add_argument("--artifact-version", required=True)
+    publish_parser.add_argument("--confirm-publish-sha256")
+    publish_parser.add_argument("--dry-run", action="store_true")
+    publish_parser.add_argument("--json", action="store_true")
+    return_p0 = subparsers.add_parser("return-phase0",
+                                     help="return comments/answers verbatim to Phase 0 chief (dry-run, then digest)")
+    return_p0.add_argument("--state-dir", required=True)
+    return_p0.add_argument("--file", required=True)
+    return_p0.add_argument("--confirm-return-sha256")
+    return_p0.add_argument("--dry-run", action="store_true")
+    return_p0.add_argument("--json", action="store_true")
+    spec_gap_p = subparsers.add_parser("answer-spec-gap",
+                                      help="answer pending spec_gap questions and resume the executor (dry-run, then digest)")
+    spec_gap_p.add_argument("--state-dir", required=True)
+    spec_gap_p.add_argument("--file")
+    spec_gap_p.add_argument("--question")
+    spec_gap_p.add_argument("--answer")
+    spec_gap_p.add_argument("--blocked-row", action="append", dest="blocked_rows")
+    spec_gap_p.add_argument("--confirm-answer-sha256", "--confirm-spec-gap-sha256", dest="confirm_answer_sha256")
+    spec_gap_p.add_argument("--dry-run", action="store_true")
+    spec_gap_p.add_argument("--json", action="store_true")
+    resolve_p = subparsers.add_parser("resolve-findings",
+                                     help="uphold or dismiss disputed findings (dry-run, then digest)")
+    resolve_p.add_argument("--state-dir", required=True)
+    resolve_p.add_argument("--file", required=True)
+    resolve_p.add_argument("--confirm-resolution-sha256", "--confirm-findings-sha256", dest="confirm_resolution_sha256")
+    resolve_p.add_argument("--dry-run", action="store_true")
+    resolve_p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     delivery = None
     try:
@@ -13500,6 +19681,11 @@ def main(argv=None):
                 print(json.dumps(result, ensure_ascii=True, sort_keys=True))
             else:
                 print(f"VALID={str(result['valid']).lower()}\nCONTRACT_SHA256={result['contract_sha256']}")
+                op_info = result.get("operator_profile") or {}
+                op_display = op_info.get("display") or (
+                    "no profile" if op_info.get("digest") == "no profile"
+                    else f"{op_info.get('path')} sha256={op_info.get('digest')}" if op_info else "no profile")
+                print(f"OPERATOR_PROFILE={op_display}")
                 if result["valid"]:
                     print(f"PLANNED_CALLS={len(result['planned_calls'])}")
                 else:
@@ -13537,6 +19723,43 @@ def main(argv=None):
                 print(f"REFRESH_SHA256={result.get('refresh_sha256')}")
                 print(f"APPLIED={str(result['applied']).lower()}")
             return 0
+        if args.command == "record-publish":
+            result = record_publish_action(args.state_dir, args.repo, args.artifact_version,
+                                           args.confirm_publish_sha256, args.dry_run)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            else:
+                print(f"PUBLISH_SHA256={result.get('publish_sha256')}")
+                print(f"APPLIED={str(result.get('applied')).lower()}")
+            return 0
+        if args.command == "return-phase0":
+            result = return_phase0_action(args.state_dir, args.file, args.confirm_return_sha256, args.dry_run)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            else:
+                print(f"RETURN_SHA256={result.get('return_sha256')}")
+                print(f"APPLIED={str(result.get('applied')).lower()}")
+            return 0
+        if args.command == "resolve-findings":
+            result = resolve_findings_action(args.state_dir, args.file, args.confirm_resolution_sha256, args.dry_run)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            else:
+                print(f"RESOLUTION_SHA256={result.get('resolution_sha256')}")
+                print(f"APPLIED={str(result.get('applied')).lower()}")
+            return 0
+        if args.command == "answer-spec-gap":
+            result = answer_spec_gap_action(
+                args.state_dir, args.file, args.confirm_answer_sha256, args.dry_run,
+                question=args.question, answer=args.answer, blocked_rows=args.blocked_rows)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            else:
+                print(f"ANSWER_SHA256={result.get('answer_sha256')}")
+                print(f"APPLIED={str(result.get('applied')).lower()}")
+            return 0
+        if args.command == "run":
+            check_runtime()
         delivery = make_delivery(args.contract, args.state_dir, args.confirm_contract_sha256)
         code = delivery.run()
     except Interrupted as exc:

@@ -47,7 +47,8 @@ class Phase3AndSliceDCase(unittest.TestCase):
         seq = {"rev-one": ["reject", "pass"], "rev-two": ["pass", "pass"]}
         run = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script),
                     FAKE_REVIEWER_SEQUENCE_JSON=json.dumps(seq),
-                    FAKE_REVIEWER_FILE_OVERRIDE="svc-a/src/a.txt:1")
+                    FAKE_REVIEWER_FILE_OVERRIDE="svc-a/src/a.txt:1",
+                    FAKE_EXECUTOR_COUNTER_FILE="src/churn.txt")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         calls_a = [c for c in f.calls("executor") if pathlib.Path(c["cwd"]).name == "svc-a"]
         calls_b = [c for c in f.calls("executor") if pathlib.Path(c["cwd"]).name == "svc-b"]
@@ -420,7 +421,7 @@ class UniversalitySourceScanTest(unittest.TestCase):
         forbidden = ["opencode", "atlassian", "bitbucket", "node_modules", "/Users/", "/home/"]
         for token in forbidden:
             self.assertNotIn(token, src, f"engine source must not hardcode {token!r}")
-        self.assertEqual(delivery.VERSION, "0.10.2")
+        self.assertEqual(delivery.VERSION, "0.11.0")
 
 
 if __name__ == "__main__":

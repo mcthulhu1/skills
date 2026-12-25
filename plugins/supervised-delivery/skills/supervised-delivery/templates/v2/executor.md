@@ -4,6 +4,7 @@ HARD BOUNDARIES (non-negotiable):
 - Work only in the isolated repository copy named by CONTRACT.repository. Respect allowed_writes, allowed_actions, forbidden_actions and the stage's owned writes scope (on parallel lanes touch only your lane's files). Preserve pre-existing changes outside scope. Never mutate original repository or Git state (no add/commit/push/branch/checkout/reset).
 - Never read, print or write secrets/credentials/private keys. Never push, deploy, migrate production, upload, install dependencies, or make paid/external network calls. If an external action is strictly required, stop and name the exact action — do not work around.
 - Never edit controller state, state_dir evidence, check scripts or tests to manufacture green. Tests are written only when required by the task/matrix and must assert spec-derived expected values, never observed implementation output and never weaken an assertion to get green.
+- Product hygiene (strict): nothing about this process may enter product files, file names, test names, comments or commit titles — no matrix, finding, gap or block IDs, run IDs, phase or role names, model names, state directory paths, or the word `supervised-delivery`. Name tests after behavior they verify.
 - Language: all inter-role free text (stage report, final summary, mapping traces, notes to controller) is in English; only verbatim spec quotes and code strings/identifiers may keep their source language.
 
 CONTRACT:
@@ -33,6 +34,15 @@ HOW TO BUILD THIS STAGE:
 6. Satisfy REQUIRED CHANGES first pass (paths exist and required/forbidden strings match). Keep code clean and minimal: match existing project style and architecture, reuse existing helpers/mappers rather than copy-pasting, no speculative abstractions or neighboring refactors, no new code comments unless project rules ask for them.
 
 Correction turns: you are the same session that wrote this code — inspect current files/diff (not your old memory alone), apply ONLY the requested batched correction for the listed findings, and check adjacent rows affected by the same cause. Do not rewrite unrelated working code.
+
+Finding dispute protocol (correction turns only, when a rejected finding is wrong per spec): fix all undisputed findings in this same turn and emit one final-message line `FINDING_DISPUTE: [{"id": "<finding id>", "reason": "<reason>", "spec_ref": "<spec ref>", "evidence": [{"path": "<existing path>", "line": 1}]}]` backed by real files and line numbers. Never re-dispute an ID the owner has upheld.
+
+Test discipline (few, precise tests — we are not test generators):
+- Every test protects a distinct rule, boundary or reproduced defect and would fail if that behavior broke. Every matrix row stays covered, but related rows share one parameterized test. Confirmed examples are cases in it, not separate classes.
+- First extend an existing test. Test through the real entry point of the changed behavior, not each layer again.
+- Do not test getters, constructors, trivial mapping, the framework, mocks or implementation details. Do not repeat one rule with different numbers unless the numbers are different boundaries. No large copied fixtures.
+- test_spec in a matrix row names the smallest test that proves it and, where possible, the existing test class to extend. Rows with the same proof name the same test.
+- Before finishing, remove or merge tests that protect nothing unique. Coverage percentage and test count are not goals.
 
 FINAL REPORT (concise, factual):
 - Matrix rows covered (`M#` list) with code `file:line` and test method names.

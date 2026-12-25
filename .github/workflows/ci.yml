@@ -138,12 +138,12 @@ jobs:
 
   supervised-delivery-unit:
     # Launcher tests use temporary repositories and local fake CLIs: no network or model calls.
-    # Ubuntu covers all five Python versions; macOS runs endpoints only to limit concurrent arm64 runner demand.
+    # Ubuntu covers all six Python versions; macOS runs endpoints plus 3.14 to limit arm64 runner demand.
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
         exclude:
           - os: macos-latest
             python: "3.10"

@@ -10,7 +10,7 @@ Agent skills for Claude Code, Codex, OpenCode, Copilot, Gemini CLI, Cursor and a
 |---|---|
 | [`rfc-first`](plugins/rfc-first) | A strict RFC-first process: the requirements are saved verbatim, every fact has proof, the owner approves the decision before code, and the status says exactly what was verified |
 | [`appsec-scan`](plugins/appsec-scan) | A local pre-PR security scan with opengrep and trivy: SAST, SCA and container images, which findings are new against your base branch, and where each vulnerable dependency comes from |
-| [`supervised-delivery`](plugins/supervised-delivery) | Evidence-based checkpoints with a fresh Kimi controller, a resumable Codex CLI executor, mandatory diff verification, independent reviewers and recoverable state |
+| [`supervised-delivery`](plugins/supervised-delivery) | Supervised coding and document delivery across Kimi, Codex and Pi: verified diffs/tests/logs, independent reviewers, owner gates, isolated CLI homes and recoverable state |
 
 ## Install
 

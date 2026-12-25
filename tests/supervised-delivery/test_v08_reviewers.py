@@ -78,19 +78,27 @@ class ReviewerFloorTest(unittest.TestCase):
                 "provider": "opencode-go", "effort": "max", "home": str(base / "pi-muse-exec"),
                 "estimated_tokens": 1000, "access_mode": "subscription", "external_call": True,
             },
+            "architect": {
+                "command": ["kimi"], "cli": "kimi", "model": "synthetic-arch-model",
+                "provider": "synthetic-provider", "effort": "high", "home": str(base / "synth-architect"),
+                "estimated_tokens": 1000, "access_mode": "subscription", "external_call": True,
+            },
             "reviewers": reviewers,
             "budgets": {"controller_turns": 5, "executor_turns": 5, "reviewer_calls": 20,
-                        "check_invocations": 50, "wall_seconds": 600},
+                        "check_invocations": 50, "wall_seconds": 600, "architect_turns": 5},
         }
         contract["authorized_external_actions"] = self.actions(contract)
         return contract
 
     @staticmethod
     def actions(contract):
-        return [
+        items = [
             delivery.role_action("controller", "", contract["controller"]),
             delivery.role_action("executor", "", contract["executor"]),
         ] + [delivery.role_action("reviewer", r["id"], r) for r in contract["reviewers"]]
+        if isinstance(contract.get("architect"), dict):
+            items.append(delivery.role_action("architect", "", contract["architect"]))
+        return items
 
     @staticmethod
     def validate_real(contract):
@@ -99,6 +107,8 @@ class ReviewerFloorTest(unittest.TestCase):
 
     def test_cm05_task_size_validation_and_propagation(self):
         fixture = self.make_fixture()
+        fixture.add_fake_architect()
+        fixture.contract.pop("task_size", None)
         omitted = delivery.validate_contract(copy.deepcopy(fixture.contract))
         self.assertEqual(omitted["task_size"], "M")
         self.assertEqual(delivery.owner_confirmation_summary(omitted)["task_size"], "M")
@@ -122,86 +132,79 @@ class ReviewerFloorTest(unittest.TestCase):
             self.assertEqual(instance.role_contract("controller")["task_size"], "L")
         self.assertEqual(fixture.saved()["task_size"], "L")
 
+    def synthetic_reviewers(self, fixture, count):
+        return [{"id": f"rev-{i}", "command": ["pi"], "cli": "pi",
+                 "model": f"synthetic-rev-model-{i}", "provider": "synthetic-provider",
+                 "effort": "high", "home": str(fixture.directory / f"real-homes/synth-rev-{i}"),
+                 "estimated_tokens": 1000, "access_mode": "subscription", "external_call": True,
+                 "requirements": REQUIREMENTS, "required": True} for i in range(count)]
+
     def test_cm06_base_reviewer_floor_real_contracts(self):
         fixture = self.make_fixture()
-        for size in ("S", "M"):
-            candidate = self.real_contract(fixture)
-            candidate["task_size"] = size
-            validated = self.validate_real(candidate)
-            self.assertEqual(len(validated["reviewers"]), 3)
-            self.assertEqual(validated["task_size"], size)
-        default_size = self.real_contract(fixture)
-        default_size.pop("task_size", None)
-        self.assertEqual(self.validate_real(default_size)["task_size"], "M")
-        self.assertEqual(len(self.validate_real(default_size)["reviewers"]), 3)
-
-        def rejected(mutator, pattern, size=None):
-            candidate = self.real_contract(fixture)
-            if size is not None:
+        for size, need in (("S", 1), ("M", 2), ("L", 3)):
+            for count in (need, need + 1):
+                candidate = self.real_contract(fixture)
+                candidate["reviewers"] = self.synthetic_reviewers(fixture, count)
                 candidate["task_size"] = size
-            mutator(candidate)
-            candidate["authorized_external_actions"] = self.actions(candidate)
+                candidate["authorized_external_actions"] = self.actions(candidate)
+                validated = self.validate_real(candidate)
+                self.assertEqual(len(validated["reviewers"]), count)
+                self.assertEqual(validated["task_size"], size)
+            short = self.real_contract(fixture)
+            short["reviewers"] = self.synthetic_reviewers(fixture, need - 1)
+            short["task_size"] = size
+            short["authorized_external_actions"] = self.actions(short)
+            pattern = "at least one" if need - 1 == 0 else f"at least {need} reviewers"
             with self.assertRaisesRegex(delivery.ContractError, pattern):
-                self.validate_real(candidate)
+                self.validate_real(short)
 
-        rejected(lambda c: c["reviewers"].pop(0), "k3\\.2-flash")
-        rejected(lambda c: c["reviewers"].pop(1), "muse-ember-1\\.1")
-        rejected(lambda c: c["reviewers"].pop(2), "deepseek-v4\\.1-flash")
-        rejected(lambda c: c["reviewers"].pop(2), "deepseek-v4\\.1-flash", size="S")
-        rejected(lambda c: c["reviewers"][2].update(command=["pi-muse"]), "deepseek-v4\\.1-flash", size="M")
-        rejected(lambda c: c["reviewers"][2].update(effort="high"), "deepseek-v4\\.1-flash", size="S")
-        rejected(lambda c: c["reviewers"][0].update(effort="high"), "k3\\.2-flash")
-        rejected(lambda c: c["reviewers"][0].update(model="k3.1"), "k3\\.2-flash")
-        rejected(lambda c: c["reviewers"][1].update(command=["pi"], cli="pi"), "muse-ember-1\\.1")
-        rejected(lambda c: c["reviewers"][1].update(model="other-model"), "muse-ember-1\\.1")
-        rejected(lambda c: c["reviewers"][1].update(effort="high"), "muse-ember-1\\.1")
-        rejected(lambda c: c.update(reviewers=[]), "at least one")
+        default_size = self.real_contract(fixture)
+        default_size["reviewers"] = self.synthetic_reviewers(fixture, 2)
+        default_size.pop("task_size", None)
+        default_size["authorized_external_actions"] = self.actions(default_size)
+        self.assertEqual(self.validate_real(default_size)["task_size"], "M")
+        self.assertEqual(len(self.validate_real(default_size)["reviewers"]), 2)
 
-        extra = self.real_contract(fixture)
-        codex = {"id": "codex-extra", "command": ["codex", "exec"], "cli": "codex",
-                 "model": "gpt-6.3-astra", "provider": "openai", "effort": "max",
-                 "home": str(fixture.directory / "real-homes/codex-reviewer"),
-                 "estimated_tokens": 1000, "access_mode": "subscription", "external_call": True,
-                 "requirements": REQUIREMENTS, "required": True}
-        extra["reviewers"].append(codex)
-        extra["authorized_external_actions"] = self.actions(extra)
-        self.assertEqual(len(self.validate_real(extra)["reviewers"]), 4)
+        empty = self.real_contract(fixture)
+        empty["reviewers"] = []
+        empty["authorized_external_actions"] = self.actions(empty)
+        with self.assertRaisesRegex(delivery.ContractError, "at least one"):
+            self.validate_real(empty)
 
-    def test_cm07_all_task_sizes_require_plain_pi_deepseek_max(self):
+    def test_cm07_profile_floor_enforces_exact_models_and_muse_command(self):
         fixture = self.make_fixture()
-        for size in ("S", "M", "L"):
-            only_two = self.real_contract(fixture, with_deepseek=False)
-            only_two["task_size"] = size
-            with unittest.mock.patch.dict(os.environ, {"SUPERVISED_DELIVERY_OFFLINE_FAKE": "0"}):
-                with self.assertRaisesRegex(delivery.ContractError, "deepseek-v4\\.1-flash"):
-                    delivery.validate_contract(only_two)
+        reviewers = self.synthetic_reviewers(fixture, 3)
+        muse = dict(reviewers[2])
+        muse.update(command=["pi-muse"], model="synthetic-muse-model")
+        prof = {
+            "version": 1,
+            "reviewers_by_size": {
+                "S": [{"model": "synthetic-rev-model-0"}],
+                "L": [{"model": "synthetic-rev-model-0"},
+                      {"command": ["pi-muse"], "model": "synthetic-muse-model"}],
+            },
+        }
+        prof_path = fixture.directory / "floor-profile.json"
+        prof_path.write_text(json.dumps(prof))
 
-        def l_with_third(mutator, pattern=None):
-            candidate = self.real_contract(fixture, with_deepseek=False)
+        def l_validate(rev_list, pattern=None):
+            candidate = self.real_contract(fixture)
             candidate["task_size"] = "L"
-            third = deepseek_spec()
-            third["home"] = str(fixture.directory / "real-homes/pi-deepseek")
-            mutator(third)
-            candidate["reviewers"].append(third)
+            candidate["reviewers"] = rev_list
             candidate["authorized_external_actions"] = self.actions(candidate)
-            if pattern is None:
-                return self.validate_real(candidate)
-            with unittest.mock.patch.dict(os.environ, {"SUPERVISED_DELIVERY_OFFLINE_FAKE": "0"}):
+            with unittest.mock.patch.dict(os.environ, {"SUPERVISED_DELIVERY_OFFLINE_FAKE": "0",
+                                                      "SUPERVISED_DELIVERY_PROFILE": str(prof_path)}):
+                if pattern is None:
+                    return delivery.validate_contract(candidate)
                 with self.assertRaisesRegex(delivery.ContractError, pattern):
                     delivery.validate_contract(candidate)
 
-        l_with_third(lambda r: None)
-        l_with_third(lambda r: r.update(command=["pi-muse"]), "deepseek-v4\\.1-flash")
-        l_with_third(lambda r: r.update(effort="high"), "deepseek-v4\\.1-flash")
-        l_with_third(lambda r: r.update(model="deepseek-v4.1-flash-fast"), "deepseek-v4\\.1-flash")
-
-        m_with_three = self.real_contract(fixture, with_deepseek=False)
-        m_with_three["task_size"] = "M"
-        third = deepseek_spec()
-        third["home"] = str(fixture.directory / "real-homes/pi-deepseek-m")
-        m_with_three["reviewers"].append(third)
-        m_with_three["authorized_external_actions"] = self.actions(m_with_three)
-        self.assertEqual(len(self.validate_real(m_with_three)["reviewers"]), 3)
+        l_validate(reviewers, "profile floor")
+        l_validate(reviewers[:1], "at least 3 reviewers")
+        bad_muse = dict(muse)
+        bad_muse["command"] = ["pi"]
+        l_validate(reviewers[:2] + [bad_muse], "profile floor")
+        self.assertEqual(len(l_validate(reviewers[:2] + [muse])["reviewers"]), 3)
 
     def test_cm08_resume_bypasses_floor_and_amend_compare_stable(self):
         fixture = self.make_fixture()
@@ -236,12 +239,11 @@ class ReviewerFloorTest(unittest.TestCase):
         fixture = self.make_fixture()
         example = json.loads((PLUGIN / "contract.example.json").read_text())
         self.assertEqual(example["task_size"], "M")
-        self.assertEqual([r["id"] for r in example["reviewers"]], ["kimi", "pi-muse", "pi-deepseek"])
-        for size in ("S", "M", "L"):
+        self.assertEqual([r["id"] for r in example["reviewers"]], ["rev-kimi", "rev-pi", "rev-muse"])
+        for size, need in (("S", 1), ("M", 2), ("L", 3)):
             self.assertEqual(delivery.required_reviewer_gaps(example["reviewers"], size), [])
-            for drop in range(3):
-                subset = [r for i, r in enumerate(example["reviewers"]) if i != drop]
-                self.assertEqual(len(delivery.required_reviewer_gaps(subset, size)), 1)
+            self.assertEqual(delivery.required_reviewer_gaps(example["reviewers"][:need], size), [])
+            self.assertEqual(len(delivery.required_reviewer_gaps(example["reviewers"][:need - 1], size)), 1)
 
         candidate = copy.deepcopy(example)
         candidate["repository"] = str(fixture.repository)

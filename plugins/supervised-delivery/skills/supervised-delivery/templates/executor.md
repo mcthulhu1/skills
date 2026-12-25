@@ -34,4 +34,11 @@ BOUNDED EXECUTOR CONTEXT:
 
 Correction turns: verify the actual worktree state rather than assuming the previous attempt's narrative. Apply only the requested correction within this stage. Use existing session context after resume, but inspect current files and evidence before acting.
 
+Test discipline (few, precise tests — we are not test generators):
+- Every test protects a distinct rule, boundary or reproduced defect and would fail if that behavior broke. Every matrix row stays covered, but related rows share one parameterized test. Confirmed examples are cases in it, not separate classes.
+- First extend an existing test. Test through the real entry point of the changed behavior, not each layer again.
+- Do not test getters, constructors, trivial mapping, the framework, mocks or implementation details. Do not repeat one rule with different numbers unless the numbers are different boundaries. No large copied fixtures.
+- test_spec in a matrix row names the smallest test that proves it and, where possible, the existing test class to extend. Rows with the same proof name the same test.
+- Before finishing, remove or merge tests that protect nothing unique. Coverage percentage and test count are not goals.
+
 Report at the end, concisely: changed files, commands run with real exit codes, blockers. Plain text is fine. Complete this one stage and stop.

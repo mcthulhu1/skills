@@ -72,9 +72,23 @@ class WorkspaceFixture:
                                           "import pathlib,sys; p=pathlib.Path('src/b.txt'); sys.exit(0 if p.is_file() and p.read_text()=='B\\n' else 1)"],
              "timeout_seconds": 10, "external_call": False, "max_calls": 50, "repo": "svc-b"},
         ]
+        self.architect = {
+            "command": [sys.executable, str(FAKE), "architect"], "cli": "kimi",
+            "model": "synthetic-arch-model", "provider": "moonshot", "effort": "high",
+            "home": str(self.directory / "arch-home"), "estimated_tokens": 10,
+            "external_call": True, "timeout_seconds": 30,
+        }
+        self.chief = {
+            "command": [sys.executable, str(FAKE), "controller"], "cli": "kimi",
+            "model": "synthetic-chief-model", "provider": "moonshot", "effort": "high",
+            "home": str(self.directory / "chief-home"), "estimated_tokens": 10,
+            "external_call": True, "timeout_seconds": 30,
+        }
         self.contract = {
             "schema_version": 2,
             "workspace_root": str(self.workspace),
+            "architect": self.architect,
+            "controller": self.chief,
             "task": "Add src/a.txt in svc-a and src/b.txt in svc-b.",
             "task_size": "M",
             "sources": [
@@ -114,8 +128,8 @@ class WorkspaceFixture:
                  "home": str(self.directory / "rev-two-home"), "estimated_tokens": 10,
                  "requirements": "Pass only verified cross-repo changes.", "external_call": True, "max_calls": 10},
             ],
-            "budgets": {"controller_turns": 10, "executor_turns": 30, "discovery_turns": 10,
-                        "reviewer_calls": 20, "check_invocations": 100, "wall_seconds": 120,
+            "budgets": {"controller_turns": 40, "executor_turns": 30, "discovery_turns": 40,
+                        "architect_turns": 30, "reviewer_calls": 20, "check_invocations": 100, "wall_seconds": 120,
                         "max_total_tokens": 100000, "max_attempts_per_checkpoint": 3},
             "max_parallel_executors": 2,
         }
@@ -128,6 +142,9 @@ class WorkspaceFixture:
     def refresh_auth(self):
         auth = [delivery.role_action("discovery", "", self.contract["discovery"]),
                 delivery.role_action("executor", "", self.contract["executor"])]
+        for opt_role in ("controller", "architect"):
+            if self.contract.get(opt_role):
+                auth.append(delivery.role_action(opt_role, "", self.contract[opt_role]))
         for r in self.contract["reviewers"]:
             auth.append(delivery.role_action("reviewer", r["id"], r))
         for s in self.contract.get("sources") or []:
@@ -171,7 +188,24 @@ class WorkspaceFixture:
         return subprocess.run([sys.executable, str(delivery.__file__), command] + kwargs.get("extra", []),
                               capture_output=True, text=True, env=self.env(), timeout=30)
 
-    def approve_scope(self, scope_file, confirm=None, dry_run=False, expansion=False):
+    def approve_scope(self, scope_file, confirm=None, dry_run=False, expansion=False, raw=False):
+        if not expansion and not raw and (self.state / "state.json").exists():
+            saved = json.loads((self.state / "state.json").read_text(encoding="utf-8"))
+            if saved.get("phase0_pipeline_version") == 2:
+                doc = json.loads(pathlib.Path(scope_file).read_text(encoding="utf-8"))
+                doc.setdefault("confirmed_examples", [ex["id"] for ex in saved.get("phase0_examples") or []])
+                default_qd = []
+                for gap in saved.get("spec_gaps") or []:
+                    gid = gap.get("id") or gap["question"]
+                    default_qd.append({"id": gid, "disposition": "assumption",
+                                       "answer": "Owner accepted default test assumption",
+                                       "reason": "owner default disposition in test helper"})
+                doc.setdefault("question_dispositions", default_qd)
+                for row in doc.get("repos") or []:
+                    if isinstance(row, dict) and row.get("checks"):
+                        row.setdefault("baseline_may_fail", list(row["checks"]))
+                scope_file = pathlib.Path(str(scope_file) + ".operator-defaults.json")
+                scope_file.write_text(json.dumps(doc), encoding="utf-8")
         cmd = "approve-scope-expansion" if expansion else "approve-scope"
         argv = [sys.executable, str(delivery.__file__), cmd, "--state-dir", str(self.state),
                 "--scope-file", str(scope_file), "--json"]
@@ -209,8 +243,14 @@ def valid_discovery_map(extra_repos=True):
          "allowed_writes": ["src/**"], "expected_branch": "feature/DEMO-1", "base_branch": "main",
          "checks": ["check-b"], "depends_on": ["svc-a"], "notes": "Write B"},
     ]
+    matrix = [{"id": f"M-{i + 1}", "repos": [r["repo"]], "blocks": ["B1"], "spec_ref": f"spec-{r['repo']}",
+               "field_case": f"case {r['repo']}", "input_units_null": "null/unit",
+               "formula_guard": "guard", "expected": f"expected {r['repo']}",
+               "test_spec": f"test {r['repo']}"}
+              for i, r in enumerate(rows)]
     doc = {"summary": "Impact map from discovery", "repos": rows,
-           "spec_gaps": [{"id": "g1", "question": "Which priority default?"}]}
+           "spec_gaps": [{"id": "g1", "question": "Which priority default?", "spec_ref": "B1"}],
+           "contract_matrix": matrix}
     return doc
 
 
@@ -413,9 +453,13 @@ class Phase1DiscoveryE2ETest(unittest.TestCase):
         self.assertEqual(saved1["status"], "awaiting_owner")
         self.assertEqual(saved1["phase"], "awaiting_scope")
         self.assertEqual(saved1["pending_owner_action"]["kind"], "scope_approval")
-        self.assertEqual(len(f.calls("discovery")), 2, "first invalid map must be retried once with feedback")
-        prompt2 = (f.state / "discovery" / "turn-0002" / "prompt.txt").read_text()
-        self.assertIn("svc-b", prompt2, "protocol feedback must name missing coverage repo")
+        self.assertEqual(len(f.calls("discovery")), 3,
+                         "only lane missing svc-b coverage is retried; lane-0 cached result is not paid twice")
+        prompts_l1 = sorted(f.state.glob("discovery/turn-*-lane-1/prompt.txt"))
+        self.assertGreaterEqual(len(prompts_l1), 2)
+        prompt2 = prompts_l1[-1].read_text(encoding="utf-8")
+        self.assertIn("missing required coverage repository svc-b", prompt2,
+                      "merge feedback naming missing coverage repo reaches owning lane prompt")
         self.assertEqual(len(f.calls("executor")), 0)
         self.assertEqual(len(f.calls("reviewer")), 0)
         self.assertEqual(f.fetch_counter.read_text(), "x")
@@ -429,7 +473,7 @@ class Phase1DiscoveryE2ETest(unittest.TestCase):
         f.bridge_file.write_text("CHANGED BRIDGE\n", encoding="utf-8")
         run2 = f.run()
         self.assertEqual(run2.returncode, 5, run2.stdout + run2.stderr)
-        self.assertEqual(len(f.calls("discovery")), 2, "resume at awaiting_scope must not call discovery again")
+        self.assertEqual(len(f.calls("discovery")), 3, "resume at awaiting_scope must not call discovery again")
         self.assertEqual(f.fetch_counter.read_text(), "x", "resume must use cached command snapshot")
         saved2 = f.saved()
         self.assertTrue(any("Verbatim spec requirement line 1." in s["content"] for s in saved2["spec_sources"]))
@@ -464,15 +508,26 @@ class Phase1DiscoveryE2ETest(unittest.TestCase):
         # Build explicit scope from suggested with strict gap policy but no matching assumptions
         suggested = json.loads((f.state / "suggested-scope.json").read_text())
         suggested["spec_gap_policy"] = "require_assumptions"
+        suggested["confirmed_examples"] = [ex["id"] for ex in f.saved().get("phase0_examples") or []]
         fstate_dir = f.state
         scope_path = f.directory / "scope-strict.json"
         scope_path.write_text(json.dumps(suggested))
-        res = f.approve_scope(scope_path)
+        res = f.approve_scope(scope_path, raw=True)
         self.assertEqual(res.returncode, 2)
-        self.assertIn("assumptions missing", res.stderr)
-        suggested["assumptions"] = [{"question": "g1", "answer": "Analyst answer: use A"}]
+        self.assertIn("disposition", res.stderr)
+        row_id = (f.saved().get("contract_matrix") or [{}])[0].get("id")
+        suggested["question_dispositions"] = [
+            {"id": "g1", "disposition": "deferred", "reason": "Owner deferred for now",
+             "affects_rows": [row_id] if row_id else ["row-1"]}]
         scope_path.write_text(json.dumps(suggested))
-        res2 = f.approve_scope(scope_path)
+        res_deferred = f.approve_scope(scope_path, raw=True)
+        self.assertEqual(res_deferred.returncode, 2)
+        self.assertIn("assumptions missing", res_deferred.stderr)
+        suggested["assumptions"] = [{"question": "g1", "answer": "Analyst answer: use A"}]
+        suggested["question_dispositions"] = [
+            {"id": "g1", "disposition": "assumption", "answer": "Analyst answer: use A"}]
+        scope_path.write_text(json.dumps(suggested))
+        res2 = f.approve_scope(scope_path, raw=True)
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(res2.returncode, 0)
 
@@ -501,13 +556,14 @@ class Phase1DiscoveryE2ETest(unittest.TestCase):
             capture_output=True, text=True, env=f.env(), timeout=30)
         self.assertEqual(res2.returncode, 2, res2.stdout + res2.stderr)
 
-    def test_discovery_read_only_violation_detected(self):
+    def test_discovery_external_change_recorded_and_run_continues(self):
         f = self.f
-        target = f.repo_a / "rogue.txt"
+        target = f.repo_b / "rogue.txt"
         run = f.run(FAKE_DISCOVERY_SEQUENCE_JSON=json.dumps([valid_discovery_map()]),
                     FAKE_DISCOVERY_WRITE_PATH=str(target))
-        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("modified repository", run.stderr + run.stdout)
+        self.assertEqual(run.returncode, 5, run.stdout + run.stderr)
+        self.assertEqual(f.saved()["pending_owner_action"]["kind"], "scope_approval")
+        self.assertIn(str(target.relative_to(f.workspace)), f.saved()["external_status_deltas"])
 
 
 if __name__ == "__main__":

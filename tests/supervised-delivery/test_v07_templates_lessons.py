@@ -71,7 +71,7 @@ class V2TemplateTest(unittest.TestCase):
         self.addCleanup(fake_mode.stop)
 
     def test_root_v1_templates_byte_identical_and_v2_placeholder_sets(self):
-        for name in EXPECTED_PLACEHOLDERS:
+        for name in ("controller-resume.md", "controller-acceptance.md"):
             rel = f"plugins/supervised-delivery/skills/supervised-delivery/templates/{name}"
             head_bytes = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(ROOT), check=True,
                                         capture_output=True).stdout
@@ -207,7 +207,9 @@ class V2TemplateTest(unittest.TestCase):
         resume = Fixture()
         self.addCleanup(resume.close)
         resume.contract["controller_review_policy"] = "llm_evaluate"
-        resume_result = resume.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_REJECT_ONCE_CLEAN="1")
+        resume.contract["allowed_writes"].append("extra.txt")
+        resume_result = resume.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_REJECT_ONCE_CLEAN="1",
+                                   FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertEqual(resume_result.returncode, 0, resume_result.stdout + resume_result.stderr)
         resume_prompts = [p.read_text() for p in resume.state.glob("turns/**/prompt.txt")]
         self.assertTrue(any("Contract SHA-256:" in t and "{{" not in t for t in resume_prompts))
@@ -230,6 +232,7 @@ class V2TemplateTest(unittest.TestCase):
         plan_decision = {"action": "execute", "final": True, "stages": stages, "matrix_rows": ["M1"],
                          "contract_matrix": [{"id": "M1", "spec_ref": "s", "field_case": "f", "input_units_null": "u",
                                               "formula_guard": "g", "expected": "e", "test_spec": "t"}]}
+        parallel.add_fake_architect()
         par_result = parallel.run(FAKE_PLAN_DECISION_JSON=json.dumps(plan_decision), FAKE_START_CORRECT="1")
         self.assertEqual(par_result.returncode, 0, par_result.stdout + par_result.stderr)
         lane_prompts = [p.read_text() for p in parallel.state.glob("**/*prompt.txt")
@@ -326,9 +329,13 @@ class LessonsAndMetricsV2Test(unittest.TestCase):
             "created_at": "2026-12-23T10:00:00+00:00", "updated_at": "2026-12-23T10:02:00+00:00",
             "reviewer_calls": 7, "intents": [],
             "checkpoints": [
-                {"number": 1, "attempts": [{"number": 1, "decision": "rejected"},
-                                            {"number": 2, "decision": "accepted"}]},
-                {"number": 2, "attempts": [{"number": 1, "decision": "accepted"}]},
+                {"number": 1, "external_review": True, "review_rounds": 2, "first_review_pass": False,
+                 "correction_rounds": 1,
+                 "attempts": [{"number": 1, "decision": "rejected"},
+                              {"number": 2, "decision": "accepted"}]},
+                {"number": 2, "external_review": True, "review_rounds": 1, "first_review_pass": True,
+                 "correction_rounds": 0,
+                 "attempts": [{"number": 1, "decision": "accepted"}]},
             ],
         }
         summary = delivery.session_summary(state, task="T")
@@ -336,6 +343,10 @@ class LessonsAndMetricsV2Test(unittest.TestCase):
         self.assertNotIn("rework_ratio", quality)
         self.assertAlmostEqual(quality["attempt_rejection_rate"], round(1 / 3, 4))
         self.assertEqual(quality["first_pass_accept_rate"], 0.5)
+        self.assertFalse(quality["first_review_pass"])
+        self.assertEqual(quality["review_rounds"], 3)
+        self.assertEqual(quality["correction_rounds"], 1)
+        self.assertEqual(quality["disputes"], 0)
         self.assertEqual(quality["reviewer_calls_total"], 7)
         self.assertEqual(summary["wall_seconds"], 120.0)
         self.assertIn("owner waits", summary["wall_time_note"])

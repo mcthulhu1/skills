@@ -1,0 +1,161 @@
+{
+  "schema_version": 2,
+  "workspace_root": "/absolute/path/to/workspace",
+  "task": "Implement the example change in svc-a and svc-b according to the attached verbatim specification.",
+  "task_size": "M",
+  "deliverable_kind": "code",
+  "sources": [
+    {
+      "kind": "local_files",
+      "id": "spec-local",
+      "paths": ["/absolute/path/to/spec.md"]
+    }
+  ],
+  "definition_of_done": {
+    "checks": [
+      {
+        "id": "unit-svc-a",
+        "command": ["python3", "-B", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('src/a.txt').is_file() else 1)"],
+        "cwd": ".",
+        "repo": "svc-a",
+        "timeout_seconds": 60,
+        "external_call": false,
+        "max_calls": 20
+      },
+      {
+        "id": "unit-svc-b",
+        "command": ["python3", "-B", "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('src/b.txt').is_file() else 1)"],
+        "cwd": ".",
+        "repo": "svc-b",
+        "timeout_seconds": 60,
+        "external_call": false,
+        "max_calls": 20
+      }
+    ],
+    "artifacts": []
+  },
+  "allowed_writes": ["src/**", "tests/**"],
+  "allowed_actions": [
+    "Edit approved files inside scope repositories and run declared local checks."
+  ],
+  "forbidden_actions": [
+    "No Git mutations by roles, no out-of-scope edits, no push or external network calls from roles."
+  ],
+  "executor_check_policy": "executor_must_test",
+  "verdict_format": 2,
+  "review_policy": "final_only",
+  "controller_review_policy": "aggregate",
+  "max_parallel_executors": 2,
+  "workspace_config": {
+    "default_base_branch": "main",
+    "required_coverage_repos": ["svc-a", "svc-b"],
+    "required_coverage_spec_items": [],
+    "rule_files": [],
+    "max_parallel_discovery": 2,
+    "max_discovery_protocol_retries": 3,
+    "spec_gap_policy": "proceed"
+  },
+  "discovery": {
+    "command": ["pi"],
+    "cli": "pi",
+    "model": "synthetic-analyst-model",
+    "provider": "synthetic-provider",
+    "effort": "high",
+    "home": "~/.config/supervised-delivery/homes/discovery",
+    "estimated_tokens": 15000,
+    "access_mode": "subscription",
+    "external_call": true,
+    "timeout_seconds": 1200
+  },
+  "architect": {
+    "command": ["kimi"],
+    "cli": "kimi",
+    "model": "synthetic-arch-model",
+    "provider": "synthetic-provider",
+    "effort": "high",
+    "home": "~/.config/supervised-delivery/homes/architect",
+    "estimated_tokens": 15000,
+    "access_mode": "subscription",
+    "external_call": true,
+    "timeout_seconds": 1200
+  },
+  "controller": {
+    "command": ["codex", "exec"],
+    "cli": "codex",
+    "controller_acceptance_mode": "resume",
+    "model": "synthetic-chief-model",
+    "provider": "synthetic-provider",
+    "effort": "medium",
+    "home": "~/.config/supervised-delivery/homes/chief",
+    "estimated_tokens": 15000,
+    "access_mode": "subscription",
+    "external_call": true,
+    "timeout_seconds": 1200
+  },
+  "executor": {
+    "command": ["pi"],
+    "cli": "pi",
+    "model": "synthetic-exec-model",
+    "provider": "synthetic-provider",
+    "effort": "high",
+    "home": "~/.config/supervised-delivery/homes/executor",
+    "estimated_tokens": 40000,
+    "access_mode": "subscription",
+    "external_call": true,
+    "timeout_seconds": 3600
+  },
+  "reviewers": [
+    {
+      "id": "rev-alpha",
+      "cli": "kimi",
+      "review_mode": "interactive",
+      "command": ["kimi"],
+      "model": "synthetic-review-alpha",
+      "provider": "synthetic-provider",
+      "effort": "high",
+      "home": "~/.config/supervised-delivery/homes/rev-alpha",
+      "estimated_tokens": 20000,
+      "access_mode": "subscription",
+      "requirements": "Report confirmed blocking P0/P1 defects in one pass with file:line, scenario, expected vs actual and minimal_fix against Contract Matrix and verbatim spec. Put style preferences in notes only; P2 findings auto-demote to notes. Copy observation.reference from ALLOWED OBSERVATION REFERENCES. On delta repair review keep exact open_findings tracking id with kind prior_open and report only fix-delta regressions with kind fix_regression and caused_by inside delta_files.",
+      "required": true,
+      "external_call": true,
+      "timeout_seconds": 900,
+      "max_calls": 10
+    },
+    {
+      "id": "rev-beta",
+      "cli": "pi",
+      "review_mode": "interactive",
+      "command": ["pi"],
+      "model": "synthetic-review-beta",
+      "provider": "synthetic-provider",
+      "effort": "medium",
+      "home": "~/.config/supervised-delivery/homes/rev-beta",
+      "estimated_tokens": 20000,
+      "access_mode": "subscription",
+      "requirements": "Report confirmed blocking P0/P1 defects in one pass with file:line, scenario, expected vs actual and minimal_fix against Contract Matrix and verbatim spec. Put style preferences in notes only; P2 findings auto-demote to notes. Copy observation.reference from ALLOWED OBSERVATION REFERENCES. On delta repair review keep exact open_findings tracking id with kind prior_open and report only fix-delta regressions with kind fix_regression and caused_by inside delta_files.",
+      "required": true,
+      "external_call": true,
+      "timeout_seconds": 900,
+      "max_calls": 10
+    }
+  ],
+  "budgets": {
+    "controller_turns": 40,
+    "executor_turns": 40,
+    "reviewer_calls": 30,
+    "check_invocations": 200,
+    "discovery_turns": 40,
+    "architect_turns": 20,
+    "wall_seconds": 7200,
+    "max_attempts_per_checkpoint": 3
+  },
+  "authorized_external_actions": [
+    "discovery:{\"command\":[\"pi\"],\"model\":\"synthetic-analyst-model\",\"provider\":\"synthetic-provider\",\"effort\":\"high\"}",
+    "architect:{\"command\":[\"kimi\"],\"model\":\"synthetic-arch-model\",\"provider\":\"synthetic-provider\",\"effort\":\"high\"}",
+    "controller:{\"command\":[\"codex\",\"exec\"],\"model\":\"synthetic-chief-model\",\"provider\":\"synthetic-provider\",\"effort\":\"medium\"}",
+    "executor:{\"command\":[\"pi\"],\"model\":\"synthetic-exec-model\",\"provider\":\"synthetic-provider\",\"effort\":\"high\"}",
+    "reviewer:rev-alpha:{\"command\":[\"kimi\"],\"model\":\"synthetic-review-alpha\",\"provider\":\"synthetic-provider\",\"effort\":\"high\"}",
+    "reviewer:rev-beta:{\"command\":[\"pi\"],\"model\":\"synthetic-review-beta\",\"provider\":\"synthetic-provider\",\"effort\":\"medium\"}"
+  ]
+}

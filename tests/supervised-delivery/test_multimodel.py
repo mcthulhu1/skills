@@ -86,6 +86,7 @@ class MultiModelFixtureTest(unittest.TestCase):
 
     def make_fixture(self):
         fixture = Fixture()
+        fixture.contract["task_size"] = "S"
         self.addCleanup(fixture.close)
         return fixture
 
@@ -96,11 +97,11 @@ class MultiModelFixtureTest(unittest.TestCase):
         controller, executor, reviewer = example["controller"], example["executor"], example["reviewers"][0]
         self.assertEqual((controller["cli"], controller["command"]), ("kimi", ["kimi"]))
         self.assertEqual((controller["model"], controller["model_alias"], controller["provider"], controller["effort"]),
-                         ("k3.2-flash", "kimi-code/k3.2-flash", "openai", "high"))
-        self.assertEqual((executor["cli"], executor["command"]), ("pi", ["pi-muse"]))
+                         ("synthetic-chief-model", "kimi-code/synthetic-chief-model", "openai", "high"))
+        self.assertEqual((executor["cli"], executor["command"]), ("pi", ["pi"]))
         self.assertEqual((executor["model"], executor["provider"], executor["effort"]),
-                         ("muse-ember-1.1", "opencode-go", "max"))
-        self.assertEqual((reviewer["cli"], reviewer["model"], reviewer["effort"]), ("kimi", "k3.2-flash", "max"))
+                         ("synthetic-exec-model", "synthetic-provider", "high"))
+        self.assertEqual((reviewer["cli"], reviewer["model"], reviewer["effort"]), ("kimi", "synthetic-review-kimi", "max"))
         self.assertEqual(example["max_parallel_executors"], 2)
         self.assertEqual(example["executor_check_policy"], "executor_must_test")
         self.assertEqual(example["verdict_format"], 2)

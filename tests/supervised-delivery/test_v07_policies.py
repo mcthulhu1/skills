@@ -69,6 +69,8 @@ class PolicyFreezeTest(unittest.TestCase):
 
     def test_new_run_freezes_default_policies_and_legacy_saved_state_backfills(self):
         confirmation = None
+        self.fixture.add_fake_architect()
+        self.fixture.contract["task_size"] = "M"
         self.fixture.write_contract()
         confirmation = delivery.sha256_file(str(self.fixture.contract_path))
         with unittest.mock.patch.dict(os.environ, self.fixture.environment()):
@@ -77,7 +79,11 @@ class PolicyFreezeTest(unittest.TestCase):
         state = self.fixture.saved()
         self.assertEqual(state["policies"], {
             "verdict_format": 2, "review_policy": "final_only",
-            "executor_check_policy": "executor_must_test", "controller_review_policy": "aggregate"})
+            "executor_check_policy": "executor_must_test", "controller_review_policy": "aggregate",
+            "external_guard_v2": True, "active_wall_clock": True,
+            "matrix_binding": True, "matrix_gate": True, "phase0_flow": "single_discovery",
+            "spec_gap_stop": True, "delta_lock": True,
+            "review_convergence": True, "correction_cap": True, "reviewers_by_size": True})
         self.assertEqual(state["spec_sources"], [])
 
         state_path = self.fixture.state / "state.json"
@@ -93,7 +99,11 @@ class PolicyFreezeTest(unittest.TestCase):
         reloaded = self.fixture.saved()["policies"]
         self.assertEqual(reloaded, {
             "verdict_format": 1, "review_policy": "every_stage",
-            "executor_check_policy": "launcher_only", "controller_review_policy": "llm_evaluate"})
+            "executor_check_policy": "launcher_only", "controller_review_policy": "llm_evaluate",
+            "external_guard_v2": False, "active_wall_clock": False,
+            "matrix_binding": False, "matrix_gate": False, "phase0_flow": "single_discovery",
+            "spec_gap_stop": False, "delta_lock": False,
+            "review_convergence": False, "correction_cap": False, "reviewers_by_size": False})
         self.assertEqual(executor_role["executor_check_policy"], "launcher_only")
         self.assertNotIn("contract_matrix", executor_role)
         self.assertNotIn("spec_sources", executor_role)
@@ -127,6 +137,7 @@ class SpecAndMatrixPropagationTest(unittest.TestCase):
             delivery.role_action("reviewer", "fresh", self.fixture.contract["reviewers"][0]),
             delivery.role_action("reviewer", "packet", reviewer2),
         ]
+        self.fixture.add_fake_architect()
         decision = plan_with_matrix()
         result = self.fixture.run(FAKE_PLAN_DECISION_JSON=json.dumps(decision, ensure_ascii=False),
                                   FAKE_START_CORRECT="1")
@@ -224,6 +235,7 @@ class SpecAndMatrixPropagationTest(unittest.TestCase):
         self.assertEqual(self.fixture.calls("controller"), [])
 
     def test_final_only_default_runs_one_final_checkpoint_with_single_review(self):
+        self.fixture.add_fake_architect()
         result = self.fixture.run(FAKE_PLAN_DECISION_JSON=json.dumps(plan_with_matrix(rows=None)),
                                   FAKE_START_CORRECT="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

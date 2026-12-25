@@ -66,7 +66,12 @@ class DirectWorkspaceCase(unittest.TestCase):
             rows.append({"repo": rel, "disposition": "not_required",
                          "reason": f"{rel} not needed for this contract",
                          "evidence": [{"repo": "svc-a", "path": "src/base.txt", "line": 1, "symbol": "base line 1"}]})
-        doc = {"summary": "multi repo impact", "repos": rows}
+        matrix = [{"id": f"M-{i + 1}", "repos": [r["repo"]], "blocks": ["B1"], "spec_ref": f"spec-{r['repo']}",
+                   "field_case": f"case {r['repo']}", "input_units_null": "null/unit",
+                   "formula_guard": "guard", "expected": f"expected {r['repo']}",
+                   "test_spec": f"test {r['repo']}"}
+                  for i, r in enumerate(rows) if r["disposition"] == "change"]
+        doc = {"summary": "multi repo impact", "repos": rows, "contract_matrix": matrix}
         return doc
 
     def run_phase1_and_approve(self, doc, scope_mutator=None, required_coverage=None):
@@ -172,7 +177,7 @@ class DirectWorkspaceCase(unittest.TestCase):
             ]},
             "svc-b": {"turns": [{"write": {"src/b.txt": "B\n"}}]},
         }
-        run = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script))
+        run = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script), FAKE_EXECUTOR_COUNTER_FILE="src/churn.txt")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((f.repo_a / "predirty-outside.txt").read_text(), "untouched pre-dirty\n")
         self.assertEqual((f.repo_a / "predirty.txt").read_text(), "owner dirty bytes\n")
@@ -260,7 +265,7 @@ class DirectWorkspaceCase(unittest.TestCase):
             sys.executable, "-c",
             f"import pathlib,sys; p=pathlib.Path('src/b.txt'); fl=pathlib.Path({flag_file!r}); "
             "ok = p.is_file() and p.read_text()=='B\\n' and fl.exists(); "
-            "fl.touch() if not fl.exists() else None; sys.exit(0 if ok else 1)",
+            "fl.touch() if p.is_file() and not fl.exists() else None; sys.exit(0 if ok else 1)",
         ]
         f.contract["workspace_config"]["required_coverage_repos"] = ["svc-a", "svc-b", "svc-c"]
         f.write_contract()
@@ -277,7 +282,8 @@ class DirectWorkspaceCase(unittest.TestCase):
             "svc-b": {"turns": [{"write": {"src/b.txt": "B\n"}}]},
             "svc-c": {"turns": [{"write": {"src/c.txt": "C\n"}}]},
         }
-        run = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script), FAKE_LANE_SLEEP="0.35")
+        run = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script), FAKE_LANE_SLEEP="0.35",
+                    FAKE_EXECUTOR_COUNTER_FILE="src/churn.txt")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
         calls_a = [c for c in f.calls("executor") if pathlib.Path(c["cwd"]).name == "svc-a"]

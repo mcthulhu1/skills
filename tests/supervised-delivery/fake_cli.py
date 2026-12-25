@@ -32,7 +32,7 @@ try:
     LOCAL_COUNT_FILE.write_text(str(LOCAL_COUNT))
     with (LOG_DIR / (ROLE + ".jsonl")).open("a") as stream:
         stream.write(json.dumps({"count": COUNT, "local_count": LOCAL_COUNT, "cwd": CWD_STR,
-                                 "pid": os.getpid(), "argv": ARGS}) + "\n")
+                                 "pid": os.getpid(), "time": time.time(), "argv": ARGS}) + "\n")
 finally:
     fcntl.flock(_lock_stream.fileno(), fcntl.LOCK_UN)
     _lock_stream.close()
@@ -91,6 +91,12 @@ def state_directory(text):
 
 def controller_decision(text):
     if "CURRENT PHASE: plan" in text:
+        if os.environ.get("FAKE_PLAN_DECISION_SEQUENCE_JSON"):
+            seq = json.loads(os.environ["FAKE_PLAN_DECISION_SEQUENCE_JSON"])
+            seq_path = LOG_DIR / "plan-seq.count"
+            used = int(seq_path.read_text()) if seq_path.exists() else 0
+            seq_path.write_text(str(used + 1))
+            return json.loads(json.dumps(seq[min(used, len(seq) - 1)]))
         if os.environ.get("FAKE_PLAN_DECISION_JSON"):
             return json.loads(os.environ["FAKE_PLAN_DECISION_JSON"])
         if os.environ.get("FAKE_PARALLEL_STAGES_JSON"):
@@ -278,6 +284,41 @@ def make_reviewer_verdict(text):
         verdict["findings"] = [{"id": "bad1", "severity": "P1", "spec_ref": "M1", "file": "result.txt:1",
                                "scenario": "input", "expected": "done", "actual": "wrong",
                                "minimal_fix": "fix"}]
+    lock_base = {"severity": "P1", "spec_ref": "M1", "file": "result.txt:1",
+                 "scenario": "scenario", "expected": "expected", "actual": "actual",
+                 "minimal_fix": "minimal fix"}
+    if action == "lock_new_p1":
+        verdict["verdict"] = "reject"
+        verdict["summary"] = "new P1 outside delta findings"
+        verdict["findings"] = [dict(lock_base, id="new-late-1")]
+    if action == "lock_bad_prior":
+        verdict["verdict"] = "reject"
+        verdict["summary"] = "prior open with unknown id"
+        verdict["findings"] = [dict(lock_base, id="not-an-open-id", kind="prior_open")]
+    if action == "lock_bad_caused_by":
+        verdict["verdict"] = "reject"
+        verdict["summary"] = "regression with out-of-delta caused_by"
+        verdict["findings"] = [dict(lock_base, id="reg-1", kind="fix_regression",
+                                    caused_by="not-in-delta.txt:1")]
+    if isinstance(action, dict) and v2:
+        verdict.update(json.loads(json.dumps(action)))
+    if v2 and verdict["verdict"] == "reject" and verdict["findings"] \
+            and isinstance(verdict["findings"][0], dict) and not verdict["findings"][0].get("kind") \
+            and os.environ.get("FAKE_REVIEWER_EXACT") != "1" \
+            and not (isinstance(action, str) and action.startswith("lock_")):
+        marker = '"open_findings"'
+        if marker in text:
+            tail = text.split(marker, 1)[1]
+            lb = tail.find("[")
+            if lb >= 0:
+                try:
+                    open_items, _ = json.JSONDecoder().raw_decode(tail[lb:])
+                except ValueError:
+                    open_items = []
+                if isinstance(open_items, list) and open_items and isinstance(open_items[0], dict) \
+                        and open_items[0].get("id"):
+                    verdict["findings"][0]["kind"] = "prior_open"
+                    verdict["findings"][0]["id"] = open_items[0]["id"]
     if os.environ.get("FAKE_REVIEWER_NUMERIC") == "1":
         verdict["summary"] = "value=123456"
     if os.environ.get("FAKE_REVIEWER_FILE_OVERRIDE") and verdict["findings"]:
@@ -285,6 +326,8 @@ def make_reviewer_verdict(text):
             verdict["findings"][0]["file"] = os.environ["FAKE_REVIEWER_FILE_OVERRIDE"]
     if os.environ.get("FAKE_REVIEWER_PRODUCT_WRITE"):
         pathlib.Path(os.environ["FAKE_REVIEWER_PRODUCT_WRITE"]).write_text("reviewer unauthorized write\n")
+    if os.environ.get("FAKE_REVIEWER_PRODUCT_WRITE_ONCE") and COUNT == 1:
+        pathlib.Path(os.environ["FAKE_REVIEWER_PRODUCT_WRITE_ONCE"]).write_text("reviewer unauthorized write once\n")
     if action == "extra_key":
         verdict["extra"] = True
     if action == "invalid_ref":
@@ -330,7 +373,23 @@ def write_lane_target(text):
     return True
 
 
+def write_extra_counter_file():
+    path = os.environ.get("FAKE_EXECUTOR_COUNTER_FILE")
+    if path:
+        pathlib.Path(path).write_text(f"turn-{COUNT}\n")
+
+
 def write_executor_target_default(text):
+    files_raw = os.environ.get("FAKE_EXECUTOR_FILES_JSON")
+    if files_raw:
+        for rel, contents in json.loads(files_raw).items():
+            seq = contents if isinstance(contents, list) else [contents]
+            content = seq[min(LOCAL_COUNT - 1, len(seq) - 1)]
+            target = pathlib.Path(rel)
+            if str(target.parent) not in (".", ""):
+                target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        return
     script_raw = os.environ.get("FAKE_WS_SCRIPT_JSON")
     if script_raw:
         script = json.loads(script_raw)
@@ -460,24 +519,199 @@ def write_codex_rollout_fake(session, model="gpt-6.3-astra", effort="medium", pr
     rollout.joinpath("rollout-2026-12-11T00-00-00-" + session + ".jsonl").write_text(identity)
 
 
+def _line_after(text, marker):
+    if marker not in text:
+        return None
+    rest = text.split(marker, 1)[1]
+    for line in rest.splitlines():
+        if line.strip():
+            return line.strip()
+    return None
+
+
 def run_fake_discovery(text):
+    lane_id = _line_after(text, "ANALYST LANE ID:")
+    share_line = _line_after(text, "ANALYST LANE SHARE:")
+    is_lane = bool(lane_id and share_line)
+    share = json.loads(share_line) if is_lane else []
+    lane_used = 0
+    if is_lane:
+        counter = LOG_DIR / f"lane-{lane_id}-seq.count"
+        lane_used = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(lane_used + 1))
+    sleep_env = os.environ.get("FAKE_DISCOVERY_SLEEP_JSON")
+    if sleep_env and is_lane:
+        seconds = float(json.loads(sleep_env).get(lane_id, 0))
+        if seconds > 0:
+            time.sleep(seconds)
+    elif os.environ.get("FAKE_DISCOVERY_SLEEP_SECONDS"):
+        time.sleep(float(os.environ["FAKE_DISCOVERY_SLEEP_SECONDS"]))
+    if is_lane and os.environ.get("FAKE_DISCOVERY_FAIL_LANES_ONCE") and lane_used == 0:
+        fail_lanes = {x.strip() for x in os.environ["FAKE_DISCOVERY_FAIL_LANES_ONCE"].split(",") if x.strip()}
+        if lane_id in fail_lanes:
+            sys.stderr.write(f"fake forced failure for {lane_id}\n")
+            sys.exit(7)
+
     raw_seq = os.environ.get("FAKE_DISCOVERY_SEQUENCE_JSON")
     payload = None
-    if raw_seq:
+    by_lane = os.environ.get("FAKE_DISCOVERY_BY_LANE_JSON")
+    if is_lane and by_lane:
+        lane_map = json.loads(by_lane)
+        if lane_id in lane_map:
+            entry = lane_map[lane_id]
+            chosen = entry[min(lane_used, len(entry) - 1)] if isinstance(entry, list) else entry
+            payload = chosen if isinstance(chosen, str) else json.dumps(chosen, ensure_ascii=False)
+    if payload is None and raw_seq:
         seq = json.loads(raw_seq)
-        chosen = seq[min(COUNT - 1, len(seq) - 1)]
-        payload = chosen if isinstance(chosen, str) else json.dumps(chosen)
-    elif os.environ.get("FAKE_DISCOVERY_JSON"):
+        idx = lane_used if is_lane else (COUNT - 1)
+        chosen = seq[min(idx, len(seq) - 1)]
+        payload = chosen if isinstance(chosen, str) else json.dumps(chosen, ensure_ascii=False)
+    elif payload is None and os.environ.get("FAKE_DISCOVERY_JSON"):
         payload = os.environ["FAKE_DISCOVERY_JSON"]
-    else:
-        payload = json.dumps({"summary": "fake discovery default", "repos": [], "spec_gaps": []})
+    elif payload is None:
+        if is_lane:
+            inv_line = _line_after(text, "INVENTORY REPOS JSON:")
+            inv_repos = json.loads(inv_line) if inv_line else []
+            checks_line = _line_after(text, "DECLARED CHECKS JSON:")
+            declared = json.loads(checks_line) if checks_line else []
+            share_set_here = json.loads(share_line) if share_line else []
+            drows = []
+            for rel in share_set_here:
+                if rel not in inv_repos and inv_repos:
+                    continue
+                row_checks = [c["id"] for c in declared if isinstance(c, dict) and c.get("repo") == rel and c.get("id")]
+                if not row_checks and declared:
+                    row_checks = [declared[0]["id"]]
+                drows.append({"repo": rel, "disposition": "change", "reason": f"{rel} change from spec",
+                              "evidence": [{"path": "src/base.txt", "line": 1, "symbol": "base line 1"}],
+                              "allowed_writes": ["src/**"], "expected_branch": "feature/DEMO-1",
+                              "base_branch": "main", "checks": row_checks, "depends_on": []})
+            payload = json.dumps({"summary": f"default lane discovery {lane_id}", "repos": drows, "spec_gaps": []})
+        else:
+            payload = json.dumps({"summary": "fake discovery default", "repos": [], "spec_gaps": []})
     if os.environ.get("FAKE_DISCOVERY_WRITE_PATH"):
         target = pathlib.Path(os.environ["FAKE_DISCOVERY_WRITE_PATH"])
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("discovery wrote file\n")
+
+    try:
+        parsed = json.loads(payload)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict) and is_lane:
+        inv_line = _line_after(text, "INVENTORY REPOS JSON:")
+        inv_repos = json.loads(inv_line) if inv_line else []
+
+        def match_share(val):
+            if not isinstance(val, str):
+                return None
+            for s in share:
+                if val == s or val.endswith("/" + s):
+                    return s
+            return None
+
+        filtered_rows = []
+        for row in parsed.get("repos") or []:
+            if not isinstance(row, dict):
+                continue
+            s = match_share(row.get("repo"))
+            if s is not None:
+                nr = dict(row, repo=s)
+                filtered_rows.append(nr)
+            elif row.get("repo") not in inv_repos and not any(
+                    isinstance(val, str) and (val == row.get("repo") or val.endswith("/" + str(row.get("repo"))))
+                    for val in inv_repos):
+                filtered_rows.append(row)
+        parsed["repos"] = filtered_rows
+        blocks_line = _line_after(text, "SPEC BLOCKS JSON:")
+        blocks = json.loads(blocks_line) if blocks_line else []
+        block_ids = [b["id"] for b in blocks if isinstance(b, dict) and b.get("id")]
+        first_block = block_ids[0] if block_ids else None
+        rows_in_share = [r["repo"] for r in filtered_rows if r.get("disposition") == "change"]
+
+        raw_matrix = parsed.get("contract_matrix")
+        if raw_matrix is None:
+            matrix = []
+            for i, rel in enumerate(rows_in_share):
+                row = {"id": f"M-{rel}", "repos": [rel], "spec_ref": f"spec-{rel}",
+                       "field_case": f"case {rel}", "input_units_null": "null/unit",
+                       "formula_guard": "guard", "expected": f"expected {rel}",
+                       "test_spec": f"test {rel}"}
+                if first_block:
+                    row["blocks"] = [first_block]
+                else:
+                    row["owner_decision"] = "task specification"
+                matrix.append(row)
+            parsed["contract_matrix"] = matrix
+        else:
+            kept_matrix = []
+            for mrow in raw_matrix:
+                if not isinstance(mrow, dict):
+                    kept_matrix.append(mrow)
+                    continue
+                m_repos = mrow.get("repos")
+                if not m_repos:
+                    kept_matrix.append(mrow)
+                    continue
+                intersect = [s for s in share if any(match_share(r) == s for r in m_repos)]
+                if intersect:
+                    kept_matrix.append(dict(mrow, repos=intersect))
+                else:
+                    has_unknown = any(
+                        not any((r == ir or (isinstance(r, str) and r.endswith("/" + ir))) for ir in inv_repos)
+                        for r in m_repos if isinstance(r, str)) if m_repos else False
+                    if has_unknown:
+                        kept_matrix.append(mrow)
+            parsed["contract_matrix"] = kept_matrix
+
+        m_ids = [r["id"] for r in parsed["contract_matrix"] if isinstance(r, dict) and r.get("id")]
+        gap_list = parsed.get("spec_gaps") or []
+        if "spec_block_dispositions" not in parsed:
+            disps = []
+            for bid in block_ids:
+                if m_ids:
+                    disps.append({"block_id": bid, "disposition": "matrix", "row_ids": [m_ids[0]]})
+                elif gap_list:
+                    gid = gap_list[0].get("id") if isinstance(gap_list[0], dict) else None
+                    disps.append({"block_id": bid, "disposition": "question", "gap_id": gid or f"{lane_id}-g1"})
+                else:
+                    disps.append({"block_id": bid, "disposition": "not_applicable",
+                                  "reason": "block outside this lane's share"})
+            parsed["spec_block_dispositions"] = disps
+        if "examples" not in parsed:
+            if m_ids and first_block:
+                n_ex = 3
+                parsed["examples"] = [
+                    {"inputs": {"example_index": i + 1, "rule": m_ids[i % len(m_ids)]},
+                     "expected": f"expected concrete result {i + 1}",
+                     "reasoning": "Apply the spec rule step by step to the given inputs",
+                     "spec_block": first_block, "matrix_row": m_ids[i % len(m_ids)]}
+                    for i in range(n_ex)
+                ]
+            else:
+                parsed["examples"] = []
+        if "cross_lane_notes" not in parsed:
+            extra_notes = os.environ.get("FAKE_CROSS_LANE_NOTES_JSON")
+            parsed["cross_lane_notes"] = json.loads(extra_notes) if extra_notes else []
+        payload = json.dumps(parsed, ensure_ascii=False)
+    elif isinstance(parsed, dict) and "contract_matrix" not in parsed:
+        matrix = []
+        for row in parsed.get("repos") or []:
+            if isinstance(row, dict) and row.get("disposition") == "change" and isinstance(row.get("repo"), str):
+                rel = row["repo"]
+                matrix.append({"id": f"M-{rel}", "repos": [rel], "spec_ref": f"spec-{rel}",
+                               "field_case": f"case {rel}", "input_units_null": "null/unit",
+                               "formula_guard": "guard", "expected": f"expected {rel}",
+                               "test_spec": f"test {rel}"})
+        if matrix:
+            parsed["contract_matrix"] = matrix
+            payload = json.dumps(parsed)
     if ADAPTER == "kimi":
         sid = os.environ.get("FAKE_DISCOVERY_SESSION", "01KFAKEDISCOVERYSESSION000001")
-        wire_model = os.environ.get("FAKE_KIMI_DISCOVERY_MODEL", arg_after("--model", "k3.2-flash"))
+        if is_lane:
+            sid = "01K" + hashlib.sha256(f"disc-session-{lane_id}".encode()).hexdigest()[:23].upper()
+            sid = os.environ.get(f"FAKE_DISCOVERY_SESSION_{lane_id}", sid)
+        wire_model = os.environ.get("FAKE_KIMI_DISCOVERY_MODEL", arg_after("--model", "synthetic-disc-model"))
         provider = os.environ.get("FAKE_KIMI_DISCOVERY_PROVIDER", "moonshot")
         effort = os.environ.get("FAKE_KIMI_DISCOVERY_EFFORT", "high")
         alias = arg_after("--model", wire_model)
@@ -487,7 +721,10 @@ def run_fake_discovery(text):
         return 0
     if ADAPTER == "pi":
         return run_fake_pi(payload, sid_arg=arg_after("--session-id"))
-    thread = str(uuid.UUID(int=0xD1500000 + COUNT))
+    if is_lane:
+        thread = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{lane_id}-{lane_used + 1}-thread"))
+    else:
+        thread = str(uuid.UUID(int=0xD1500000 + COUNT))
     print(json.dumps({"type": "thread.started", "thread_id": thread}), flush=True)
     print(json.dumps({"type": "turn.completed", "usage": codex_usage()}), flush=True)
     output = ARGS[ARGS.index("--output-last-message") + 1]
@@ -537,12 +774,122 @@ def codex_usage():
     return {"input_tokens": 1, "output_tokens": 1, "cost_usd": "0.01"}
 
 
-if ROLE == "controller" and ADAPTER == "pi":
+def run_fake_architect(text):
+    seq_raw = os.environ.get("FAKE_ARCHITECT_SEQUENCE_JSON")
+    payload = None
+    if seq_raw:
+        seq = json.loads(seq_raw)
+        counter = LOG_DIR / "architect-seq.count"
+        used = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(used + 1))
+        payload = seq[min(used, len(seq) - 1)]
+    elif "ARCHITECT PHASE0 TURN: independent" in text:
+        payload = {"expected_change_repos": [], "consumers": [], "dependency_order": [], "key_rules": []}
+    elif "ARCHITECT PHASE0 TURN: review" in text:
+        diffs = []
+        marker = "REPO DIFFERENCES TO RESOLVE:"
+        if marker in text:
+            for line in text.split(marker, 1)[1].splitlines():
+                if line.strip().startswith("["):
+                    diffs = json.loads(line.strip())
+                    break
+        payload = {
+            "decision": "approve", "findings": [], "notes": [],
+            "repo_resolutions": [{"repo": r, "kind": "evidence", "evidence": "spec block requires this repo"} for r in diffs],
+        }
+    else:
+        payload = {"decision": "approve", "findings": [], "notes": ["fake architect approve"]}
+    body = payload if isinstance(payload, str) else json.dumps(payload)
+    if ADAPTER == "kimi":
+        sid = arg_after("-S") or os.environ.get("FAKE_KIMI_ARCHITECT_SESSION", "01KFAKEARCHITECTSESSION001")
+        model_arg = arg_after("--model", "synthetic-arch-model")
+        wire_model = os.environ.get("FAKE_KIMI_ARCHITECT_MODEL", model_arg)
+        provider = os.environ.get("FAKE_KIMI_ARCHITECT_PROVIDER", "moonshot")
+        effort = os.environ.get("FAKE_KIMI_ARCHITECT_EFFORT", "high")
+        alias = os.environ.get("FAKE_KIMI_ARCHITECT_ALIAS", model_arg)
+        write_kimi_session(sid, wire_model, provider, effort, alias)
+        print(json.dumps({"role": "assistant", "content": body}))
+        print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
+        return 0
+    if ADAPTER == "pi":
+        return run_fake_pi(body, sid_arg=arg_after("--session-id"))
+    thread = str(uuid.UUID(int=0xA2C40000 + COUNT))
+    print(json.dumps({"type": "thread.started", "thread_id": thread}), flush=True)
+    print(json.dumps({"type": "turn.completed", "usage": codex_usage()}), flush=True)
+    output = ARGS[ARGS.index("--output-last-message") + 1]
+    pathlib.Path(output).write_text(body)
+    write_codex_rollout_fake(thread)
+    return 0
+
+
+def run_fake_chief(text):
+    seq_raw = os.environ.get("FAKE_CHIEF_SEQUENCE_JSON")
+    counter = LOG_DIR / "chief-seq.count"
+    used = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(used + 1))
+    payload = None
+    if seq_raw:
+        seq = json.loads(seq_raw)
+        payload = seq[min(used, len(seq) - 1)]
+    if payload is None:
+        if "PHASE0 OWNER RETURN" in text:
+            payload = {"decision": "no_change",
+                       "reasons": "Owner comments and answers reviewed; map and matrix already cover them."}
+        else:
+            digest = None
+            for line in text.splitlines():
+                if line.startswith("PHASE0 DIGEST: "):
+                    digest = line.split(":", 1)[1].strip()
+                    break
+            payload = {"decision": "accept", "digest": digest,
+                       "reasons": "Phase 0 map and matrix cover the task and definition of done.", "risks": []}
+    if isinstance(payload, dict):
+        payload = dict(payload)
+        if payload.get("digest") == "$DIGEST":
+            for line in text.splitlines():
+                if line.startswith("PHASE0 DIGEST: "):
+                    payload["digest"] = line.split(":", 1)[1].strip()
+                    break
+    body = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    if ADAPTER == "kimi":
+        sid = arg_after("-S") or os.environ.get("FAKE_KIMI_CHIEF_SESSION", CONTROLLER_ID)
+        model_arg = arg_after("--model", "synthetic-chief-model")
+        wire_model = os.environ.get("FAKE_KIMI_CHIEF_MODEL", model_arg)
+        provider = os.environ.get("FAKE_KIMI_CHIEF_PROVIDER", "moonshot")
+        effort = os.environ.get("FAKE_KIMI_CHIEF_EFFORT", "high")
+        alias = os.environ.get("FAKE_KIMI_CHIEF_ALIAS", model_arg)
+        write_kimi_session(sid, wire_model, provider, effort, alias)
+        print(json.dumps({"role": "assistant", "content": body}))
+        print(json.dumps({"type": "session.resume_hint", "session_id": sid}))
+        return 0
+    if ADAPTER == "pi":
+        return run_fake_pi(body, sid_arg=arg_after("--session-id"))
+    thread = str(uuid.uuid5(uuid.NAMESPACE_URL, f"chief-{COUNT}"))
+    print(json.dumps({"type": "thread.started", "thread_id": thread}), flush=True)
+    print(json.dumps({"type": "turn.completed", "usage": codex_usage()}), flush=True)
+    output = ARGS[ARGS.index("--output-last-message") + 1]
+    pathlib.Path(output).write_text(body)
+    write_codex_rollout_fake(thread)
+    return 0
+
+
+if ROLE == "architect":
+    if ADAPTER == "pi":
+        sys.exit(run_fake_architect(pi_prompt_text()))
+    elif ADAPTER == "kimi":
+        sys.exit(run_fake_architect(prompt()))
+    else:
+        sys.exit(run_fake_architect(sys.stdin.read()))
+elif ROLE == "controller" and ADAPTER == "pi":
     text = pi_prompt_text()
+    if "PHASE0 CHIEF TURN" in text:
+        sys.exit(run_fake_chief(text))
     decision = controller_decision(text)
     sys.exit(run_fake_pi(json.dumps(decision)))
 elif ROLE == "controller":
     text = prompt()
+    if "PHASE0 CHIEF TURN" in text:
+        sys.exit(run_fake_chief(text))
     if os.environ.get("FAKE_CONTROLLER_CONFIG_ERROR") == "1":
         print(json.dumps({"role": "meta", "type": "system.version", "version": "fixture"}))
         print('error: failed to run prompt: Model "k3.1-pro" must define a positive max_context_size in config.toml.',
@@ -593,6 +940,7 @@ elif ROLE == "executor" and ADAPTER == "pi":
     sid_arg = arg_after("--session-id") or str(uuid.uuid4())
     lane_sleep(sid_arg)
     write_executor_target_default(text)
+    write_extra_counter_file()
     if os.environ.get("FAKE_GIT_WRITE_PATH"):
         target = pathlib.Path(os.environ["FAKE_GIT_WRITE_PATH"])
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -615,6 +963,7 @@ elif ROLE == "executor" and ADAPTER == "kimi":
         sid = "01KFAKEEXECUTORSESSION0002"
     lane_sleep(sid)
     write_executor_target_default(text)
+    write_extra_counter_file()
     if os.environ.get("FAKE_GIT_WRITE_PATH"):
         target = pathlib.Path(os.environ["FAKE_GIT_WRITE_PATH"])
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -641,7 +990,7 @@ elif ROLE == "executor":
         assert ARGS[0] == "--model", ARGS
     prompt_text = sys.stdin.read()
     assert prompt_text
-    if os.environ.get("FAKE_WS_SCRIPT_JSON"):
+    if os.environ.get("FAKE_WS_SCRIPT_JSON") or os.environ.get("FAKE_EXECUTOR_FILES_JSON"):
         write_executor_target_default(prompt_text)
     elif os.environ.get("FAKE_EMPTY_DIR") == "1":
         pathlib.Path("generated").mkdir(mode=int(os.environ.get("FAKE_EMPTY_DIR_MODE", "700"), 8), exist_ok=True)
@@ -670,6 +1019,7 @@ elif ROLE == "executor":
             subprocess.run(["git", "tag", "fixture-tag"], check=True)
         if os.environ.get("FAKE_EXECUTOR_MODE") == "delete-head":
             pathlib.Path(".git", "HEAD").unlink()
+    write_extra_counter_file()
     session = session_override
     if os.environ.get("FAKE_EXECUTOR_MODE") == "malformed-session":
         session = "../bad"
@@ -764,8 +1114,9 @@ elif ROLE == "reviewer":
     if rollout_mode != "missing":
         rollout = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "11"
         rollout.mkdir(parents=True, exist_ok=True)
-        model = "wrong-model" if rollout_mode == "wrong-model" else "gpt-6.3-astra"
-        effort = "low" if rollout_mode == "wrong-effort" else "medium"
+        effort_cfg = next((a.split("=", 1)[1].strip('"') for a in ARGS if a.startswith("model_reasoning_effort=")), "medium")
+        model = "wrong-model" if rollout_mode == "wrong-model" else arg_after("--model", "gpt-6.3-astra")
+        effort = "low" if rollout_mode == "wrong-effort" else effort_cfg
         provider = "wrong-provider" if rollout_mode == "wrong-provider" else "openai"
         saved_id = "00000000-0000-4000-8000-000000000000" if rollout_mode == "wrong-id" else thread
         metadata = {"id": saved_id, "cwd": str(pathlib.Path.cwd()), "source": "exec", "originator": "codex_exec",

@@ -224,7 +224,7 @@ class WorkspaceCopyIgnoredE2ETest(GitRepoCase):
         source = pathlib.Path(delivery.__file__).read_text(encoding="utf-8")
         self.assertNotIn("/Users/", source)
         self.assertNotIn("node_modules", source)
-        self.assertEqual(delivery.VERSION, "0.10.2")
+        self.assertEqual(delivery.VERSION, "0.11.0")
 
 
 if __name__ == "__main__":

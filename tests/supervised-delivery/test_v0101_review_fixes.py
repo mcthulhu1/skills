@@ -513,7 +513,8 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
         script = {"svc-a": {"turns": [{"write": {"src/a.txt": "A\n"}}]}}
         seq = {"rev-one": ["reject", "pass"], "rev-two": ["pass", "pass"]}
         run = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script), FAKE_REVIEWER_SEQUENCE_JSON=json.dumps(seq),
-                    FAKE_REVIEWER_FILE_OVERRIDE="svc-a/src/a.txt:1")
+                    FAKE_REVIEWER_FILE_OVERRIDE="svc-a/src/a.txt:1",
+                    FAKE_EXECUTOR_COUNTER_FILE="src/churn.txt")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(len(f.calls("executor")), 2)
         evidences = [json.loads(p.read_text()) for p in f.state.rglob("evidence-*.json")]
@@ -533,7 +534,8 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
         helper2.make_branch(f2.repo_a, "feature/DEMO-1")
         seq2 = {"rev-one": ["reject", "reject"], "rev-two": ["pass", "reject"]}
         run2 = f2.run(FAKE_WS_SCRIPT_JSON=json.dumps(script), FAKE_REVIEWER_SEQUENCE_JSON=json.dumps(seq2),
-                      FAKE_REVIEWER_FILE_OVERRIDE="svc-a/src/a.txt:1")
+                      FAKE_REVIEWER_FILE_OVERRIDE="svc-a/src/a.txt:1",
+                      FAKE_EXECUTOR_COUNTER_FILE="src/churn.txt")
         self.assertEqual(run2.returncode, 5, run2.stdout + run2.stderr)
         saved2 = f2.saved()
         self.assertEqual(saved2["status"], "blocked_budget")
@@ -557,7 +559,7 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
                                 capture_output=True, text=True, env=f.env(), timeout=30)
         self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
         roles = json.loads(doctor.stdout)["roles"]
-        self.assertFalse(any(r["kind"] == "controller" for r in roles))
+        self.assertTrue(any(r["kind"] == "controller" for r in roles))
         self.assertTrue(any(r["kind"] == "executor" for r in roles))
 
     def test_phase_evaluate_blocks_deterministic_violations_missing_artifacts_and_tamper(self):
@@ -588,6 +590,7 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
         instance.state_dir = str(tmp)
         instance.workspace_root = str(tmp)
         instance.snapshot_for = lambda *a, **k: tree_snap
+        instance._repo_snapshot = lambda *a, **k: tree_snap
         instance.repo_tree_hashes_map = lambda: {}
         instance.verify_evidence_logs = lambda ev: None
         instance.save = lambda *a, **k: None
@@ -670,7 +673,7 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
             self.assertFalse(rp2.called, "completed lane with persisted process.json must recover without re-running")
         self.assertTrue(state["active_attempt"]["lanes_finished"] or state["phase"] == "checks")
 
-    def test_reviewer_turn_read_only_strict_all_flags_non_scope_status_change(self):
+    def test_reviewer_turn_external_non_scope_change_recorded_without_failing(self):
         f = self.f
         doc = self.discovery_doc([{"repo": "svc-a", "checks": ["check-a"]}], extra_not_required=["svc-b"])
         self.run_phase1_and_approve(doc)
@@ -681,10 +684,11 @@ class Phase3AndMiscFixesTest(unittest.TestCase):
             before_files = instance.snapshot_for()
             instance.begin_read_only("reviewer rev-one", before_files)
             saved_before = json.loads((f.state / "read-only-before.json").read_text())
-            self.assertTrue(saved_before["strict_all"], "reviewer turns must be strict on all inventoried repos")
+            self.assertFalse(saved_before["strict_all"], "v0.11 reviewer turns protect scope, external changes recorded")
             (f.repo_b / "src/reviewer-cross-repo.txt").write_text("reviewer cross write\n")
-            with self.assertRaises(delivery.DeliveryError):
-                instance.guard_unchanged(saved_before, "reviewer rev-one")
+            instance.guard_unchanged(saved_before, "reviewer rev-one")
+            instance.end_read_only()
+            self.assertIn("svc-b", f.saved()["external_status_deltas"])
 
     def test_nested_scope_repo_baseline_diff_uses_longest_repo_prefix(self):
         repo = make_git_repo(self.f.workspace, "plain-group/nested-repo")
@@ -914,7 +918,7 @@ class Round2ReviewFixesTest(unittest.TestCase):
         ignored = [x for x in w.state["ignored_scope_requests"] if "both null" in str(x)]
         self.assertEqual(len(ignored), 1)
 
-    def test_reviewer_guard_catches_root_and_non_scope_untracked_content_edits(self):
+    def test_reviewer_guard_allows_root_and_non_scope_external_edits_records_deltas(self):
         f = self.f
         doc = self.discovery_doc([{"repo": "svc-a", "checks": ["check-a"]}], extra_not_required=["svc-b"])
         self.run_phase1_and_approve(doc)
@@ -927,8 +931,8 @@ class Round2ReviewFixesTest(unittest.TestCase):
             root_agents = f.workspace / "AGENTS.md"
             original_text = root_agents.read_text()
             root_agents.write_text("tampered root rule\n")
-            with self.assertRaises(delivery.DeliveryError):
-                instance.guard_unchanged(before, "reviewer rev-one")
+            instance.guard_unchanged(before, "reviewer rev-one")
+            self.assertIn("AGENTS.md", instance.state["external_status_deltas"])
             root_agents.write_text(original_text)
             instance.end_read_only()
 
@@ -940,11 +944,10 @@ class Round2ReviewFixesTest(unittest.TestCase):
             untracked.write_text("second changed content\n")
             self.assertEqual(delivery.repo_status_porcelain(str(f.repo_b)), status_before,
                              "untracked content edit must keep identical porcelain status")
-            with self.assertRaises(delivery.DeliveryError):
-                instance.guard_unchanged(before2, "reviewer rev-one")
+            instance.guard_unchanged(before2, "reviewer rev-one")
             instance.end_read_only()
 
-    def test_reviewer_e2e_write_to_root_agents_fails_turn(self):
+    def test_reviewer_e2e_write_to_root_agents_recorded_external(self):
         f = self.f
         doc = self.discovery_doc([{"repo": "svc-a", "checks": ["check-a"]}], extra_not_required=["svc-b"])
         self.run_phase1_and_approve(doc)
@@ -952,8 +955,8 @@ class Round2ReviewFixesTest(unittest.TestCase):
         script = {"svc-a": {"turns": [{"write": {"src/a.txt": "A\n"}}]}}
         run = f.run(FAKE_WS_SCRIPT_JSON=json.dumps(script),
                     FAKE_REVIEWER_PRODUCT_WRITE=str(f.workspace / "AGENTS.md"))
-        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("read-only", run.stderr + run.stdout)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("AGENTS.md", f.saved()["external_status_deltas"])
 
     def test_recovered_lanes_keep_expansions_and_real_log_hashes(self):
         f = self.f
@@ -1038,7 +1041,7 @@ class Round2ReviewFixesTest(unittest.TestCase):
             {"repo": "svc-a", "checks": ["check-a"]},
             {"repo": "svc-b", "checks": ["check-b"], "depends_on": ["svc-a"]},
         ])
-        f.contract["budgets"]["max_attempts_per_checkpoint"] = 2
+        f.contract["budgets"]["max_attempts_per_checkpoint"] = 3
         f.write_contract()
         self.run_phase1_and_approve(doc)
         self.make_branch(f.repo_a, "feature/DEMO-1")
@@ -1068,6 +1071,8 @@ class Round2ReviewFixesTest(unittest.TestCase):
         reviewed = [e for e in evidences if e.get("reviews") and e.get("attempt") == 2]
         self.assertTrue(reviewed, "re-review must be attempt 2 despite failed sub-wave checks")
         self.assertTrue(any(e.get("repair_review") for e in reviewed), "repair_review derived from attempt 1 evidence")
+        self.assertEqual(saved["checkpoints"][-1]["correction_rounds"], 2,
+                         "correction_rounds counts both review reject and red sub-wave")
 
 
 if __name__ == "__main__":

@@ -54,8 +54,10 @@ class AttemptBudgetTest(unittest.TestCase):
 
     def test_aggregate_reject_default_cap_stop_and_legacy_amend_to_five_resumes(self):
         fixture = self.make_fixture()
+        fixture.contract["allowed_writes"].append("extra.txt")
         seq = json.dumps(["reject", "reject", "reject", "pass"])
-        result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_SEQUENCE_JSON=seq)
+        result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_SEQUENCE_JSON=seq,
+                             FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         state = fixture.saved()
         self.assertEqual(state["status"], "blocked_budget")
@@ -86,7 +88,8 @@ class AttemptBudgetTest(unittest.TestCase):
 
         executor_calls = len(fixture.calls("executor"))
         check_count = amended_state["check_invocations"]
-        resumed = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_SEQUENCE_JSON=seq)
+        resumed = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_SEQUENCE_JSON=seq,
+                              FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         final_state = fixture.saved()
         self.assertEqual(final_state["status"], "completed")

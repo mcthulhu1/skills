@@ -152,9 +152,18 @@ class ReviewerStatsE2ETest(unittest.TestCase):
         second["home"] = str(fixture.directory / "reviewer-codex-home-2")
         fixture.contract["reviewers"].append(second)
         refresh_actions(fixture)
+        fixture.add_fake_architect()
         fixture.contract["task_size"] = "L"
+        fixture.contract["allowed_writes"].append("extra.txt")
+        plan = {"action": "execute", "checkpoint": "m1", "instruction": "Write result.txt done.",
+                "final": True, "checks": ["content"], "artifacts": ["result.txt"],
+                "matrix_rows": ["M1"],
+                "contract_matrix": [{"id": "M1", "spec_ref": "S1", "field_case": "f",
+                                     "input_units_null": "u", "formula_guard": "g",
+                                     "expected": "done", "test_spec": "t"}]}
         result = fixture.run(FAKE_REVIEWER_SEQUENCE_JSON=json.dumps(
-            {"fresh": ["reject", "pass"], "second": ["reject", "pass"]}))
+            {"fresh": ["reject", "pass"], "second": ["reject", "pass"]}),
+            FAKE_EXECUTOR_COUNTER_FILE="extra.txt", FAKE_PLAN_DECISION_JSON=json.dumps(plan))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         summary = json.loads((fixture.state / "session-summary.json").read_text())

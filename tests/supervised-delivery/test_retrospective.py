@@ -80,7 +80,8 @@ class RetrospectiveUnitTest(unittest.TestCase):
         self.assertEqual(summary["tokens"]["total"], 0)
         self.assertEqual(summary["tokens"]["unknown_actual_intents"], 1)
         self.assertEqual(summary["quality"]["attempt_rejection_rate"], 0.5)
-        self.assertEqual(summary["quality"]["first_pass_accept_rate"], 0.0)
+        self.assertIsNone(summary["quality"]["first_pass_accept_rate"])
+        self.assertIsNone(summary["quality"]["first_review_pass"])
         self.assertNotIn("rework_ratio", summary["quality"])
         self.assertEqual(summary["quality"]["corrections"][0]["correction"], "Fix units in preflight")
         self.assertEqual(summary["task"], "T")
@@ -252,7 +253,7 @@ class RetrospectiveE2ETest(unittest.TestCase):
         self.assertEqual(added[0]["id"], expected_id)
         self.assertIn("context.lessons", (PLUGIN / "templates" / "controller.md").read_text())
         skill = (PLUGIN / "SKILL.md").read_text()
-        self.assertIn("kimi-tokens", skill)
+        self.assertIn("references/recovery.md", skill)
         self.assertIn("Post-approval session summary", skill)
 
     def test_all_role_templates_pin_english_interrole_text(self):

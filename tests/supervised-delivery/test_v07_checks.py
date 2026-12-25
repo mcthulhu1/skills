@@ -23,7 +23,8 @@ class DeterministicRejectionTest(unittest.TestCase):
 
     def test_red_check_short_circuits_review_and_evaluate_controller(self):
         self.fixture.contract["definition_of_done"]["checks"][0]["command"] = always_exit_check(1)
-        result = self.fixture.run(FAKE_START_CORRECT="1")
+        self.fixture.contract["allowed_writes"].append("extra.txt")
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         state = self.fixture.saved()

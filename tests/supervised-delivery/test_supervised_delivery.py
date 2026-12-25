@@ -49,6 +49,7 @@ class Fixture:
         self.contract = {
             "schema_version": 2,
             "repository": str(self.repository),
+            "task_size": "S",
             "task": "Write result.txt containing exactly done.",
             "definition_of_done": {
                 "checks": [{
@@ -84,6 +85,17 @@ class Fixture:
             delivery.role_action("reviewer", "fresh", self.contract["reviewers"][0]),
         ]
 
+    def add_fake_architect(self):
+        self.contract["architect"] = {
+            "command": [sys.executable, str(FAKE), "architect"], "cli": "kimi",
+            "model": "synthetic-arch-model", "provider": "moonshot", "effort": "high",
+            "home": str(self.directory / "arch-home"), "estimated_tokens": 10, "external_call": True,
+        }
+        self.contract.setdefault("budgets", {})["architect_turns"] = 10
+        self.contract["authorized_external_actions"].append(
+            delivery.role_action("architect", "", self.contract["architect"]))
+        self.write_contract()
+
     def write_contract(self):
         self.contract_path.write_text(json.dumps(self.contract))
 
@@ -100,6 +112,8 @@ class Fixture:
     def require_fake_agents(self):
         roles = [("controller", self.contract["controller"]), ("executor", self.contract["executor"])]
         roles += [("reviewer", reviewer) for reviewer in self.contract["reviewers"]]
+        if self.contract.get("architect"):
+            roles.append(("architect", self.contract["architect"]))
         for role, spec in roles:
             if role == "controller" and spec["command"] == [str(self.missing_cli)]:
                 try:
@@ -119,9 +133,36 @@ class Fixture:
             arguments += ["--confirm-contract-sha256", hashlib.sha256(self.contract_path.read_bytes()).hexdigest()]
         return arguments
 
-    def run(self, state_dir=None, **extra):
+    def run_raw(self, state_dir=None, **extra):
         return subprocess.run(self.launcher_argv(state_dir), capture_output=True, text=True,
                               env=self.environment(**extra), timeout=180)
+
+    def run(self, state_dir=None, **extra):
+        result = self.run_raw(state_dir=state_dir, **extra)
+        for _ in range(4):
+            if result.returncode != 5 or extra.get("FAKE_NO_AUTO_MATRIX_APPROVAL") == "1":
+                break
+            selected = pathlib.Path(state_dir if state_dir is not None else self.state)
+            state_file = selected / "state.json"
+            if not state_file.exists():
+                break
+            saved = json.loads(state_file.read_text())
+            action = saved.get("pending_owner_action") or {}
+            if not isinstance(action, dict) or action.get("kind") != "matrix_approval":
+                break
+            scope_file = self.directory / "auto-matrix-approve.json"
+            scope_file.write_text(json.dumps({"contract_matrix": saved.get("contract_matrix") or []}))
+            argv = [sys.executable, str(LAUNCHER), "approve-scope", "--state-dir", str(selected),
+                    "--scope-file", str(scope_file), "--json"]
+            env = self.environment(**extra)
+            dry = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=60)
+            if dry.returncode != 0:
+                break
+            scope_sha = json.loads(dry.stdout)["scope_sha256"]
+            subprocess.run(argv + ["--confirm-scope-sha256", scope_sha],
+                           capture_output=True, text=True, env=env, timeout=60)
+            result = self.run_raw(state_dir=state_dir, **extra)
+        return result
 
     def start(self, **extra):
         return subprocess.Popen(self.launcher_argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -330,7 +371,9 @@ class FixtureTest(unittest.TestCase):
         self.assertIn("CHECKPOINTS_REJECTED=1", status)
 
     def test_nonzero_reviewer_is_rejected_and_freshly_retried(self):
-        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_FAIL_ONCE="1")
+        self.fixture.contract["allowed_writes"].append("extra.txt")
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_FAIL_ONCE="1",
+                                  FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.decisions(), ["rejected", "accepted"])
         self.assertEqual(len(self.fixture.calls("reviewer")), 2)
@@ -591,7 +634,9 @@ class FixtureTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 fixture = Fixture()
                 try:
-                    result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE=mode)
+                    fixture.contract["allowed_writes"].append("extra.txt")
+                    result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE=mode,
+                                         FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
                     self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
                     state = fixture.saved()
                     if mode == "reject-zero":

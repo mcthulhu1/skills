@@ -87,8 +87,10 @@ class RepairReviewUnionTest(unittest.TestCase):
             delivery.role_action("reviewer", "r1", r1),
             delivery.role_action("reviewer", "r2", r2),
         ]
+        fixture.contract["allowed_writes"].append("extra.txt")
+        fixture.write_contract()
         seq = json.dumps({"r1": ["reject", "pass"], "r2": ["pass", "pass"]})
-        result = fixture.run(FAKE_PLAN_DECISION_JSON=json.dumps({
+        result = fixture.run(FAKE_EXECUTOR_COUNTER_FILE="extra.txt", FAKE_PLAN_DECISION_JSON=json.dumps({
             "action": "execute", "checkpoint": "final-delivery", "instruction": "Write done.",
             "final": True, "checks": ["content"], "artifacts": ["result.txt"]}),
             FAKE_START_CORRECT="1", FAKE_REVIEWER_SEQUENCE_JSON=seq)
@@ -155,8 +157,11 @@ class AggregateEvaluateTest(unittest.TestCase):
 
     def test_aggregate_batched_reject_three_findings_zero_controller_turns(self):
         fixture = self.make_fixture()
+        fixture.contract["allowed_writes"].append("extra.txt")
+        fixture.write_contract()
         seq = json.dumps(["reject3", "pass"])
-        result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_SEQUENCE_JSON=seq)
+        result = fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_SEQUENCE_JSON=seq,
+                             FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         state = fixture.saved()
         self.assertEqual(state["controller_turns"], 1)
@@ -198,7 +203,10 @@ class AggregateEvaluateTest(unittest.TestCase):
         fixture2 = self.make_fixture()
         fixture2.contract["controller_review_policy"] = "llm_evaluate"
         fixture2.contract["budgets"]["max_attempts_per_checkpoint"] = 2
-        result2 = fixture2.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE="reject-zero")
+        fixture2.contract["allowed_writes"].append("extra.txt")
+        fixture2.write_contract()
+        result2 = fixture2.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_MODE="reject-zero",
+                               FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertEqual(result2.returncode, 5, result2.stdout + result2.stderr)
         state2 = fixture2.saved()
         self.assertEqual(state2["status"], "blocked_budget")

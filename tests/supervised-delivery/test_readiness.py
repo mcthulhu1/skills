@@ -443,7 +443,9 @@ class ReadinessFixtureTest(unittest.TestCase):
     def test_repair_review_basis_delta_refs_and_metrics(self):
         self.fixture.contract["controller_review_policy"] = "llm_evaluate"
         self.fixture.contract["declared_evidence_gaps"] = ["external literature not fetched"]
-        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_REJECT_ONCE_CLEAN="1")
+        self.fixture.contract["allowed_writes"].append("extra.txt")
+        result = self.fixture.run(FAKE_START_CORRECT="1", FAKE_REVIEWER_REJECT_ONCE_CLEAN="1",
+                                  FAKE_EXECUTOR_COUNTER_FILE="extra.txt")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         state = self.fixture.saved()
         evidence = json.loads(self.fixture.state.joinpath(state["current_evidence"]).read_text())
@@ -451,7 +453,8 @@ class ReadinessFixtureTest(unittest.TestCase):
         self.assertFalse(repair["full_review_required"])
         self.assertEqual(repair["source_evidence"], "checkpoints/0001/attempt-01/evidence-03.json")
         self.assertTrue(repair["previous_verdict"]["findings"])
-        self.assertEqual(repair["delta"]["result.txt"]["status"], "full")
+        self.assertNotIn("result.txt", repair["delta"], "unchanged result.txt is excluded from delta")
+        self.assertIn("extra.txt", repair["delta"])
         self.assertEqual(evidence["artifact_refs"][0]["path"], "result.txt")
         self.assertEqual(evidence["artifact_refs"][0]["bytes"], 5)
         self.assertIn("external literature not fetched", evidence["evidence_gaps"])
@@ -632,7 +635,9 @@ class ReadinessFixtureTest(unittest.TestCase):
                     expected = "budget exhausted: executor_turns"
                 elif role == "reviewer":
                     fixture.contract["reviewers"][0]["max_calls"] = 1
-                    extra = {"FAKE_START_CORRECT": "1", "FAKE_REVIEWER_MODE": "reject-zero"}
+                    fixture.contract["allowed_writes"].append("extra.txt")
+                    extra = {"FAKE_START_CORRECT": "1", "FAKE_REVIEWER_MODE": "reject-zero",
+                             "FAKE_EXECUTOR_COUNTER_FILE": "extra.txt"}
                     expected = "reviewer budget exhausted: fresh"
                 else:
                     fixture.contract["budgets"]["check_invocations"] = 1
