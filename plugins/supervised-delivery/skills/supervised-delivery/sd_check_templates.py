@@ -8,7 +8,12 @@ import re
 
 FORBIDDEN_ARGV_TOKENS = {"publish", "deploy", "push", "install", "installDist", "release", "upload", "uploadArchives"}
 FORBIDDEN_LOWER = {t.lower() for t in FORBIDDEN_ARGV_TOKENS}
+FORBIDDEN_SEGMENT_PREFIXES = ("publish", "upload", "deploy")
+SHELL_EXECUTABLES = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish",
+                     "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+SHELL_INLINE_FLAGS = {"-c", "-lc", "-ic", "-command", "--command", "-encodedcommand", "/c", "/k"}
 MODULE_PARAM_RE = re.compile(r"^:?[A-Za-z0-9_][A-Za-z0-9_:-]{0,80}$")
+GRADLE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
 TEMPLATE_ALLOWED_KEYS = {"argv", "module_argv", "cwd", "env", "timeout_seconds", "max_calls", "build_files",
@@ -47,21 +52,28 @@ def builtin_check_templates():
         "python_pytest": {
             "argv": ["python3", "-m", "pytest"],
             "cwd": ".", "timeout_seconds": 600, "max_calls": 60, "external_call": False,
-            "build_files": ["pytest.ini"],
         },
         "python": {
             "argv": ["python3", "-m", "unittest", "discover"],
             "cwd": ".", "timeout_seconds": 600, "max_calls": 60, "external_call": False,
-            "build_files": ["pyproject.toml", "setup.py", "setup.cfg"],
         },
     }
 
 
 def forbidden_argv(argv):
-    for token in argv:
-        t = str(token).strip().lower()
-        if t in FORBIDDEN_LOWER or any(t.startswith(p + ":") or t.startswith(p + "_") for p in FORBIDDEN_LOWER):
+    tokens = [str(a) for a in argv]
+    for i, raw in enumerate(tokens):
+        base = os.path.basename(raw.strip()).lower()
+        if base in SHELL_EXECUTABLES and any(
+                a.strip().lower() in SHELL_INLINE_FLAGS for a in tokens[i + 1:]):
             return True
+    for token in tokens:
+        for seg in re.split(r"[\s:]+", token.strip().lower()):
+            if not seg:
+                continue
+            if seg in FORBIDDEN_LOWER or seg.startswith(FORBIDDEN_SEGMENT_PREFIXES) \
+                    or any(seg.startswith(p + "_") for p in FORBIDDEN_LOWER):
+                return True
     return False
 
 
@@ -120,7 +132,74 @@ def _npm_has_test_script(repo_abs):
         return False
 
 
+PYTEST_REF_RE = re.compile(r"(?<![A-Za-z0-9_])pytest(?![A-Za-z0-9_])", re.I)
+REQUIREMENT_PYTEST_RE = re.compile(r"(?mi)^\s*pytest(?:[<>=!~\[\s#]|$)")
+
+
+def _read_text_file(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _python_has_pytest(repo_abs):
+    if _is_file(repo_abs, "pytest.ini"):
+        return True
+    for rel in ("pyproject.toml", "setup.cfg"):
+        if _is_file(repo_abs, rel) and PYTEST_REF_RE.search(_read_text_file(os.path.join(repo_abs, rel))):
+            return True
+    if _is_file(repo_abs, "tox.ini") and re.search(r"(?m)^\s*\[pytest\]\s*$",
+                                                  _read_text_file(os.path.join(repo_abs, "tox.ini"))):
+        return True
+    try:
+        names = sorted(os.listdir(repo_abs))
+    except OSError:
+        return False
+    for fn in names:
+        if fn.startswith("requirements") and fn.endswith(".txt") and _is_file(repo_abs, fn):
+            if REQUIREMENT_PYTEST_RE.search(_read_text_file(os.path.join(repo_abs, fn))):
+                return True
+    return False
+
+
+def _is_test_py_name(fn):
+    return fn.endswith(".py") and (fn.startswith("test") or fn.endswith("_test.py"))
+
+
+def _dir_has_test_py(path):
+    try:
+        return any(_is_test_py_name(fn) and os.path.isfile(os.path.join(path, fn))
+                   and not os.path.islink(os.path.join(path, fn)) for fn in os.listdir(path))
+    except OSError:
+        return False
+
+
+def _python_has_test_files(repo_abs):
+    if _dir_has_test_py(repo_abs):
+        return True
+    for sub in ("tests", "test"):
+        sub_abs = os.path.join(repo_abs, sub)
+        if os.path.isdir(sub_abs) and not os.path.islink(sub_abs):
+            if _dir_has_test_py(sub_abs):
+                return True
+            try:
+                entries = sorted(os.listdir(sub_abs))
+            except OSError:
+                entries = []
+            for fn in entries:
+                subdir = os.path.join(sub_abs, fn)
+                if os.path.isdir(subdir) and not os.path.islink(subdir) and _dir_has_test_py(subdir):
+                    return True
+    return False
+
+
 def template_matches_repo(name, spec, repo_abs):
+    if name == "python_pytest":
+        return _python_has_pytest(repo_abs)
+    if name == "python":
+        return _python_has_test_files(repo_abs)
     build_files = spec.get("build_files")
     if build_files:
         if name == "npm":
@@ -132,36 +211,90 @@ def template_matches_repo(name, spec, repo_abs):
         return any(_is_file(repo_abs, b) for b in ("mvnw", "pom.xml"))
     if name == "npm":
         return _npm_has_test_script(repo_abs)
-    if name == "python_pytest":
-        if _is_file(repo_abs, "pytest.ini"):
-            return True
-        pyproject = os.path.join(repo_abs, "pyproject.toml")
-        try:
-            with open(pyproject, encoding="utf-8") as fh:
-                return "pytest" in fh.read().lower()
-        except OSError:
-            return False
     return False
 
 
-def _gradle_modules(repo_abs):
-    modules = set()
+def _norm_gradle_path(raw):
+    cleaned = raw.strip().replace("/", ":").strip(":")
+    segs = [s for s in cleaned.split(":") if s]
+    if not segs or any(not GRADLE_SEGMENT_RE.match(s) for s in segs):
+        return None
+    return ":" + ":".join(segs)
+
+
+SETTINGS_EVENT_RE = re.compile(
+    r"\binclude\s*(?:\(([^)]*)\)|([^\n;]+))"
+    r"|\bproject\s*\(\s*['\"]([^'\"]+)['\"]\s*\)\s*(?:\.\s*name\s*=|\{\s*name\s*=)\s*([^;\n}]+)")
+
+
+def _gradle_module_names(repo_abs):
+    nodes = [{"name": "", "parent": None}]
+    index = {}
+    certain = True
+
+    def path_of(nid):
+        parts = []
+        cur = nid
+        while cur and cur != 0:
+            parts.append(nodes[cur]["name"])
+            cur = nodes[cur]["parent"]
+        return ":" + ":".join(reversed(parts))
+
+    def ensure_child(parent_id, seg):
+        nonlocal certain
+        nid = index.get((parent_id, seg))
+        if nid is not None:
+            return nid
+        new_id = len(nodes)
+        nodes.append({"name": seg, "parent": parent_id})
+        index[(parent_id, seg)] = new_id
+        return new_id
+
+    texts = []
     for sname in ("settings.gradle", "settings.gradle.kts"):
-        path = os.path.join(repo_abs, sname)
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        for m in re.finditer(r"\binclude\b([^\n]*)", text):
-            for q in re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)):
-                cleaned = q.strip(":").replace(":", "/")
-                if cleaned:
-                    modules.add(cleaned)
-                    modules.add(cleaned.replace("/", ":"))
-    return modules
+        if _is_file(repo_abs, sname):
+            texts.append(_read_text_file(os.path.join(repo_abs, sname)))
+    for text in texts:
+        for m in SETTINGS_EVENT_RE.finditer(text):
+            if m.group(1) is not None or m.group(2) is not None:
+                args = m.group(1) if m.group(1) is not None else m.group(2)
+                quoted = re.findall(r"['\"]([^'\"]+)['\"]", args)
+                rest = re.sub(r"['\"][^'\"]*['\"]", "", args)
+                if not quoted or rest.strip(" \t\r\n,"):
+                    certain = False
+                    continue
+                for q in quoted:
+                    norm = _norm_gradle_path(q)
+                    if norm is None:
+                        certain = False
+                        continue
+                    parent = 0
+                    for seg in norm.strip(":").split(":"):
+                        parent = ensure_child(parent, seg)
+            else:
+                target = _norm_gradle_path(m.group(3))
+                qm = re.fullmatch(r"['\"]([^'\"]+)['\"]", m.group(4).strip())
+                if target is None or qm is None or not GRADLE_SEGMENT_RE.match(qm.group(1)):
+                    certain = False
+                    continue
+                new_name = qm.group(1)
+                matches = [nid for nid in range(1, len(nodes)) if path_of(nid) == target]
+                if len(matches) != 1:
+                    certain = False
+                    continue
+                nid = matches[0]
+                parent = nodes[nid]["parent"]
+                old_name = nodes[nid]["name"]
+                existing = index.get((parent, new_name))
+                if existing is not None and existing != nid:
+                    certain = False
+                    continue
+                index.pop((parent, old_name), None)
+                nodes[nid]["name"] = new_name
+                index[(parent, new_name)] = nid
+
+    names = {path_of(nid).lstrip(":") for nid in range(1, len(nodes))}
+    return names, certain
 
 
 def valid_module_param(repo_abs, template_name, raw_params):
@@ -174,12 +307,14 @@ def valid_module_param(repo_abs, template_name, raw_params):
     module = raw_module.strip().strip(":")
     if not module or module.startswith(".") or ".." in module:
         return None, False
-    if template_name == "gradle" or template_name == "maven":
-        for name in ("settings.gradle", "settings.gradle.kts"):
-            if _is_file(repo_abs, name) and template_name == "gradle":
-                known = _gradle_modules(repo_abs)
-                if known and module not in known and module.replace("/", ":") not in known:
-                    return None, False
+    if template_name == "gradle":
+        if not (_is_file(repo_abs, "settings.gradle") or _is_file(repo_abs, "settings.gradle.kts")):
+            return None, False
+        known, certain = _gradle_module_names(repo_abs)
+        canonical = module.replace("/", ":")
+        if not certain or canonical not in known:
+            return None, False
+        return canonical, True
     return module, True
 
 

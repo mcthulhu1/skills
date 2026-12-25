@@ -58,8 +58,6 @@ Parallel wave (1..max_parallel_executors stages; `writes` REQUIRED for 2 stages,
 - `reject` correction: bounded and exact (which file/behavior/finding to fix, which check proves it); address the root cause of all current findings in ONE correction batch — do not feed reviewer items piecemeal across rounds. Do not instruct scope creep beyond task/`allowed_writes`.
 - `needs_authorization`: use only when the executor stopped because the stage requires an action outside existing exact authorization. This ends the run without another executor call; never disguise that request as a correction.
 
-Test policy in plans and corrections (few, precise tests — we are not test generators): every matrix row stays covered, but related rows share one parameterized test (confirmed examples are cases in it). `test_spec` names the smallest proving test and, where possible, the existing test class to extend; rows with the same proof name the same test. Extend an existing test first through the real entry point; no tests of getters, constructors, trivial mapping, framework, mocks or implementation details, no repeated numbers that are not boundaries, no large copied fixtures. Executor removes/merges non-unique tests before finishing. Coverage % and test count are not goals.
-
 Evaluate decisions:
 {"action":"reject","correction":"precise corrective instruction for the same resumable executor"}
 {"action":"fail","reason":"terminal failure with the failed checkpoint and unmet required_changes"}

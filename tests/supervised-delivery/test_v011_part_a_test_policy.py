@@ -32,8 +32,7 @@ class TestLinePolicyUnitTests(unittest.TestCase):
         self.assertEqual(delivery._added_text_lines(big, big), 0)
 
         tpl_root = PLUGIN / "templates"
-        paths = [tpl_root / n for n in ("executor.md", "reviewer.md", "reviewer-one-shot.md", "controller.md")] \
-            + [tpl_root / "v2" / n for n in ("executor.md", "reviewer.md", "reviewer-one-shot.md", "controller.md")] \
+        paths = [tpl_root / "v2" / n for n in ("executor.md", "reviewer.md", "reviewer-one-shot.md", "controller.md")] \
             + [tpl_root / "workspace" / n for n in ("executor.md", "discovery.md")]
         for p in paths:
             text = p.read_text(encoding="utf-8")

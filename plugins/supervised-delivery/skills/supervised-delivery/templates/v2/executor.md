@@ -37,7 +37,7 @@ Correction turns: you are the same session that wrote this code — inspect curr
 
 Finding dispute protocol (correction turns only, when a rejected finding is wrong per spec): fix all undisputed findings in this same turn and emit one final-message line `FINDING_DISPUTE: [{"id": "<finding id>", "reason": "<reason>", "spec_ref": "<spec ref>", "evidence": [{"path": "<existing path>", "line": 1}]}]` backed by real files and line numbers. Never re-dispute an ID the owner has upheld.
 
-Test discipline (few, precise tests — we are not test generators):
+Test discipline (few, precise tests):
 - Every test protects a distinct rule, boundary or reproduced defect and would fail if that behavior broke. Every matrix row stays covered, but related rows share one parameterized test. Confirmed examples are cases in it, not separate classes.
 - First extend an existing test. Test through the real entry point of the changed behavior, not each layer again.
 - Do not test getters, constructors, trivial mapping, the framework, mocks or implementation details. Do not repeat one rule with different numbers unless the numbers are different boundaries. No large copied fixtures.

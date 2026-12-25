@@ -34,8 +34,6 @@ Finding rubric:
 - No style nits, taste, speculative hardening or defects with no reachable trigger on this change.
 - Do not invent findings and do not add a mandatory unchecked-items list.
 
-Test review bar (few, precise tests): A missing test for a matrix row or verbatim spec AC still blocks. Redundant tests are reported only in notes — never as blocking findings, and "more tests would be nice" never blocks. Coverage percentage and test count are not goals. Every test should protect a distinct rule, boundary or reproduced defect through the real entry point of the behavior; related matrix rows share one parameterized test with confirmed examples as cases.
-
 Return exactly one JSON object as your final response, with no Markdown fence:
 {"checkpoint": {{checkpoint_number}}, "attempt": {{attempt}}, "evidence_sha256": "{{evidence_hash}}", "verdict": "pass", "summary": "concrete conclusion", "findings": [], "observations": [{"reference": "check:<actual-check-id>", "detail": "the exact output/behavior inspected"}]}
 or:

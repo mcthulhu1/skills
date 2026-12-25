@@ -82,7 +82,7 @@ Workspace exit 0 leaves code in owner branches uncommitted. Present in CURRENT m
 Never push, deploy, publish, install or mutate Git refs on owner's behalf. External effects need exact `authorized_external_actions`. Pi has NO OS sandbox — wrap launcher in an owner-approved OS sandbox for hostile work. Never print secrets. Never bypass publication hooks or edit them.
 Product files/tests/comments/commit titles must not contain run `run_id`, state dir path, `supervised-delivery` name, tracking IDs `rev:a1:id` or lane row IDs `lane-0-...`. Domain IDs like `M1`/`B1` are not process traces. Public remotes (`github.com`, `gitlab.com`, `bitbucket.org`) need scope row `allow_public_repo: true`. Python 3.9–3.14 stdlib only.
 
-Test rules (few, precise tests — we are not test generators), enforced in executor/reviewer/discovery/controller prompts and `SKILL.md`:
+Test rules (few, precise tests), enforced in v2/workspace executor/reviewer/discovery/controller prompts:
 - Every test protects a distinct rule, boundary or reproduced defect and would fail if broken. Every matrix row stays covered, but related rows share one parameterized test; confirmed examples are cases in it, not separate classes.
 - Extend an existing test first via the real entry point, not each layer again. Do not test getters, constructors, trivial mapping, framework, mocks or implementation details; no repeated non-boundary numbers; no large copied fixtures.
 - `test_spec` names the smallest proving test and, where possible, the existing test class to extend; same proof -> same test. Executor removes/merges non-unique tests before finishing. Coverage percentage and test count are not goals.

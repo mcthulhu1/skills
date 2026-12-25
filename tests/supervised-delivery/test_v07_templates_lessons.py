@@ -71,11 +71,18 @@ class V2TemplateTest(unittest.TestCase):
         self.addCleanup(fake_mode.stop)
 
     def test_root_v1_templates_byte_identical_and_v2_placeholder_sets(self):
-        for name in ("controller-resume.md", "controller-acceptance.md"):
-            rel = f"plugins/supervised-delivery/skills/supervised-delivery/templates/{name}"
-            head_bytes = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(ROOT), check=True,
-                                        capture_output=True).stdout
-            self.assertEqual((TEMPLATES / name).read_bytes(), head_bytes, name)
+        expected_v1_sha256 = {
+            "controller-acceptance.md": "3050255127cada2756589686d684c5410228f94235f9e154ebbfc020b90f73c8",
+            "controller-resume.md": "33338f759820b30c75d5d0054181eb805b15bc1e5783ddb1eece8d290f730e82",
+            "controller.md": "cc547b25343b58e95ef5ca53c0c6a7859ad442ae2167493e4c42f0bf91b14437",
+            "executor.md": "4400ca60f92f3e24c89ef2701c848304f70e54c0156bcfd6a845db00bd2d8ac0",
+            "reviewer-one-shot.md": "8acd0cf6cb6d588939aaccc07d90c7962c422d9cf417d198bd836a45c3493f97",
+            "reviewer.md": "889e49abf9fc5102fc4d8fa873f282a7d3568c05b549e4d0912c15f47f102ae0",
+        }
+        self.assertEqual({p.name for p in TEMPLATES.glob("*.md")}, set(expected_v1_sha256))
+        for name, sha in expected_v1_sha256.items():
+            actual = hashlib.sha256((TEMPLATES / name).read_bytes()).hexdigest()
+            self.assertEqual(actual, sha, name)
         for name, expected in EXPECTED_PLACEHOLDERS.items():
             text = (TEMPLATES / "v2" / name).read_text()
             found = set(re.findall(r"\{\{([A-Za-z0-9_]+)\}\}", text))
@@ -86,6 +93,14 @@ class V2TemplateTest(unittest.TestCase):
             dummy["evidence_hash"] = "a" * 64
             rendered = delivery.render(text, dummy)
             self.assertNotIn("{{", rendered, name)
+
+    def test_no_prompt_owner_wording_in_skill_and_templates(self):
+        owner_phrase = "we are not test " + "generators"
+        skill = (PLUGIN / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("few, precise tests", skill)
+        self.assertNotIn(owner_phrase, skill)
+        for md in sorted(TEMPLATES.rglob("*.md")):
+            self.assertNotIn(owner_phrase, md.read_text(encoding="utf-8"), str(md))
 
     def test_v2_reviewer_and_controller_json_examples_pass_real_validators(self):
         fixture = Fixture()

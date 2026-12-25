@@ -24,7 +24,7 @@ class CheckTemplateTests(unittest.TestCase):
                 ("cargo", ["Cargo.toml"], "cargo"),
                 ("npm", ["package.json"], "npm"),
                 ("npm-no-script", ["package.json"], None),
-                ("python", ["pyproject.toml"], "python"),
+                ("python", ["pyproject.toml"], None),
             ]
             templates = sd_check_templates.builtin_check_templates()
             for label, names, expected in cases:
@@ -75,6 +75,103 @@ class CheckTemplateTests(unittest.TestCase):
                 with self.assertRaises(delivery.sd_operator_profile.ProfileError):
                     delivery.sd_operator_profile.validate_operator_profile({
                         "check_templates": {"custom": {"argv": bad_argv}}})
+
+    def test_gradle_renamed_projects_nested_kts_and_uncertain_fallback(self):
+        import tempfile
+        templates = sd_check_templates.builtin_check_templates()
+        gradle = templates["gradle"]
+        with tempfile.TemporaryDirectory(prefix="sd-gradle-rename-") as tmp:
+            root = pathlib.Path(tmp)
+            groovy = root / "groovy"
+            groovy.mkdir()
+            (groovy / "gradlew").write_text("", encoding="utf-8")
+            (groovy / "settings.gradle").write_text(
+                "include 'svc-service'\nproject(':svc-service').name = 'matrix-svc'\n", encoding="utf-8")
+            for good in ("matrix-svc", ":matrix-svc"):
+                c = sd_check_templates.render_template_check(
+                    "svc-b", "gradle", gradle, {"module": good}, str(groovy))
+                self.assertEqual(c["command"], ["./gradlew", ":matrix-svc:test"], good)
+            for old_name in ("svc-service", ":svc-service"):
+                c = sd_check_templates.render_template_check(
+                    "svc-b", "gradle", gradle, {"module": old_name}, str(groovy))
+                self.assertEqual(c["command"], ["./gradlew", "test"], old_name)
+
+            kts = root / "kts"
+            kts.mkdir()
+            (kts / "gradlew").write_text("", encoding="utf-8")
+            (kts / "settings.gradle.kts").write_text(
+                'include(":platform:api")\n'
+                'project(":platform").name = "platform-x"\n'
+                'project(":platform-x:api").name = "api-renamed"\n', encoding="utf-8")
+            for good, task in (("platform-x:api-renamed", ":platform-x:api-renamed:test"),
+                               (":platform-x:api-renamed", ":platform-x:api-renamed:test")):
+                c = sd_check_templates.render_template_check(
+                    "svc-b", "gradle", gradle, {"module": good}, str(kts))
+                self.assertEqual(c["command"], ["./gradlew", task], good)
+            for old_name in ("platform:api", "platform-x:api"):
+                c = sd_check_templates.render_template_check(
+                    "svc-b", "gradle", gradle, {"module": old_name}, str(kts))
+                self.assertEqual(c["command"], ["./gradlew", "test"], old_name)
+
+            uncertain = root / "uncertain"
+            uncertain.mkdir()
+            (uncertain / "gradlew").write_text("", encoding="utf-8")
+            (uncertain / "settings.gradle.kts").write_text(
+                'include("svc-service")\n'
+                'val target = "matrix-svc"\n'
+                'project(":svc-service").name = target\n', encoding="utf-8")
+            c = sd_check_templates.render_template_check(
+                "svc-b", "gradle", gradle, {"module": "matrix-svc"}, str(uncertain))
+            self.assertEqual(c["command"], ["./gradlew", "test"])
+
+    def test_forbidden_task_segments_prefixes_and_shell_inline(self):
+        f = sd_check_templates.forbidden_argv
+        for bad in ([":svc:publish"], ["./gradlew", ":app:publishToMavenLocal"], ["./gradlew", "publishToMavenLocal"],
+                    ["./gradlew", ":a:b:uploadArchives"], ["./gradlew", ":a:b:upload"], ["bash", "-c", "git push"],
+                    ["/bin/sh", "-c", "echo hi"], ["env", "bash", "-lc", "echo hi"]):
+            with self.subTest(argv=bad):
+                self.assertTrue(f(bad), bad)
+                with self.assertRaises(delivery.sd_operator_profile.ProfileError):
+                    delivery.sd_operator_profile.validate_operator_profile({
+                        "check_templates": {"custom": {"argv": bad}}})
+        for good in ([":svc:test"], ["./gradlew", ":app:test", "check"], ["python3", "-m", "pytest"], ["bash", "gradlew"]):
+            self.assertFalse(f(good), good)
+
+    def test_python_pytest_config_or_dep_and_unittest_test_files_only(self):
+        import tempfile
+        templates = sd_check_templates.builtin_check_templates()
+        with tempfile.TemporaryDirectory(prefix="sd-py-tpl-") as tmp:
+            root = pathlib.Path(tmp)
+            p_cfg = root / "cfg"
+            p_cfg.mkdir()
+            (p_cfg / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n", encoding="utf-8")
+            self.assertEqual(sd_check_templates.choose_template_for_repo(str(p_cfg), templates), "python_pytest")
+
+            p_dep = root / "dep"
+            p_dep.mkdir()
+            (p_dep / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\ndependencies = ["pytest>=8"]\n', encoding="utf-8")
+            chosen = sd_check_templates.choose_template_for_repo(str(p_dep), templates)
+            self.assertEqual(chosen, "python_pytest")
+            chk = sd_check_templates.render_template_check("svc-b", chosen, templates[chosen], None, str(p_dep))
+            self.assertEqual(chk["command"], ["python3", "-m", "pytest"])
+
+            p_ut = root / "ut"
+            (p_ut / "tests").mkdir(parents=True)
+            (p_ut / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+            (p_ut / "tests" / "test_calc.py").write_text("import unittest\n", encoding="utf-8")
+            chosen = sd_check_templates.choose_template_for_repo(str(p_ut), templates)
+            self.assertEqual(chosen, "python")
+            chk = sd_check_templates.render_template_check("svc-b", chosen, templates[chosen], None, str(p_ut))
+            self.assertEqual(chk["command"], ["python3", "-m", "unittest", "discover"])
+
+            p_bare = root / "bare"
+            p_bare.mkdir()
+            (p_bare / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+            self.assertIsNone(sd_check_templates.choose_template_for_repo(str(p_bare), templates))
+            (p_bare / "pyproject.toml").unlink()
+            (p_bare / "setup.py").write_text("from setuptools import setup\nsetup()\n", encoding="utf-8")
+            self.assertIsNone(sd_check_templates.choose_template_for_repo(str(p_bare), templates))
 
 
 class GeneratedChecksWorkspaceTests(unittest.TestCase):

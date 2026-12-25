@@ -71,7 +71,7 @@ Verify the target file on disk first, then include ONE line in your final messag
 `SCOPE_EXPANSION_REQUEST: [{"repo": "<out-of-scope repo path relative to workspace root>", "expected_branch": "<branch>", "base_branch": "<base>", "evidence_file": "<path relative to that repo or workspace root>", "line": 1, "symbol": "<optional symbol on that line>", "reason": "<why change is required>"}]`
 Provide `line` (1-based integer) and/or `symbol` for `evidence_file`. The launcher verifies `evidence_file` on disk inside an inventoried non-excluded repository NOT already in scope and pauses for owner approval; it never expands scope on its own.
 
-Test discipline (few, precise tests — we are not test generators):
+Test discipline (few, precise tests):
 - Every test protects a distinct rule, boundary or reproduced defect and would fail if that behavior broke. Every matrix row stays covered, but related rows share one parameterized test. Confirmed examples are cases in it, not separate classes.
 - First extend an existing test. Test through the real entry point of the changed behavior, not each layer again.
 - Do not test getters, constructors, trivial mapping, the framework, mocks or implementation details. Do not repeat one rule with different numbers unless the numbers are different boundaries. No large copied fixtures.

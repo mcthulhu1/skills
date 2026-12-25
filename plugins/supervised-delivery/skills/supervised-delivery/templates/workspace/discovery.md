@@ -48,7 +48,7 @@ CORRECTION / PROTOCOL FEEDBACK:
 
 Document matrix rows (when `deliverable_kind` is `document` or `mixed`) reuse the exact same 7 keys with document meanings: `field_case` is the reader question or required section, `input_units_null` is the source facts and what is unknown, `formula_guard` is limits and exceptions, `expected` is the statement the document must make, and `test_spec` is how to verify it (`id` identifies the row and `spec_ref` cites its source). For `mixed`, include `document_paths` (repo-relative document paths) in change scope rows.
 
-Test discipline for planned coverage (few, precise tests — we are not test generators):
+Test discipline for planned coverage (few, precise tests):
 - Every test protects a distinct rule, boundary or reproduced defect and would fail if that behavior broke. Every matrix row stays covered, but related rows share one parameterized test. Confirmed examples are cases in it, not separate classes.
 - First extend an existing test. Test through the real entry point of the changed behavior, not each layer again.
 - Do not test getters, constructors, trivial mapping, the framework, mocks or implementation details. Do not repeat one rule with different numbers unless the numbers are different boundaries. No large copied fixtures.
