@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import sys
 import time
 
@@ -197,3 +198,10 @@ def _contains_any_token(text, tokens):
         elif re.search(r"(?<![A-Za-z0-9_])" + re.escape(tok) + r"(?![A-Za-z0-9_])", text):
             return tok
     return None
+
+
+
+def launcher_command(argv_tail):
+    parts = [shlex.quote(sys.executable), shlex.quote(LAUNCHER_PATH)]
+    parts.extend(shlex.quote(str(a)) for a in argv_tail)
+    return " ".join(parts)

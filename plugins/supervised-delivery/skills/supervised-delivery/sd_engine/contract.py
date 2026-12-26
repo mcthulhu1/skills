@@ -474,7 +474,7 @@ def _validate_contract_budgets(contract, is_workspace):
         raise _m_errors.ContractError("budgets must be an object")
     budget_defaults = [("controller_turns", 80, 1000), ("executor_turns", 80, 1000),
                        ("reviewer_calls", 40, 1000), ("check_invocations", 400, 100000),
-                       ("wall_seconds", 14400, 86400)]
+                       ("wall_seconds", 14400, 259200)]
     if is_workspace:
         budget_defaults.append(("discovery_turns", 20, 1000))
     for key, default, maximum in budget_defaults:

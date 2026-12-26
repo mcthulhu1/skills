@@ -528,6 +528,32 @@ class WorkspaceReviewMixin:
         scope_entry = next(r for r in self.state["scope"]["repos"] if r["repo"] == next_repo)
         title = scope_entry.get("commit_title") or (
             f"feat: publish {next_repo}" if next_repo.isascii() else "Publish library change")
+        if self.policy("independent_blockers"):
+            for rel in sorted(set(queue)):
+                rentry = next(r for r in self.state["scope"]["repos"] if r["repo"] == rel)
+                rtitle = rentry.get("commit_title") or (
+                    f"feat: publish {rel}" if rel.isascii() else "Publish library change")
+                rec_cmd = _m_runtime.launcher_command(
+                    ["record-publish", "--state-dir", self.state_dir, "--repo", rel,
+                     "--artifact-version", "VERSION", "--apply"])
+                self._upsert_open_blocker({
+                    "key": f"publish_required:{rel}", "kind": "publish_required", "repo": rel,
+                    "files": passes[rel]["files"], "commit_title": rtitle,
+                    "reviewed_evidence_sha256": passes[rel]["evidence_sha256"],
+                    "reviewed_tree_sha256": passes[rel]["repo_tree_sha256"],
+                    "affected_repos": [rel],
+                    "blocked_repos": _m_scope.blocker_dependent_repos(self.state["scope"]["repos"], [rel]),
+                    "command": rec_cmd,
+                    "detail": f"Commit and publish the reviewed {rel} change, then run this command with the real "
+                              "artifact version instead of VERSION (record-publish --dry-run or omitting the confirm "
+                              "digest prints the digest to confirm)."})
+            self.state.update({"active_attempt": None, "pending_correction": None, "correction_repos": None})
+            if self._unblocked_pending_repos():
+                self.state.update({"phase": "plan", "status": "running"})
+                self.save()
+                return None
+            self.state["phase"] = "plan"
+            return self._present_open_blockers_stop()
         self.state.update({"phase": "awaiting_owner", "status": "awaiting_owner",
                            "pending_owner_action": {
                                "kind": "publish_required", "repo": next_repo,
@@ -655,7 +681,9 @@ class WorkspaceReviewMixin:
                             "handover_table": handover_rows, "assumptions": self.state.get("assumptions") or [],
                             "spec_gaps": self.state.get("spec_gaps") or [],
                             "external_status_deltas": self.state.get("external_status_deltas") or {},
-                            "test_line_counts": copy.deepcopy(self.state.get("test_line_counts") or {})})
+                            "test_line_counts": copy.deepcopy(self.state.get("test_line_counts") or {}),
+                            "architect_dispute_decisions": copy.deepcopy(
+                                self.state.get("architect_dispute_decisions") or [])})
         _m_files.atomic_json(os.path.join(self.state_dir, "session-summary.json"), summary_doc)
         self.save()
         self.event("completed", workspace_repos=len(self.state["scope"]["repos"]))

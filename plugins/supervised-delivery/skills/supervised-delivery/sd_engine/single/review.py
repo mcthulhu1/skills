@@ -28,8 +28,11 @@ class SingleReviewMixin:
             intent = self.intent_for(rel_dir)
             return intent is not None and intent.get("status") == "superseded"
 
+        provider_wait_abs = {os.path.join(self.state_dir, i["directory"])
+                             for i in self.state.get("intents", []) if i.get("provider_waiting")}
         for intent in self.state.setdefault("reviewer_intents", []):
             if intent.get("id") == reviewer_id and not self.retry_allowed(intent["directory"]) \
+                    and os.path.join(self.state_dir, intent["directory"]) not in provider_wait_abs \
                     and not superseded(intent["directory"]) \
                     and not os.path.isfile(os.path.join(self.state_dir, intent["directory"], "process.json")):
                 raise _m_errors.DeliveryError(f"reviewer {reviewer_id} exit status is unknown after interruption; "
@@ -41,6 +44,7 @@ class SingleReviewMixin:
         for saved_directory, _, files in os.walk(checkpoints_directory, followlinks=False, onerror=_m_snapshots.raise_walk_error):
             if os.path.basename(os.path.dirname(saved_directory)) == "reviews" \
                     and os.path.basename(saved_directory).startswith(reviewer_id + "-turn-") \
+                    and saved_directory not in provider_wait_abs \
                     and not self.retry_allowed(saved_directory) \
                     and not superseded(saved_directory) \
                     and "started" in files and "process.json" not in files:
@@ -473,17 +477,27 @@ class SingleReviewMixin:
         ctx = {"reviewer": reviewer, "reviewer_id": reviewer_id, "checkpoint": checkpoint, "attempt": attempt,
                "mode": mode, "evidence": evidence, "allowed_refs": allowed_refs, "base_text": base_text,
                "base_hash": base_hash, "retry_feedback": retry_feedback}
-        recovered, repeat_of = self._reviewer_interruption_recovery(reviewer, checkpoint, attempt, ctx)
+        resume_intent = next((i for i in self.state.get("intents", [])
+                              if i.get("kind") == "reviewer" and i.get("name") == reviewer_id
+                              and i.get("status") in ("intended", "started", "reconciliation_required")
+                              and i.get("provider_waiting")
+                              and (i.get("binding") or {}).get("checkpoint") == checkpoint["number"]
+                              and (i.get("binding") or {}).get("attempt") == attempt), None)
+        if resume_intent is not None:
+            recovered, repeat_of = None, None
+        else:
+            recovered, repeat_of = self._reviewer_interruption_recovery(reviewer, checkpoint, attempt, ctx)
         if recovered is not None:
             return recovered
         usage = self.state["reviewer_usage"][reviewer_id]
-        if usage and not force_new:
+        if resume_intent is None and usage and not force_new:
             saved_result = self._review_turn_saved_result(ctx, evidence_path, usage)
             if saved_result is not None:
                 return saved_result
         self.guard_reviewer_interruptions(reviewer_id)
         invocation = usage + 1
-        directory = os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{invocation:02d}")
+        directory = os.path.join(self.state_dir, resume_intent["directory"]) if resume_intent is not None else \
+            os.path.join(os.path.dirname(evidence_path), "reviews", f"{reviewer_id}-turn-{invocation:02d}")
         os.makedirs(directory, mode=0o700, exist_ok=True)
         input_path = os.path.join(directory, "evidence-input.json")
         input_text = base_text
@@ -499,12 +513,17 @@ class SingleReviewMixin:
         reviewer_cli, command, stdin_text, output_path, reviewer_pi_session_dir, reviewer_pi_session_id = \
             self._review_turn_cli_command(ctx, prompt, prompt_path)
         binding = {"checkpoint": checkpoint["number"], "attempt": attempt, "evidence_sha256": evidence_digest}
-        intent = self.admit_call("reviewer", reviewer_id, directory, command, binding,
-                                 protocol_retry=bool(force_new), automatic_repeat_of=repeat_of)
-        self.state.setdefault("reviewer_intents", []).append(
-            {"id": reviewer_id, "intent_id": intent["intent_id"],
-             "directory": _m_files.relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
-        self.save()
+        if resume_intent is not None:
+            intent = resume_intent
+            command = list(intent.get("argv") or command)
+            self.save()
+        else:
+            intent = self.admit_call("reviewer", reviewer_id, directory, command, binding,
+                                     protocol_retry=bool(force_new), automatic_repeat_of=repeat_of)
+            self.state.setdefault("reviewer_intents", []).append(
+                {"id": reviewer_id, "intent_id": intent["intent_id"],
+                 "directory": _m_files.relative_path(directory, self.state_dir), "evidence_sha256": evidence_digest, "argv": command})
+            self.save()
         before = self.snapshot_for(self.repository)
         self.begin_read_only(f"reviewer {reviewer_id}", before)
 
@@ -512,12 +531,16 @@ class SingleReviewMixin:
             intent["status"] = "started"
             self.save()
 
-        result = _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.log"),
-                             os.path.join(directory, "stderr.log"),
-                             min(reviewer.get("timeout_seconds", 600), self.remaining_seconds()), stdin_text=stdin_text,
-                             lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
-                             start_marker=os.path.join(directory, "started"),
-                             home=None if reviewer_cli == "pi" else reviewer["home"])
+        def do_reviewer_run():
+            return _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.log"),
+                                 os.path.join(directory, "stderr.log"),
+                                 min(reviewer.get("timeout_seconds", 600), self.remaining_seconds()), stdin_text=stdin_text,
+                                 lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
+                                 start_marker=os.path.join(directory, "started"),
+                                 home=None if reviewer_cli == "pi" else reviewer["home"])
+
+        result = self._run_model_process(reviewer_cli, reviewer, os.path.join(directory, "stdout.log"),
+                                         os.path.join(directory, "stderr.log"), do_reviewer_run, intent=intent)
         if not os.path.isfile(input_path) or _m_files.sha256_file(input_path) != evidence_digest:
             raise _m_errors.DeliveryError(f"reviewer {reviewer_id} evidence input changed during the call; its verdict is discarded")
         guard_at_end = bool(self.contract.get("workspace_root")) and bool(self.policy("external_guard_v2"))

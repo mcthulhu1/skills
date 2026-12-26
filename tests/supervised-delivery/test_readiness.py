@@ -1514,6 +1514,41 @@ class ReadinessFixtureTest(unittest.TestCase):
 
 
 class ReadinessLogicTest(unittest.TestCase):
+    def test_wall_seconds_72h_active_max_and_owner_summary_stopping_limits(self):
+        fx = Fixture()
+        self.addCleanup(fx.close)
+        c = copy.deepcopy(fx.contract)
+        c["budgets"]["wall_seconds"] = 72 * 3600
+        c["budgets"]["controller_turns"] = 2
+        env = dict(fx.environment(), XDG_CONFIG_HOME=str(fx.directory / "xdg-config"))
+        env.pop("SUPERVISED_DELIVERY_PROFILE", None)
+        with unittest.mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("SUPERVISED_DELIVERY_PROFILE", None)
+            validated = delivery.validate_contract(copy.deepcopy(c))
+            self.assertEqual(validated["budgets"]["wall_seconds"], 72 * 3600)
+            fx.contract = copy.deepcopy(c)
+            fx.write_contract()
+            result = delivery.validate_dry_run(str(fx.contract_path), str(fx.state))
+            c_default = copy.deepcopy(c)
+            c_default["budgets"].pop("wall_seconds")
+            self.assertEqual(delivery.validate_contract(copy.deepcopy(c_default))["budgets"]["wall_seconds"], 14400)
+            c_bad = copy.deepcopy(c)
+            c_bad["budgets"]["wall_seconds"] = 72 * 3600 + 1
+            with self.assertRaises(delivery.ContractError):
+                delivery.validate_contract(c_bad)
+        self.assertTrue(result["valid"])
+        summary = result["owner_summary"]
+        lines = summary.get("lines")
+        self.assertIsInstance(lines, list)
+        self.assertTrue(lines and all(isinstance(ln, str) and ln.strip() for ln in lines))
+        self.assertIsInstance(summary.get("stopping_limits"), list)
+        self.assertEqual(summary["stopping_limits"][0]["key"], "controller_turns")
+        self.assertIn("controller_turns", lines[0])
+        wall_lines = [ln for ln in lines if "wall_seconds" in ln]
+        self.assertEqual(len(wall_lines), 1)
+        self.assertIn("72", wall_lines[0])
+        self.assertIn("active", wall_lines[0].lower())
+
     def test_bounded_output_and_process_group_reaping(self):
         with tempfile.TemporaryDirectory() as directory:
             command = [sys.executable, "-c", "import sys; sys.stdout.write('x' * %d)" % (delivery.MAX_CAPTURE_BYTES + 100)]

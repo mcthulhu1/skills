@@ -4,12 +4,18 @@ import copy
 import datetime
 import decimal
 import hashlib
+import json
 import os
 import shlex
 import sys
+import threading
 import time
 
+from sd_engine.adapters import codex as _m_adapters_codex
 from sd_engine.adapters import common as _m_adapters_common
+from sd_engine.adapters import kimi as _m_adapters_kimi
+from sd_engine.adapters import pi as _m_adapters_pi
+from sd_engine.single.init import _state_lock_for
 from sd_engine import contract as _m_contract
 from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
@@ -22,7 +28,331 @@ from sd_engine import usage as _m_usage
 
 
 
+_PROVIDER_MAX_WAIT_SECONDS = 86400.0
+_PROVIDER_CLOCK_GUARD = threading.Lock()
+
+
+def detect_provider_error(cli, stdout_path, stderr_path=None, home=None, since=None, result=None, argv=None):
+    if cli == "codex":
+        return _m_adapters_codex.provider_error_from_logs(
+            stdout_path, stderr_path, home=home, since=since, argv=argv, result=result)
+    if cli == "kimi":
+        return _m_adapters_kimi.kimi_provider_error_from_logs(
+            stdout_path, stderr_path, home=home, since=since, argv=argv, result=result)
+    if cli == "pi":
+        return _m_adapters_pi.pi_provider_error_from_logs(stdout_path, stderr_path)
+    return None
+
+
+def _has_complete_final_answer(cli, stdout_path):
+    try:
+        with open(stdout_path, "rb") as stream:
+            data = stream.read()
+    except OSError:
+        return False
+    if cli == "kimi":
+        try:
+            _m_adapters_kimi.parse_kimi_stream(data, expect_json=False)
+            return True
+        except Exception:
+            return False
+    if cli == "pi":
+        try:
+            meta = _m_adapters_pi.parse_pi_bytes(data)[3]
+            return bool(meta["completed"] and not meta["is_error"])
+        except Exception:
+            return False
+    events = []
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if line.strip():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                events.append(ev)
+    comp = max((i for i, e in enumerate(events) if e.get("type") == "turn.completed"), default=-1)
+    if comp < 0:
+        return False
+    return not any(e.get("type") == "turn.failed" for e in events[comp + 1:])
+
+
+def _sleep_provider_pause(seconds, abort_event=None):
+    end_at = time.time() + max(0.0, seconds)
+    slept = 0.0
+    while slept < seconds - 1e-6:
+        if abort_event is not None and abort_event.is_set():
+            raise _m_errors.Interrupted("provider wait interrupted")
+        chunk = min(0.5, seconds - slept)
+        before = time.time()
+        time.sleep(chunk)
+        elapsed = max(0.0, time.time() - before)
+        slept += elapsed if elapsed > 0 else chunk
+        if time.time() >= end_at and elapsed <= 0:
+            break
+    if abort_event is not None and abort_event.is_set():
+        raise _m_errors.Interrupted("provider wait interrupted")
+
+
+def _provider_pause_seconds(info, retry_index, now):
+    reset_at = info.get("reset_at")
+    if reset_at is not None:
+        delta = float(reset_at) - now
+        if delta > 0:
+            return max(0.5, delta)
+    retry_ms = info.get("retry_after_ms")
+    if retry_ms is not None and float(retry_ms) > 0:
+        return max(0.5, float(retry_ms) / 1000.0)
+    return min(300.0, 5.0 * (2 ** min(retry_index, 6)))
+
+
 class SingleBudgetsMixin:
+    def _provider_clock_pause(self):
+        with _state_lock_for(self), _PROVIDER_CLOCK_GUARD:
+            count = getattr(self, "_provider_clock_waiters", 0)
+            if count == 0:
+                self._pause_active_clock()
+            self._provider_clock_waiters = count + 1
+
+    def _provider_clock_resume(self):
+        with _state_lock_for(self), _PROVIDER_CLOCK_GUARD:
+            count = max(0, getattr(self, "_provider_clock_waiters", 0) - 1)
+            self._provider_clock_waiters = count
+            if count == 0:
+                self._start_active_clock()
+
+    def _archive_provider_attempt_logs(self, stdout_path, stderr_path, attempt_no):
+        directory = os.path.dirname(stdout_path)
+        for path in (stdout_path, stderr_path):
+            try:
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "rb") as stream:
+                    data = stream.read(8 * 1024 * 1024)
+                target = os.path.join(directory, f"provider-attempt-{attempt_no}-{os.path.basename(path)}")
+                _m_files.secure_write_bytes(target, data)
+            except OSError:
+                pass
+
+    def _provider_terminal_stop(self, kind, cli, info, spec, result, intent, stdout_path, stderr_path,
+                               extra_action=None):
+        with _state_lock_for(self):
+            directory = os.path.dirname(stdout_path)
+            clean_result = {k: v for k, v in result.items() if k != "aux_output"}
+            clean_result["exit_code"] = clean_result.get("exit_code") or 1
+            clean_result.setdefault("argv", list(intent["argv"]) if intent is not None and intent.get("argv") else [])
+            clean_result["stdout"] = os.path.relpath(stdout_path, self.state_dir)
+            clean_result["stderr"] = os.path.relpath(stderr_path, self.state_dir)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            _m_files.atomic_json(os.path.join(directory, "process.json"), clean_result)
+            if intent is not None:
+                intent.pop("provider_waiting", None)
+                reserved_before = copy.deepcopy(intent.get("reserved") or {})
+                self.complete_intent(intent, clean_result, save=False)
+                intent["status"] = "reconciled"
+                if intent.get("paid"):
+                    intent["reserved"] = reserved_before
+                    intent["usage_kept_reserved"] = True
+                    intent["actual"] = {"availability": "unknown", "input_tokens": None, "output_tokens": None,
+                                        "total_tokens": None, "cost_usd": None}
+                intent["reconciliation"] = {"decision": "record_failure", "observed_outcome": "failed",
+                                            "reason": "provider_" + kind, "recorded_at": _m_runtime.utcnow()}
+                self.update_intent_index(intent)
+            self.state["read_only_turn"] = None
+            waits = self.state.setdefault("provider_waits", {})
+            wkey = _m_files.relative_path(directory, self.state_dir)
+            waits.pop(wkey, None)
+            run_cmd = (f"{shlex.quote(sys.executable)} {shlex.quote(_m_runtime.LAUNCHER_PATH)} "
+                       f"run {shlex.quote(self.contract_path)} --state-dir {shlex.quote(self.state_dir)}")
+            reset_at = (extra_action or {}).get("reset_at", info.get("reset_at"))
+            if kind == "provider_login_required":
+                detail = (f"Provider {info['kind']} error ({info.get('code') or info.get('status')}) for model "
+                          f"{spec.get('model')} will not be waited out automatically")
+            else:
+                detail = f"Provider {info['kind']} waiting for model {spec.get('model')} stopped after 24h limit"
+            if reset_at is not None and kind == "provider_wait_exhausted":
+                reset_iso = datetime.datetime.fromtimestamp(
+                    float(reset_at), datetime.timezone.utc).isoformat()
+                detail += f" or reset too far in future (reset at {reset_iso}, epoch {reset_at})"
+            action = {"kind": kind, "provider_kind": info.get("kind"), "code": info.get("code"),
+                      "model": spec.get("model"), "provider": spec.get("provider"), "detail": detail,
+                      "resume_phase": self.state.get("phase"), "command": run_cmd, "commands": [run_cmd]}
+            if reset_at is not None:
+                action["reset_at"] = reset_at
+            self.state.update({"status": "awaiting_owner", "pending_owner_action": action})
+            self.event("provider_terminal_owner_stop", stop_kind=kind, provider_kind=info.get("kind"),
+                       code=info.get("code"))
+            self.save()
+        raise _m_errors.ScopeOwnerStop(detail + f". After resolving it, run:\n{run_cmd}")
+
+    @staticmethod
+    def _check_provider_abort(abort_event):
+        if abort_event is not None and abort_event.is_set():
+            raise _m_errors.Interrupted("provider wait interrupted")
+
+    def _clear_provider_wait(self, wkey, intent=None):
+        with _state_lock_for(self):
+            changed = wkey in (self.state.get("provider_waits") or {})
+            (self.state.get("provider_waits") or {}).pop(wkey, None)
+            if intent is not None and "provider_waiting" in intent:
+                intent.pop("provider_waiting", None)
+                changed = True
+            if changed:
+                self.save()
+
+    def _begin_provider_wait(self, wkey, cli, spec, info, pause, waited_total, retry_index, intent,
+                             stdout_path, stderr_path):
+        now = time.time()
+        reset_at = info.get("reset_at")
+        next_iso = datetime.datetime.fromtimestamp(now + pause, datetime.timezone.utc).isoformat()
+        with _state_lock_for(self):
+            self.state.setdefault("provider_waits", {})[wkey] = {
+                "kind": info["kind"], "code": info.get("code"), "cli": cli, "model": spec.get("model"),
+                "attempt": retry_index + 1, "next_retry_index": retry_index + 1,
+                "pause_seconds": round(pause, 3), "waited_seconds": round(waited_total, 3),
+                "next_attempt_epoch": now + pause, "next_attempt_at": next_iso,
+                "attempt_ended": True, "reset_at": reset_at, "info": info,
+                "intent_id": intent.get("intent_id") if intent is not None else None,
+                "stdout_path": stdout_path, "stderr_path": stderr_path,
+                "resumed_sleep_done": False}
+            history = self.state.setdefault("provider_wait_history", [])
+            history.append({"kind": info["kind"], "code": info.get("code"), "model": spec.get("model"),
+                            "pause_seconds": round(pause, 3), "at": _m_runtime.utcnow()})
+            del history[:-50]
+            if intent is not None:
+                intent["provider_waiting"] = True
+                intent.setdefault("provider_waits", []).append(
+                    {"kind": info["kind"], "pause_seconds": round(pause, 3), "at": _m_runtime.utcnow()})
+            self._provider_clock_pause()
+            self.save()
+
+    def _resume_provider_wait_on_reentry(self, intent, wkey):
+        retry_index = 0
+        waited_total = 0.0
+        if intent is None or not intent.get("provider_waiting"):
+            return retry_index, waited_total, False
+        waits = self.state.get("provider_waits") or {}
+        entry = next((w for w in waits.values()
+                      if isinstance(w, dict) and w.get("intent_id") == intent.get("intent_id")), None)
+        if entry is None:
+            entry = waits.get(wkey)
+        if entry is not None and not entry.get("resumed_sleep_done"):
+            remaining = max(0.0, float(entry.get("next_attempt_epoch") or 0.0) - time.time())
+            self._provider_clock_pause()
+            try:
+                _sleep_provider_pause(remaining, None)
+            finally:
+                self._provider_clock_resume()
+        with _state_lock_for(self):
+            key = next((k for k, w in (self.state.get("provider_waits") or {}).items()
+                        if isinstance(w, dict) and w.get("intent_id") == intent.get("intent_id")), wkey)
+            popped = (self.state.get("provider_waits") or {}).pop(key, None)
+            intent.pop("provider_waiting", None)
+            info_entry = popped or entry
+            if info_entry is not None:
+                waited_total = float(info_entry.get("waited_seconds") or 0.0)
+                retry_index = int(info_entry.get("next_retry_index", info_entry.get("attempt", 1)))
+            self.save()
+        return retry_index, waited_total, True
+
+    def _resume_saved_provider_waits(self):
+        waits = self.state.get("provider_waits") or {}
+        pending = [(k, w) for k, w in list(waits.items())
+                   if isinstance(w, dict) and w.get("attempt_ended") and not w.get("resumed_sleep_done")]
+        for wkey, entry in pending:
+            intent = next((i for i in self.state.get("intents", [])
+                           if i.get("intent_id") == entry.get("intent_id")), None)
+            now = time.time()
+            next_epoch = float(entry.get("next_attempt_epoch") or now)
+            prior_waited = float(entry.get("waited_seconds") or 0.0)
+            pause = float(entry.get("pause_seconds") or 0.0)
+            remaining = max(0.0, next_epoch - now)
+            reset_at = entry.get("reset_at")
+            far_reset = reset_at is not None and float(reset_at) - now > _PROVIDER_MAX_WAIT_SECONDS
+            if far_reset or prior_waited + max(pause, remaining) >= _PROVIDER_MAX_WAIT_SECONDS - 1e-6:
+                info = entry.get("info") if isinstance(entry.get("info"), dict) \
+                    else {"kind": entry.get("kind") or "quota", "code": entry.get("code")}
+                self._provider_terminal_stop(
+                    "provider_wait_exhausted", entry.get("cli") or "kimi", info,
+                    {"model": entry.get("model")}, {"exit_code": 1}, intent,
+                    entry.get("stdout_path") or os.path.join(self.state_dir, wkey, "stdout.log"),
+                    entry.get("stderr_path") or os.path.join(self.state_dir, wkey, "stderr.log"),
+                    extra_action={"reset_at": reset_at} if reset_at is not None else None)
+            if intent is not None:
+                intent["provider_waiting"] = True
+            if remaining > 0:
+                self._provider_clock_pause()
+                self.save()
+                try:
+                    _sleep_provider_pause(remaining, None)
+                finally:
+                    self._provider_clock_resume()
+            with _state_lock_for(self):
+                entry["waited_seconds"] = round(prior_waited + max(pause, remaining), 3)
+                entry["resumed_sleep_done"] = True
+                entry["next_attempt_epoch"] = time.time()
+                self.save()
+
+    def _run_model_process(self, cli, spec, stdout_path, stderr_path, run_once, intent=None, abort_event=None):
+        if not self.policy("provider_wait"):
+            return run_once()
+        home = spec.get("home") if cli != "pi" else None
+        wkey = _m_files.relative_path(os.path.dirname(stdout_path), self.state_dir)
+        retry_index, waited_total, _resumed = self._resume_provider_wait_on_reentry(intent, wkey)
+        clock_paused = False
+        try:
+            while True:
+                self._check_provider_abort(abort_event)
+                started = time.time()
+                result = run_once()
+                self._check_provider_abort(abort_event)
+                if result.get("exit_code") == 0 and not result.get("timed_out") \
+                        and _has_complete_final_answer(cli, stdout_path):
+                    self._clear_provider_wait(wkey, intent)
+                    return result
+                info = detect_provider_error(cli, stdout_path, stderr_path, home=home, since=started,
+                                             result=result, argv=(intent or {}).get("argv"))
+                if info is None:
+                    self._clear_provider_wait(wkey, intent)
+                    return result
+                result["provider_error"] = info
+                if info["kind"] == "login":
+                    return self._provider_terminal_stop(
+                        "provider_login_required", cli, info, spec, result, intent, stdout_path, stderr_path)
+                now = time.time()
+                reset_at = info.get("reset_at")
+                if reset_at is not None and float(reset_at) - now > _PROVIDER_MAX_WAIT_SECONDS:
+                    return self._provider_terminal_stop(
+                        "provider_wait_exhausted", cli, info, spec, result, intent, stdout_path, stderr_path,
+                        extra_action={"reset_at": reset_at})
+                pause = _provider_pause_seconds(info, retry_index, now)
+                remaining_cap = max(0.0, _PROVIDER_MAX_WAIT_SECONDS - waited_total)
+                if pause > remaining_cap:
+                    pause = remaining_cap
+                self._begin_provider_wait(wkey, cli, spec, info, pause, waited_total, retry_index, intent,
+                                          stdout_path, stderr_path)
+                clock_paused = True
+                self.event("provider_wait_started", provider_kind=info["kind"], pause_seconds=round(pause, 3))
+                try:
+                    _sleep_provider_pause(pause, abort_event)
+                except BaseException:
+                    self.save()
+                    raise
+                with _state_lock_for(self):
+                    waited_total += pause
+                    retry_index += 1
+                self._archive_provider_attempt_logs(stdout_path, stderr_path, retry_index)
+                self._provider_clock_resume()
+                clock_paused = False
+                self._clear_provider_wait(wkey, intent)
+                if waited_total >= _PROVIDER_MAX_WAIT_SECONDS - 1e-6:
+                    return self._provider_terminal_stop(
+                        "provider_wait_exhausted", cli, info, spec, result, intent, stdout_path, stderr_path,
+                        extra_action={"reset_at": reset_at} if reset_at is not None else None)
+        finally:
+            if clock_paused:
+                self._provider_clock_resume()
+
     def _active_wall_used(self):
         state = self.state or {}
         used = float(state.get("active_elapsed_seconds") or 0.0)
@@ -511,7 +841,7 @@ class SingleBudgetsMixin:
                 raise _m_errors.DeliveryError(f"actual usage is unreconciled for paid intent {unknown_usage['intent_id']}; "
                                     "no further paid call is admitted")
         self.guard_cross_run_intent(kind, name, argv, spec)
-        effective_unresolved = unresolved
+        effective_unresolved = [item for item in unresolved if not item.get("provider_waiting")]
         if kind == "executor" and isinstance(binding, dict) and binding.get("lane") is not None:
             effective_unresolved = [item for item in unresolved if not (
                 item.get("kind") == "executor" and isinstance(item.get("binding"), dict)

@@ -705,3 +705,109 @@ def _expansion_request_id(action):
         return req_id.strip()
     return "exp-" + _m_files.canonical_digest({"candidates": (action or {}).get("candidates") or [],
                                       "scope_version": (action or {}).get("scope_version")})[:16]
+
+
+
+def blocker_dependent_repos(scope_repos, seed_repos, include_seeds=True):
+    seeds = {r for r in (seed_repos or []) if r}
+    rev_deps = {}
+    for row in scope_repos or []:
+        rel = row.get("repo")
+        for dep in row.get("depends_on") or []:
+            rev_deps.setdefault(dep, set()).add(rel)
+    seen = set(seeds) if include_seeds else set()
+    stack = sorted(seeds)
+    while stack:
+        cur = stack.pop()
+        for nxt in sorted(rev_deps.get(cur) or ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return sorted(seen)
+
+
+def open_blockers_owner_action(blockers):
+    items = [copy.deepcopy(b) for b in (blockers or [])]
+    if not items:
+        return None
+    cmds = []
+    for item in items:
+        raw = []
+        if isinstance(item.get("commands"), list):
+            raw.extend(x for x in item["commands"] if isinstance(x, str))
+        if isinstance(item.get("command"), str):
+            raw.append(item["command"])
+        for entry in raw:
+            for line in entry.splitlines():
+                line = line.strip()
+                if line and line not in cmds:
+                    cmds.append(line)
+    blocked_repos = sorted({r for it in items for r in (it.get("blocked_repos") or [])})
+    command_text = "\n".join(cmds)
+    if len(items) == 1:
+        out = dict(items[0])
+        out.update({"items": items, "commands": cmds, "command": command_text,
+                    "blocked_repos": blocked_repos, "is_blocker_collection": True})
+        return out
+    return {"kind": "open_blockers", "items": items, "commands": cmds, "command": command_text,
+            "blocked_repos": blocked_repos, "is_blocker_collection": True,
+            "detail": "Several repositories are blocked by independent items. Resolve them with each item's "
+                      "command below; when the last item is resolved, run the delivery with run to continue."}
+
+
+def finding_scope_repos(state, item, fallback=None):
+    f = item.get("finding") if isinstance(item, dict) and isinstance(item.get("finding"), dict) else (item or {})
+    scope_repos = [r["repo"] for r in ((state.get("scope") or {}).get("repos") or []) if r.get("repo")]
+    frepo = f.get("repo") if isinstance(f, dict) else None
+    loc_raw = (f.get("location") or f.get("file")) if isinstance(f, dict) else None
+    loc = str(loc_raw).split(":", 1)[0] if loc_raw else ""
+    matched = []
+    for rel in scope_repos:
+        if frepo == rel or (loc and (loc == rel or loc.startswith(rel + "/"))):
+            if rel not in matched:
+                matched.append(rel)
+    if not matched and fallback:
+        matched = [r for r in fallback if r in scope_repos or not scope_repos]
+    return sorted(dict.fromkeys(matched))
+
+
+def record_correction_note(state, repos, note):
+    by_repo = state.setdefault("correction_by_repo", {})
+    clean_note = (note or "").strip()
+    if not clean_note:
+        return
+    for rel in repos or []:
+        prev = by_repo.get(rel) or ""
+        if clean_note not in prev:
+            by_repo[rel] = (prev + "\n\n" + clean_note).strip() if prev else clean_note
+    pc = state.get("pending_correction") or ""
+    if clean_note not in pc:
+        state["pending_correction"] = (clean_note + "\n\n" + pc).strip() if pc else clean_note
+
+
+def apply_decision_correction_state(state, fallback_phase="plan"):
+    by_repo = state.get("correction_by_repo") or {}
+    decision_repos = sorted(by_repo.keys())
+    if state.get("open_blockers"):
+        merged = sorted(set(state.get("correction_repos") or []) | set(decision_repos))
+        state["correction_repos"] = merged or None
+        return False
+    target_repos = decision_repos or list(state.get("correction_repos") or [])
+    if state.get("workspace_root"):
+        if target_repos:
+            state["correction_repos"] = sorted(dict.fromkeys(target_repos))
+            state["phase"] = "executor"
+            state["active_attempt"] = None
+            if state.get("checkpoints"):
+                state["checkpoints"][-1]["run_mode"] = "targeted"
+            clean_map = state.setdefault("repo_clean_executor_tree", {})
+            for rel in state["correction_repos"]:
+                clean_map.pop(rel, None)
+            state["repo_clean_executor_tree"] = clean_map
+            return True
+        state["phase"] = fallback_phase if fallback_phase in ("plan", "checks", "executor") else "plan"
+        state["active_attempt"] = None
+        return False
+    state["phase"] = "executor"
+    state["active_attempt"] = None
+    return True

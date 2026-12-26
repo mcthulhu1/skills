@@ -11,6 +11,7 @@ from sd_engine import files as _m_files
 from sd_engine import matrix as _m_matrix
 from sd_engine.phase0 import brief as _m_phase0_brief
 from sd_engine.phase0 import lanes as _m_phase0_lanes
+from sd_engine import process as _m_process
 from sd_engine import read_only as _m_read_only
 from sd_engine import runtime as _m_runtime
 from sd_engine import scope as _m_scope
@@ -280,7 +281,20 @@ class Phase0WsChiefMixin:
         prompt += f"\nVERBATIM SPEC SOURCES:\n{self.spec_block_text()}\n"
         return _m_secret_guard.redact_text(prompt)
 
-    def _write_phase0_stop_files(self, unresolved_findings=None, extra_suggested=None):
+    def write_owner_branches_script(self, repos):
+        path = os.path.join(self.state_dir, "owner-branches.sh")
+        _m_files.atomic_write(path, _m_phase0_brief.owner_branches_script_text(self.workspace_root, repos))
+        os.chmod(path, 0o700)
+        _m_process.local_process(["bash", "-n", path], check=True)
+        return path
+
+    def run_preapproval_baseline_checks(self, repos):
+        if not self.policy("preapproval_baseline"):
+            return None
+        summary = self.run_baseline_checks(scope_rows=list(repos or []), preapproval=True)
+        return summary
+
+    def _write_phase0_stop_files(self, unresolved_findings=None, extra_suggested=None, baseline_summary=None):
         st = self.state
         merged_map = st.get("impact_map") if isinstance(st.get("impact_map"), dict) else {"repos": []}
         if not isinstance(merged_map.get("repos"), list):
@@ -346,12 +360,15 @@ class Phase0WsChiefMixin:
             "example_corrections_review": corrections_review,
             "checks_map": {c["id"]: c for c in self.effective_checks()},
             "unmatched_check_repos": unmatched_repos,
-            "questions_filename": "analyst-questions.md"})
+            "questions_filename": "analyst-questions.md",
+            "baseline_checks": baseline_summary})
         brief_path = os.path.join(self.state_dir, "phase0-brief.md")
         _m_files.secure_write(brief_path, brief_text)
+        branches_path = self.write_owner_branches_script(suggested["repos"])
         return {"suggested_path": suggested_path, "questions_path": questions_path,
                 "brief_path": brief_path, "change_rels": change_rels,
                 "publish_after": publish_after, "matrix_rows": matrix_rows,
+                "branches_path": branches_path, "suggested": suggested,
                 "unmatched_repos": unmatched_repos}
 
     def _apply_owner_example_corrections(self, st, corrections):
@@ -373,7 +390,10 @@ class Phase0WsChiefMixin:
 
     def write_phase0_owner_stop(self):
         st = self.state
-        files = self._write_phase0_stop_files()
+        merged_map = st.get("impact_map") if isinstance(st.get("impact_map"), dict) else {"repos": []}
+        pre_suggested = self.suggested_scope_from_impact(merged_map)
+        baseline_summary = self.run_preapproval_baseline_checks(pre_suggested.get("repos") or [])
+        files = self._write_phase0_stop_files(baseline_summary=baseline_summary)
         change_rels = files["change_rels"]
         matrix_rows = files["matrix_rows"]
         acc = st.get("chief_acceptance") or {}
@@ -389,6 +409,8 @@ class Phase0WsChiefMixin:
                   "publish_after": files["publish_after"],
                   "not_implemented_blocks": copy.deepcopy(st.get("not_implemented_blocks") or []),
                   "chief_digest": acc.get("digest"),
+                  "owner_branches_script": files.get("branches_path"),
+                  "baseline_checks": baseline_summary,
                   "unmatched_check_repos": files.get("unmatched_repos") or []}
         st.update({"phase": "awaiting_scope", "status": "awaiting_owner", "pending_owner_action": action,
                    "phase0_step": "await_owner", "phase0_resume_mode": None})
@@ -838,6 +860,8 @@ class Phase0WsChiefMixin:
                 matrix_path = os.path.join(self.state_dir, "contract-matrix.json")
                 matrix_rows_now = self.state.get("contract_matrix") or []
                 _m_files.atomic_json(matrix_path, matrix_rows_now)
+                b_summary = self.run_preapproval_baseline_checks(suggested.get("repos") or [])
+                branches_path = self.write_owner_branches_script(suggested.get("repos") or [])
                 self.state.update({"phase": "awaiting_scope", "status": "awaiting_owner",
                                    "pending_owner_action": {
                                        "kind": "scope_approval",
@@ -845,6 +869,8 @@ class Phase0WsChiefMixin:
                                        "suggested_scope_path": suggested_path,
                                        "matrix_path": matrix_path,
                                        "contract_matrix_sha256": _m_files.canonical_digest(matrix_rows_now),
+                                       "owner_branches_script": branches_path,
+                                       "baseline_checks": b_summary,
                                        "change_repos": [r["repo"] for r in impact_map["repos"]
                                                         if r["disposition"] == "change"],
                                        "spec_gaps": impact_map["spec_gaps"]}})

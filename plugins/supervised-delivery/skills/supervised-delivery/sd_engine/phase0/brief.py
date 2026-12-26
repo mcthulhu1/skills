@@ -1,6 +1,8 @@
 """Architect turn validation, questions rendering and Phase 0 brief building."""
 
+import os
 import re
+import shlex
 import sys
 
 _m_phase0_brief = sys.modules[__name__]
@@ -205,6 +207,7 @@ def render_phase0_brief(info):
                          f"build files. Provide a local verification command (declare a check for {urel}) or leave "
                          f"{urel} out of the approved scope.")
         lines.append("")
+    lines += _m_phase0_brief._branch_and_baseline_block(info)
     lines += ["### Open questions", ""]
     if gaps:
         lines.append(f"Full forwardable file with verbatim spec quotes: [{questions_file}]({questions_file}).")
@@ -330,5 +333,62 @@ def render_phase0_brief(info):
               "Machine-readable files next to this brief (identical content, structured for tools):",
               "- [impact-map.json](impact-map.json)",
               "- [contract-matrix.json](contract-matrix.json)",
-              "- [suggested-scope.json](suggested-scope.json)", ""]
+              "- [suggested-scope.json](suggested-scope.json)",
+              f"- [{info.get('branches_filename') or 'owner-branches.sh'}]({info.get('branches_filename') or 'owner-branches.sh'})", ""]
     return "\n".join(lines) + "\n"
+
+
+
+def owner_branches_script_text(workspace_root, repos):
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
+    entries = [r for r in (repos or []) if isinstance(r, dict) and r.get("expected_branch")]
+    for row in sorted(entries, key=lambda r: r["repo"]):
+        repo_abs = os.path.realpath(os.path.join(workspace_root, row["repo"]))
+        branch = str(row["expected_branch"])
+        base = str(row.get("base_branch") or "main")
+        lines += [
+            f"# {row['repo']}",
+            f"repo={shlex.quote(repo_abs)}",
+            f"branch={shlex.quote(branch)}",
+            f"base={shlex.quote(base)}",
+            'if [ ! -e "$repo/.git" ]; then echo "not a git repository: $repo" >&2; exit 1; fi',
+            'git -C "$repo" check-ref-format --branch "$branch" >/dev/null',
+            'cur="$(git -C "$repo" branch --show-current)"',
+            'if [ "$cur" = "$branch" ]; then',
+            '  echo "already on $branch in $repo"',
+            "else",
+            '  if [ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]; then',
+            '    echo "refusing dirty worktree in $repo before switching to $branch" >&2',
+            "    exit 1",
+            "  fi",
+            '  if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then',
+            '    git -C "$repo" checkout -q "$branch"',
+            "  else",
+            '    git -C "$repo" rev-parse --verify --quiet "refs/heads/$base" >/dev/null || { echo "missing base branch $base in $repo" >&2; exit 1; }',
+            '    git -C "$repo" checkout -q -b "$branch" "refs/heads/$base"',
+            "  fi",
+            '  echo "ready on $branch in $repo"',
+            "fi",
+            "",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+
+def _branch_and_baseline_block(info):
+    branches_rel = info.get("branches_filename") or "owner-branches.sh"
+    out = ["### Branch script and baseline checks", "",
+           f"After approving scope, review and run [{branches_rel}]({branches_rel}) once to create missing "
+           "branches from their base branches (or switch to existing ones) and refuse dirty worktrees. "
+           "The launcher never runs this script.", ""]
+    binfo = info.get("baseline_checks")
+    if binfo:
+        red_items = binfo.get("red") or []
+        out.append(f"Baseline checks ran on the unchanged tree before this stop: {binfo.get('green_count', 0)} "
+                   f"green checks; {len(red_items)} unexpected failing check(s).")
+        for item in red_items:
+            tail = (item.get("stderr_tail") or item.get("stdout_tail") or "")[-300:]
+            out.append(f"- Check `{item.get('id')}` failed with exit {item.get('exit_code')} on the unchanged tree: "
+                       f"{_m_phase0_brief._plain_brief_value(tail)}")
+        out.append("")
+    return out

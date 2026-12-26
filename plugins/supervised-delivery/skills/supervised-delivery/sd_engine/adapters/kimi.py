@@ -258,3 +258,173 @@ def verify_kimi_session(session_id, spec):
             "model": identity["model"], "provider": identity["provider"], "effort": actual_effort,
             "model_alias": identity.get("modelAlias"), "service": service,
             "identity_sha256": hashlib.sha256(_m_runtime.json_text(identities).encode("utf-8")).hexdigest()}, usage
+
+
+def _kimi_dict_info(d):
+    details = d.get("details") if isinstance(d.get("details"), dict) else {}
+    kind_hint = d.get("kind") if isinstance(d.get("kind"), str) else None
+    code = d.get("code") or details.get("providerErrorCode") or d.get("providerErrorCode") or details.get("code")
+    if code == "provider.api_error" and details.get("providerErrorCode"):
+        code = details.get("providerErrorCode")
+    status = (d.get("statusCode") or d.get("status_code") or details.get("statusCode")
+              or details.get("businessCode") or d.get("businessCode"))
+    name = d.get("name") or d.get("error_name")
+    kind = _m_adapters_common.classify_provider_error_fields(
+        code=code, status=status, kind_hint=kind_hint, name=name)
+    msg = d.get("message") if isinstance(d.get("message"), str) else d.get("error_message")
+    if kind is None:
+        kind = _m_adapters_common.provider_error_text_kind(msg)
+    if kind is None:
+        return None
+    wait = _m_adapters_common.provider_wait_fields(d)
+    return _m_adapters_common.make_provider_error(
+        kind, code=code, status=status, message=msg, wait_fields=wait)
+
+
+def _kimi_event_info(event):
+    etype = event.get("type")
+    if etype not in ("turn.ended", "turn.failed", "error"):
+        return None
+    out = event.get("outcome") if isinstance(event.get("outcome"), dict) else {}
+    if etype == "turn.ended" and out.get("type") in ("succeeded", "success", "completed") \
+            and not event.get("error") and not out.get("error"):
+        return None
+    candidates = [event.get("error"), out.get("error"), out]
+    for cand in candidates:
+        if isinstance(cand, dict):
+            info = _kimi_dict_info(cand)
+            if info is not None:
+                return info
+    return _kimi_dict_info(event)
+
+
+def _kimi_session_id_from_argv(argv):
+    if not isinstance(argv, list):
+        return None
+    for flag in ("-S", "--session", "--session-id"):
+        if flag in argv:
+            idx = argv.index(flag)
+            if idx + 1 < len(argv) and isinstance(argv[idx + 1], str) and argv[idx + 1]:
+                return argv[idx + 1]
+    return None
+
+
+def _kimi_wire_error(home, since, session_id=None, stdout_session_id=None, argv=None):
+    sid = session_id or stdout_session_id or _kimi_session_id_from_argv(argv)
+    if not sid or not home:
+        return None
+    sessions_root = os.path.join(home, "sessions")
+    if not os.path.isdir(sessions_root):
+        return None
+    wire_paths = []
+    for directory, dirs, files in os.walk(sessions_root, followlinks=False):
+        dirs.sort()
+        if sid in directory and "wire.jsonl" in files:
+            wire_paths.append(os.path.join(directory, "wire.jsonl"))
+    unset = object()
+    overall = unset
+    for path in sorted(wire_paths):
+        try:
+            if os.path.getsize(path) > _m_runtime.MAX_SESSION_BYTES:
+                continue
+            with open(path, "rb") as stream:
+                raw = stream.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        file_last = unset
+        for line in raw.splitlines():
+            if not line.strip() or not line.lstrip().startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or rec.get("session_id") not in (None, sid):
+                continue
+            rtype = rec.get("type")
+            if rtype not in ("turn.ended", "turn.failed", "error"):
+                continue
+            raw_ts = rec.get("timestamp", rec.get("time", rec.get("created_at")))
+            ts = _m_adapters_common.provider_epoch_seconds(raw_ts) if raw_ts is not None else None
+            if ts is not None and since is not None and ts < float(since) - 2.0:
+                continue
+            info = _kimi_event_info(rec)
+            if rtype in ("turn.ended", "turn.failed"):
+                file_last = info
+            elif info is not None:
+                file_last = info
+        if file_last is not unset:
+            overall = file_last
+    return None if overall is unset else overall
+
+
+def _kimi_stderr_error_info(stderr_path):
+    if not stderr_path or not os.path.isfile(stderr_path):
+        return None, False
+    try:
+        with open(stderr_path, encoding="utf-8", errors="replace") as stream:
+            lines = [ln for ln in stream.read().splitlines() if re.match(r"^\s*error:\s*", ln)]
+    except OSError:
+        return None, False
+    if not lines:
+        return None, False
+    line = lines[-1].strip()
+    code_re = re.compile(
+        r"(?:provider\.(?:[a-z_]+)|insufficient_quota|rate_limit_exceeded)\s*:\s*(.*)$")
+    match = code_re.search(line)
+    if match:
+        code = match.group(0).split(":", 1)[0].strip()
+        msg = match.group(1)
+        kind = _m_adapters_common.classify_provider_error_fields(code=code) \
+            or _m_adapters_common.provider_error_text_kind(code + ": " + msg)
+        if kind:
+            return _m_adapters_common.make_provider_error(kind, code=code, message=msg[:200]), True
+    kind = _m_adapters_common.provider_error_text_kind(line)
+    if kind:
+        return _m_adapters_common.make_provider_error(kind, message=line[:200]), True
+    return None, True
+
+
+def kimi_provider_error_from_logs(stdout_path, stderr_path=None, home=None, since=None, argv=None, result=None):
+    if result is not None and result.get("exit_code") == 0 and not result.get("timed_out"):
+        try:
+            with open(stdout_path, "rb") as stream:
+                parse_kimi_stream(stream.read(), expect_json=False)
+            return None
+        except Exception:
+            pass
+    stderr_info, stderr_terminal = _kimi_stderr_error_info(stderr_path)
+    if stderr_info is not None or stderr_terminal:
+        return stderr_info
+    events = []
+    try:
+        with open(stdout_path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 4 * 1024 * 1024))
+            raw = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        raw = ""
+    for line in raw.splitlines():
+        if line.strip() and line.lstrip().startswith("{"):
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                events.append(ev)
+    stdout_sid = next((e.get("session_id") for e in reversed(events)
+                       if e.get("type") == "session.resume_hint" and isinstance(e.get("session_id"), str)), None)
+    found = None
+    saw_terminal = False
+    for ev in events:
+        if ev.get("type") in ("turn.ended", "turn.failed"):
+            saw_terminal = True
+            found = _kimi_event_info(ev)
+        elif ev.get("type") == "error":
+            info = _kimi_event_info(ev)
+            if info is not None:
+                found = info
+    if found is not None or saw_terminal:
+        return found
+    return _kimi_wire_error(home, since, stdout_session_id=stdout_sid, argv=argv)

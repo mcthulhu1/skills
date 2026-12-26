@@ -223,8 +223,10 @@ class Phase3AndSliceDCase(unittest.TestCase):
         check_a["command"] = [
             sys.executable, "-c",
             "import pathlib,sys; "
-            f"p=pathlib.Path({str(other_repo / 'external-marker.txt')!r}); p.write_text('external work\\n'); "
-            "a=pathlib.Path('src/a.txt'); sys.exit(0 if a.is_file() and a.read_text()=='A\\n' else 1)",
+            "a=pathlib.Path('src/a.txt'); "
+            f"p=pathlib.Path({str(other_repo / 'external-marker.txt')!r}); "
+            "p.write_text('external work\\n') if a.is_file() else None; "
+            "sys.exit(0 if a.is_file() and a.read_text()=='A\\n' else 1)",
         ]
         f.write_contract()
         doc = self.discovery_doc([{"repo": "svc-a", "checks": ["check-a"]}], extra_not_required=["svc-b"])

@@ -1,5 +1,6 @@
 """Shared adapter role, command, home and effort validation helpers."""
 
+import datetime
 import decimal
 import os
 import re
@@ -397,3 +398,183 @@ def validate_provider_access(spec, label):
             or not isinstance(attestation.get("currency"), str):
         raise _m_errors.ContractError(f"{label} has an invalid non-secret provider_spend_limit attestation")
     _m_adapters_common.positive_decimal(attestation.get("cap"), f"{label} provider_spend_limit.cap")
+
+
+
+PROVIDER_LOGIN_CODES = {
+    "unauthorized", "unauthorized_error", "auth_error", "authentication_error", "authentication_failed",
+    "invalid_api_key", "invalid_token", "login_required", "provider_auth_error", "gateway_login_required",
+    "refresh_token_failed", "gateway_login",
+}
+
+PROVIDER_QUOTA_CODES = {
+    "usage_limit_reached", "usage_limit_exceeded", "usage_limit_exceeded_error", "quota_exceeded",
+    "quota_exhausted", "insufficient_quota", "exceeded_current_quota_error", "api_spend_limit_exceeded",
+    "gateway_spend_limit_exceeded", "api_key_spend_limit_exceeded", "project_spend_limit_exceeded",
+    "organization_spend_limit_exceeded", "workspace_owner_usage_limit_reached",
+    "workspace_member_usage_limit_reached", "spend_limit_reached",
+}
+
+PROVIDER_RATE_CODES = {
+    "rate_limit_exceeded", "rate_limit", "rate_limit_error", "rate_limit_reached_error",
+    "rate_limit_reached", "http_429", "too_many_requests", "provider_rate_limit", "throttling",
+    "throttling_error",
+}
+
+PROVIDER_OUTAGE_CODES = {
+    "server_overloaded", "overloaded_error", "engine_overloaded_error", "provider_overloaded",
+    "overloaded", "provider_connection_error", "connection_error", "connection_failed", "network_error",
+    "http_connection_failed", "response_stream_connection_failed", "response_stream_failed",
+    "response_stream_disconnected", "internal_server_error", "server_error", "provider_error",
+    "http_5xx", "http_500", "http_502", "http_503", "http_504", "http_529", "provider_overloaded_error",
+    "flex_unavailable", "policy_capacity_unavailable",
+}
+
+PROVIDER_NAMES = {
+    "APIProviderQuotaExhaustedError": "quota",
+    "APIProviderRateLimitError": "rate_limit",
+    "APIProviderOverloadedError": "outage",
+    "APIConnectionError": "outage",
+    "APITimeoutError": "outage",
+}
+
+
+def provider_snake_code(value):
+    text = re.sub(r"(?<!^)(?=[A-Z])", "_", str(value)).lower()
+    return re.sub(r"[.\-\s]+", "_", text).strip("_")
+
+
+def provider_epoch_seconds(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) / 1000.0 if value > 1e11 else float(value)
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            num = float(text)
+            return num / 1000.0 if num > 1e11 else num
+        except ValueError:
+            pass
+        try:
+            return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _provider_number(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def provider_wait_fields(obj):
+    if not isinstance(obj, dict):
+        return {"retry_after_ms": None, "reset_at": None}
+    details = obj.get("details") if isinstance(obj.get("details"), dict) else {}
+    merged = dict(details)
+    merged.update({k: v for k, v in obj.items() if v is not None})
+    retry_ms = None
+    for key in ("retry_after_ms", "retryAfterMs", "delay_ms"):
+        num = _provider_number(merged.get(key))
+        if num is not None and num >= 0:
+            retry_ms = num
+            break
+    if retry_ms is None:
+        for key in ("retry_after_seconds", "retry_after", "retryAfter"):
+            num = _provider_number(merged.get(key))
+            if num is not None and num >= 0:
+                retry_ms = num * 1000.0
+                break
+    if retry_ms is None:
+        for holder in (merged.get("headers"), details.get("headers")):
+            if isinstance(holder, dict):
+                low = {str(k).lower(): v for k, v in holder.items()}
+                num = _provider_number(low.get("retry-after"))
+                if num is not None and num >= 0:
+                    retry_ms = num * 1000.0
+                    break
+    reset_at = None
+    for key in ("resets_at", "reset_at", "resetAt", "resetsAt"):
+        reset_at = provider_epoch_seconds(merged.get(key))
+        if reset_at is not None:
+            break
+    return {"retry_after_ms": retry_ms, "reset_at": reset_at}
+
+
+_PROVIDER_TEXT_NONTEMP_RE = re.compile(
+    r"regionerror|certificate|self[ -]signed|unable to verify.*certificate", re.I)
+_PROVIDER_TEXT_LOGIN_RE = re.compile(
+    r"\b401\b|unauthorized|invalid[ _]api[ _]key|invalid[ _]token|token expired|authentication failed|login required", re.I)
+_PROVIDER_TEXT_QUOTA_RE = re.compile(
+    r"insufficient_quota|quota exhausted|quota_exceeded|quota exceeded|usage limit|spend limit|"
+    r"exceeded_current_quota|out of budget|gousagelimiterror", re.I)
+_PROVIDER_TEXT_RATE_RE = re.compile(r"rate[ _-]?limit|too many requests|\b429\b|throttling", re.I)
+_PROVIDER_TEXT_OUTAGE_RE = re.compile(
+    r"overloaded|server_busy|high demand|\b(?:500|502|503|504|520|524|525|529)\b|service.{0,20}unavailable|"
+    r"connection(?:\s*[_.-]\s*|\s+)(?:error|refused|reset|lost|closed|failed)|provider\.connection|"
+    r"network(?:\s|_|-)?error|timed?\s*out|timeout|"
+    r"\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN)\b|"
+    r"fetch failed|getaddrinfo|socket hang up|stream (?:ended|interrupted|disconnected)|ended without", re.I)
+
+
+def provider_error_text_kind(text):
+    if not isinstance(text, str) or not text:
+        return None
+    if _PROVIDER_TEXT_NONTEMP_RE.search(text):
+        return None
+    if _PROVIDER_TEXT_LOGIN_RE.search(text):
+        return "login"
+    if _PROVIDER_TEXT_QUOTA_RE.search(text):
+        return "quota"
+    if _PROVIDER_TEXT_RATE_RE.search(text):
+        return "rate_limit"
+    if _PROVIDER_TEXT_OUTAGE_RE.search(text):
+        return "outage"
+    return None
+
+
+def classify_provider_error_fields(code=None, status=None, kind_hint=None, name=None):
+    if isinstance(name, str) and name in PROVIDER_NAMES:
+        return PROVIDER_NAMES[name]
+    hint = str(kind_hint).lower() if isinstance(kind_hint, str) else None
+    status_num = _provider_number(status)
+    status_int = int(status_num) if status_num is not None else None
+    code_norm = provider_snake_code(code) if code is not None and str(code).strip() else ""
+    if name == "OAuthConnectionError" and code_norm in ("", "internal", "provider_connection_error") \
+            and status_int != 401:
+        return "outage"
+
+    if hint in ("auth", "login") or status_int == 401 or code_norm in PROVIDER_LOGIN_CODES:
+        return "login"
+    if "unauthorized" in code_norm or code_norm in ("invalid_grant", "token_expired"):
+        return "login"
+    if hint in ("quota_exhausted", "quota") or code_norm in PROVIDER_QUOTA_CODES \
+            or "quota" in code_norm or "usage_limit" in code_norm or "spend_limit" in code_norm:
+        return "quota"
+    if hint == "rate_limit" or status_int == 429 or code_norm in PROVIDER_RATE_CODES or "rate_limit" in code_norm:
+        return "rate_limit"
+    if hint in ("overloaded", "connection", "timeout", "network") or status_int in (500, 502, 503, 504, 529) \
+            or code_norm in PROVIDER_OUTAGE_CODES or "overload" in code_norm \
+            or code_norm.startswith("http_5"):
+        return "outage"
+    return None
+
+
+def make_provider_error(kind, code=None, status=None, message=None, wait_fields=None):
+    info = {"kind": kind, "code": str(code) if code is not None else None,
+            "status": int(status) if _provider_number(status) is not None else None}
+    wait = wait_fields or {}
+    info["retry_after_ms"] = wait.get("retry_after_ms")
+    info["reset_at"] = wait.get("reset_at")
+    if isinstance(message, str) and message:
+        info["message"] = message[:300]
+    return info

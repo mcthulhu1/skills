@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
 
@@ -26,9 +27,23 @@ from sd_engine import publication_boundary as sd_publication_boundary
 
 
 
+_STATE_LOCK_CREATE_GUARD = threading.Lock()
+
+
+def _state_lock_for(owner):
+    lock = getattr(owner, "_state_lock", None)
+    if lock is None:
+        with _STATE_LOCK_CREATE_GUARD:
+            lock = getattr(owner, "_state_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                owner._state_lock = lock
+    return lock
+
+
 class SingleInitMixin:
     def __init__(self, contract_path, state_dir, confirmed_sha256=None):
-
+        self._state_lock = threading.RLock()
         self.contract_path = os.path.realpath(os.path.abspath(contract_path))
         self.confirmed_sha256 = confirmed_sha256
         short_secrets = sorted(key for key, value in os.environ.items()
@@ -372,11 +387,12 @@ class SingleInitMixin:
         _m_files.secure_write(os.path.join(self.state_dir, "report.md"), "\n".join(lines))
 
     def save(self):
-        self.state["updated_at"] = _m_runtime.utcnow()
-        if self.policy("active_wall_clock") and self.state.get("active_clock_resumed_at") is not None:
-            self.state["active_clock_last_seen"] = time.time()
-        _m_files.atomic_json(self.state_path, self.state)
-        self.report()
+        with _state_lock_for(self):
+            self.state["updated_at"] = _m_runtime.utcnow()
+            if self.policy("active_wall_clock") and self.state.get("active_clock_resumed_at") is not None:
+                self.state["active_clock_last_seen"] = time.time()
+            _m_files.atomic_json(self.state_path, self.state)
+            self.report()
 
     def finish_initialization(self):
         saved_contract = os.path.join(self.state_dir, "contract.json")
@@ -486,7 +502,9 @@ class SingleInitMixin:
                                "matrix_gate": False, "spec_gap_stop": False,
                                "delta_lock": False, "review_convergence": False,
                                "correction_cap": False, "reviewers_by_size": False,
-                               "read_only_auto_repeat": False}
+                               "read_only_auto_repeat": False, "provider_wait": False,
+                               "preapproval_baseline": False, "independent_blockers": False,
+                               "architect_dispute_decision": False}
             if not isinstance(self.state.get("policies"), dict):
                 self.state["policies"] = {}
             backfilled = False
@@ -553,7 +571,9 @@ class SingleInitMixin:
                     "matrix_gate": (not is_ws) and self.contract.get("task_size", "M") in ("M", "L"),
                     "spec_gap_stop": True, "delta_lock": True,
                     "review_convergence": True, "correction_cap": True,
-                    "reviewers_by_size": True, "read_only_auto_repeat": True}
+                    "reviewers_by_size": True, "read_only_auto_repeat": True,
+                    "provider_wait": True, "preapproval_baseline": True,
+                    "independent_blockers": True, "architect_dispute_decision": True}
         profile_info = _m_contract._load_operator_profile_checked()
         created = datetime.datetime.now(datetime.timezone.utc)
         self.state = {

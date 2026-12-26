@@ -504,6 +504,15 @@ def run_fake_pi(final_text, sid_arg=None):
 
 
 def final_executor_message(default_text="stage finished"):
+    script_raw = os.environ.get("FAKE_WS_SCRIPT_JSON")
+    if script_raw:
+        script = json.loads(script_raw)
+        spec = script.get(str(pathlib.Path.cwd())) or script.get(pathlib.Path.cwd().name)
+        if isinstance(spec, dict) and spec.get("final_text"):
+            ft = spec["final_text"]
+            if isinstance(ft, list):
+                return default_text + "\n" + ft[min(LOCAL_COUNT - 1, len(ft) - 1)]
+            return default_text + "\n" + ft
     extra = os.environ.get("FAKE_EXECUTOR_FINAL_TEXT")
     if extra:
         return extra
@@ -739,16 +748,22 @@ def run_fake_discovery(text):
     return 0
 
 
-def write_kimi_session(sid, wire_model, provider, effort, alias, include_usage=True):
+def write_kimi_session(sid, wire_model, provider, effort, alias, include_usage=True, extra_wire=None):
     home = pathlib.Path(os.environ.get("KIMI_CODE_HOME", str(LOG_DIR / "kimi-home")))
     session = home / "sessions" / "fixture" / ("session_" + sid)
     wire_dir = session / "agents" / "main"
     wire_dir.mkdir(parents=True, exist_ok=True)
     records = [{"session_id": sid, "type": "meta", "model": wire_model, "provider": provider,
                 "effort": effort, "modelAlias": alias}]
+    if os.environ.get("FAKE_KIMI_WIRE_OLD_QUOTA") == "1":
+        records.append({"session_id": sid, "type": "turn.ended", "timestamp": time.time() - 7200,
+                        "error": {"code": "provider.api_error", "name": "APIProviderQuotaExhaustedError",
+                                  "details": {"statusCode": 429}}})
     if include_usage:
         records.append({"session_id": sid, "type": "usage.record",
                         "usage": {"inputCacheCreation": 1, "inputCacheRead": 2, "inputOther": 3, "output": 4}})
+    if extra_wire:
+        records.extend(extra_wire)
     wire_dir.joinpath("wire.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     logs = session / "logs"
     logs.mkdir(parents=True, exist_ok=True)
@@ -782,8 +797,15 @@ def codex_usage():
 
 def run_fake_architect(text):
     seq_raw = os.environ.get("FAKE_ARCHITECT_SEQUENCE_JSON")
+    disp_raw = os.environ.get("FAKE_DISPUTE_ARCHITECT_JSON")
     payload = None
-    if seq_raw:
+    if disp_raw and "WORKSPACE DISPUTE ARCHITECT TURN" in text:
+        seq = json.loads(disp_raw)
+        counter = LOG_DIR / "dispute-architect-seq.count"
+        used = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(used + 1))
+        payload = seq[min(used, len(seq) - 1)]
+    elif seq_raw:
         seq = json.loads(seq_raw)
         counter = LOG_DIR / "architect-seq.count"
         used = int(counter.read_text()) if counter.exists() else 0
@@ -877,6 +899,111 @@ def run_fake_chief(text):
     pathlib.Path(output).write_text(body)
     write_codex_rollout_fake(thread)
     return 0
+
+
+def maybe_emit_provider_error():
+    raw = os.environ.get("FAKE_PROVIDER_ERRORS_JSON")
+    if not raw:
+        return
+    entries = [e for e in json.loads(raw)
+               if e.get("role", ROLE) == ROLE and COUNT in e.get("calls", [e.get("call")])]
+    if not entries:
+        return
+    entry = entries[0]
+    kind = entry["kind"]
+    out_msg = arg_after("--output-last-message")
+    reset_val = entry.get("resets_at", entry.get("reset_at"))
+    retry_ms = entry.get("retry_after_ms")
+
+    if ADAPTER == "codex":
+        code, msg = {
+            "quota": ("usage_limit_reached", "account usage limit reached: usage limit reached"),
+            "rate_limit": ("rate_limit_exceeded", "rate limit exceeded, too many requests"),
+            "login": ("unauthorized", "401 unauthorized: authentication failed"),
+            "outage": ("server_overloaded", "service overloaded, connection to upstream failed"),
+        }.get(kind, ("server_overloaded", kind))
+        msg = entry.get("message") or msg
+        tid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fake-codex-provider-error-{CWD_HASH}-{COUNT}"))
+        if entry.get("continue_success"):
+            print(json.dumps({"type": "error", "message": msg}), flush=True)
+            return
+        write_codex_rollout_fake(tid)
+        rollout = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "11"
+        payload = {"type": "error", "message": msg}
+        if not entry.get("rollout_no_code"):
+            payload["codex_error_info"] = code
+        if entry.get("rollout_status") is not None:
+            payload["status"] = entry.get("rollout_status")
+        if reset_val is not None:
+            payload["resets_at"] = reset_val
+        if retry_ms is not None:
+            payload["retry_after_ms"] = retry_ms
+        with (rollout / f"rollout-2026-12-11T00-00-00-{tid}.jsonl").open("a", encoding="utf-8") as rstream:
+            rstream.write(json.dumps({"type": "event_msg", "payload": payload, "timestamp": time.time()}) + "\n")
+        print(json.dumps({"type": "thread.started", "thread_id": tid}), flush=True)
+        if entry.get("event_type") == "turn.failed":
+            err = dict(payload)
+            err.pop("type", None)
+            print(json.dumps({"type": "turn.failed", "error": err}), flush=True)
+        else:
+            print(json.dumps({"type": "error", "message": msg}), flush=True)
+        if out_msg:
+            pathlib.Path(out_msg).write_text("{}")
+        sys.exit(int(entry.get("exit_code", 1)))
+
+    if ADAPTER == "kimi":
+        if kind == "quota":
+            details = {"statusCode": 429}
+            if reset_val is not None:
+                details["resets_at"] = reset_val
+            err_obj = {"code": "provider.api_error", "name": "APIProviderQuotaExhaustedError",
+                       "message": entry.get("message") or "APIProviderQuotaExhaustedError: quota exhausted",
+                       "details": details}
+            sid = arg_after("-S") or arg_after("--session") or "01K" + uuid.uuid4().hex[:24].upper()
+            turn_ended = {"type": "turn.ended", "session_id": sid, "timestamp": time.time(),
+                          "outcome": {"type": "failed", "error": err_obj}}
+            write_kimi_session(sid, arg_after("--model", "k3.2-flash"), "openai", "max",
+                               arg_after("--model", "k3.2-flash"), extra_wire=[turn_ended])
+            print(json.dumps({"type": "session.resume_hint", "session_id": sid}), flush=True)
+            sys.exit(int(entry.get("exit_code", 1)))
+        if kind in ("rate_limit", "login"):
+            code = "provider.rate_limit" if kind == "rate_limit" else "provider.auth_error"
+            tail = "rate limit exceeded (429)" if kind == "rate_limit" else "401 unauthorized"
+            sys.stderr.write(f"error: failed to run prompt: {code}: {entry.get('message') or tail}\n")
+            sys.stderr.flush()
+            sys.exit(int(entry.get("exit_code", 1)))
+        if entry.get("emit_retry") or entry.get("continue_success"):
+            print(json.dumps({"role": "meta", "type": "turn.step.retrying", "failed_attempt": 1,
+                              "next_attempt": 2, "delay_ms": 1000,
+                              "error_name": entry.get("error_name", "TypeError"),
+                              "status_code": 502, "error_message": "intermediate transport retry"}), flush=True)
+        if entry.get("continue_success"):
+            return
+        sys.stderr.write("error: failed to run prompt: provider.connection_error: fetch failed\n")
+        sys.stderr.flush()
+        sys.exit(int(entry.get("exit_code", 1)))
+
+    text = entry.get("message") or {
+        "quota": "Monthly usage limit reached",
+        "rate_limit": f"{arg_after('--model', 'm')} is temporarily rate-limited upstream. Please retry shortly",
+        "outage": "Connection error.: write EPIPE",
+        "login": "API error (401): unauthorized",
+    }.get(kind, kind)
+    msg = {"role": "assistant", "provider": arg_after("--provider", "opencode-go"),
+           "model": arg_after("--model", "m"),
+           "thinkingLevel": arg_after("--thinking", "max"), "stopReason": "error",
+           "errorMessage": text,
+           "usage": {"input": 1, "output": 0, "totalTokens": 1}, "content": []}
+    sid = arg_after("--session-id") or str(uuid.uuid4())
+    header = {"type": "session", "version": 3, "id": sid,
+              "timestamp": "2026-12-23T00:00:00.000Z", "cwd": str(pathlib.Path.cwd())}
+    print(json.dumps(header), flush=True)
+    print(json.dumps({"type": "message_end", "message": msg}), flush=True)
+    print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+    sys.exit(int(entry.get("exit_code", 1)))
+
+
+maybe_emit_provider_error()
 
 
 if ROLE == "architect":
@@ -998,8 +1125,8 @@ elif ROLE == "executor":
             assert ARGS[:2] == ["resume", session_override], ARGS
         else:
             assert ARGS[0] == "--model" or ARGS[:2] == ["resume", session_override], ARGS
-    elif COUNT > 1:
-        assert ARGS[:2] == ["resume", session_override], ARGS
+    elif session_done_marker.exists():
+        assert ARGS[:2] == ["resume", session_override] or ARGS[0] == "--model", ARGS
     else:
         assert ARGS[0] == "--model", ARGS
     prompt_text = sys.stdin.read()
@@ -1077,8 +1204,7 @@ elif ROLE == "executor":
     if mode == "secret-message":
         message = "Bearer fixture-last-message-secret"
     pathlib.Path(output).write_text(message)
-    if per_cwd:
-        session_done_marker.touch()
+    session_done_marker.touch()
     rollout_mode = os.environ.get("FAKE_ROLLOUT_MODE")
     if rollout_mode != "missing":
         rollout = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "11"

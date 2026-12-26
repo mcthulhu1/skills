@@ -15,8 +15,14 @@ from sd_engine import document_checks as sd_document_checks
 
 
 class WorkspaceChecksMixin:
+    def _scope_repo_entries(self):
+        scope = (self.state or {}).get("scope")
+        if isinstance(scope, dict) and scope.get("repos") is not None:
+            return scope["repos"]
+        return getattr(self, "_prospective_scope_rows", None) or []
+
     def check_workdir(self, check):
-        scope_paths = {r["repo"] for r in self.state["scope"]["repos"]}
+        scope_paths = {r["repo"] for r in self._scope_repo_entries()}
         cwd_rel = check.get("cwd", ".")
         if check.get("repo") and check["repo"] not in ("<workspace>", "."):
             rel = _m_runtime.resolve_repo_name(check["repo"], self.state["inventory"]) or check["repo"]
@@ -34,7 +40,7 @@ class WorkspaceChecksMixin:
 
     def repo_tree_hashes_map(self):
         result = {}
-        for entry in self.state["scope"]["repos"]:
+        for entry in self._scope_repo_entries():
             repo_rel = entry["repo"]
             snap = self._repo_snapshot(repo_rel)
             result[repo_rel] = hashlib.sha256(_m_runtime.json_text(snap).encode("utf-8")).hexdigest()
@@ -145,6 +151,10 @@ class WorkspaceChecksMixin:
         checkpoint = self.state["checkpoints"][-1]
         active = self.state.get("active_attempt")
         if active is None:
+            if self.state.get("correction_by_repo") or self.state.get("correction_repos"):
+                self.state["phase"] = "executor"
+                self.save()
+                return None
             if checkpoint.get("base_run_mode") == "final":
                 active = self.new_active_attempt(checkpoint, list(checkpoint["repos"]), checkpoint["checks"],
                                                  final_stage=True)
@@ -200,6 +210,13 @@ class WorkspaceChecksMixin:
                                               self._repos_for_failed_checks(active) or list(checkpoint["repos"]),
                                               active.get("evidence"), active.get("evidence_sha256"))
                 return None
+            if self.state.get("correction_by_repo") or (
+                    self.state.get("open_blockers") and self.policy("independent_blockers")):
+                self.state["active_attempt"] = None
+                self.state["phase"] = "plan"
+                self.state["status"] = "running"
+                self.save()
+                return None
             active["evidence_tree_sha256"] = hashlib.sha256(_m_runtime.json_text(self.snapshot_for()).encode("utf-8")).hexdigest()
             evidence = self.write_evidence(checkpoint)
             if evidence is None:
@@ -228,11 +245,13 @@ class WorkspaceChecksMixin:
                 and not violations and not active.get("executor_failure"):
             active["evidence_tree_sha256"] = hashlib.sha256(_m_runtime.json_text(self.snapshot_for()).encode("utf-8")).hexdigest()
             if checkpoint.get("base_run_mode") == "final":
-                remaining_corr = sorted(set(self.state.get("correction_repos") or []) - set(completed_now))
+                corr_keys = set((self.state.get("correction_by_repo") or {}).keys())
+                remaining_corr = sorted((set(self.state.get("correction_repos") or []) | corr_keys) - set(completed_now))
                 self.state["active_attempt"] = None
-                if remaining_corr:
-                    self.state["correction_repos"] = remaining_corr
-                    self.state["phase"] = "executor"
+                if remaining_corr or corr_keys or self.state.get("open_blockers"):
+                    self.state["correction_repos"] = remaining_corr or sorted(corr_keys) or None
+                    checkpoint["run_mode"] = "targeted"
+                    self.state["phase"] = "plan" if not self.state["correction_repos"] else "executor"
                 else:
                     self.state["correction_repos"] = None
                     self.state["pending_correction"] = None
@@ -247,8 +266,10 @@ class WorkspaceChecksMixin:
                                   "review_summary": [], "decision_source": "wave_checks"}
                 checkpoint["attempts"].append(attempt_record)
                 self.state["active_attempt"] = None
-                self.state["pending_correction"] = None
-                self.state["correction_repos"] = None
+                corr_keys = sorted((self.state.get("correction_by_repo") or {}).keys())
+                self.state["correction_repos"] = corr_keys or None
+                if not corr_keys:
+                    self.state["pending_correction"] = None
                 self.state["phase"] = "plan"
             self.state["status"] = "running"
             self.save()

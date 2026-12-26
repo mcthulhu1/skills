@@ -84,14 +84,24 @@ def prepare_read_only_call(spec, cli, directory, rel_dir, state_dir, workspace_r
 
 
 def run_read_only_role(plan, spec, cwd, state_dir, lock_fd, on_start, stdout_name, compute_hashes,
-                       codex_message_mode, result_box=None, active_processes=None):
+                       codex_message_mode, result_box=None, active_processes=None, owner=None, intent=None,
+                       abort_event=None):
     directory = plan["directory"]
     extra_kw = {"active_processes": active_processes} if active_processes is not None else {}
-    result = _m_process.run_process(plan["argv"], cwd, os.path.join(directory, stdout_name),
-                         os.path.join(directory, "stderr.log"), plan["timeout"],
-                         stdin_text=plan["stdin_text"], lock_fd=lock_fd, aux_path=plan["aux_path"],
-                         on_start=on_start, start_marker=os.path.join(directory, "started"),
-                         home=None if plan["cli"] == "pi" else spec["home"], **extra_kw)
+
+    def do_run():
+        return _m_process.run_process(plan["argv"], cwd, os.path.join(directory, stdout_name),
+                             os.path.join(directory, "stderr.log"), plan["timeout"],
+                             stdin_text=plan["stdin_text"], lock_fd=lock_fd, aux_path=plan["aux_path"],
+                             on_start=on_start, start_marker=os.path.join(directory, "started"),
+                             home=None if plan["cli"] == "pi" else spec["home"], **extra_kw)
+
+    if owner is not None:
+        result = owner._run_model_process(
+            plan["cli"], spec, os.path.join(directory, stdout_name),
+            os.path.join(directory, "stderr.log"), do_run, intent=intent, abort_event=abort_event)
+    else:
+        result = do_run()
     result.update({"argv": plan["argv"], "cwd": cwd,
                    "stdout": _m_files.relative_path(directory, state_dir) + "/" + stdout_name,
                    "stderr": _m_files.relative_path(directory, state_dir) + "/stderr.log"})
@@ -236,12 +246,23 @@ def _record_role_result(owner, directory, intent, result, result_box, plan, stdo
     return result
 
 
-def _open_role_intents(owner, intent_kind, role_style):
+def _binding_kind_matches(item, role_style, binding_kind=None):
+    bkind = (item.get("binding") or {}).get("kind")
+    if binding_kind == "architect_dispute":
+        return bkind == "architect_dispute"
+    if role_style == "architect":
+        return bkind != "architect_dispute"
+    if role_style == "chief":
+        return bkind == "phase0_chief"
+    return True
+
+
+def _open_role_intents(owner, intent_kind, role_style, binding_kind=None):
     owner.sync_intents()
     return [i for i in owner.state.get("intents", [])
             if i.get("kind") == intent_kind
             and i.get("status") in ("intended", "started", "reconciliation_required")
-            and (role_style != "chief" or (i.get("binding") or {}).get("kind") == "phase0_chief")
+            and _binding_kind_matches(i, role_style, binding_kind)
             and not owner.retry_allowed(i["directory"])
             and not os.path.isfile(os.path.join(owner.state_dir, i["directory"], "process.json"))]
 
@@ -278,7 +299,8 @@ def _recover_saved_role_result(owner, old_intent, *, spec, cli, cwd, stdout_name
 
 
 def _is_runner_exit(exc):
-    return isinstance(exc, (_m_errors.Interrupted, KeyboardInterrupt, _m_errors.BudgetExhausted)) \
+    return isinstance(exc, (_m_errors.Interrupted, KeyboardInterrupt, _m_errors.BudgetExhausted,
+                            _m_errors.ScopeOwnerStop)) \
         or (isinstance(exc, _m_errors.DeliveryError) and str(exc) == "wall-clock budget exhausted")
 
 
@@ -290,7 +312,7 @@ def _superseded_without_repeat(intents, predicate):
     return max(candidates, key=lambda i: i["intent_id"]) if candidates else None
 
 
-def _recover_completed_role_result(owner, prompt_sha256, **role_args):
+def _recover_completed_role_result(owner, prompt_sha256, binding_kind=None, **role_args):
     role_style = role_args["role_style"]
     candidates = []
     for item in owner.state.get("intents", []):
@@ -301,20 +323,20 @@ def _recover_completed_role_result(owner, prompt_sha256, **role_args):
         if item.get("kind") != role_args["intent_kind"] or not done_status \
                 or item.get("protocol_rejected") or item.get("phase_consumed"):
             continue
-        if binding.get("prompt_sha256") != prompt_sha256:
-            continue
-        if role_style == "chief" and binding.get("kind") != "phase0_chief":
+        if binding.get("prompt_sha256") != prompt_sha256 \
+                or not _binding_kind_matches(item, role_style, binding_kind):
             continue
         candidates.append(item)
     if not candidates:
         return None
-    if role_style == "single_architect" and owner.state.get("matrix_gate_done"):
-        return None
-    if role_style == "architect" and owner.state.get("phase0_step") not in ("architect_t1", "architect_t2"):
-        return None
-    if role_style == "chief" and (owner.state.get("chief_acceptance")
-                                 or owner.state.get("phase0_step") not in ("chief", "owner_return_chief")):
-        return None
+    if binding_kind != "architect_dispute":
+        if role_style == "single_architect" and owner.state.get("matrix_gate_done"):
+            return None
+        if role_style == "architect" and owner.state.get("phase0_step") not in ("architect_t1", "architect_t2"):
+            return None
+        if role_style == "chief" and (owner.state.get("chief_acceptance")
+                                     or owner.state.get("phase0_step") not in ("chief", "owner_return_chief")):
+            return None
     old = max(candidates, key=lambda i: i["intent_id"])
     old_dir = os.path.join(owner.state_dir, old["directory"])
     process_path = os.path.join(old_dir, "process.json")
@@ -347,19 +369,19 @@ def _recover_completed_role_result(owner, prompt_sha256, **role_args):
     return cand, None
 
 
-def _recover_interrupted_role_turn(owner, prompt_sha256, **role_args):
+def _recover_interrupted_role_turn(owner, prompt_sha256, binding_kind=None, **role_args):
     if owner.state.get("read_only_turn") is not None:
         owner.verify_interrupted_read_only()
-    open_intents = _open_role_intents(owner, role_args["intent_kind"], role_args["role_style"])
+    open_intents = _open_role_intents(owner, role_args["intent_kind"], role_args["role_style"], binding_kind)
     if not open_intents:
-        recovered = _recover_completed_role_result(owner, prompt_sha256, **role_args)
+        recovered = _recover_completed_role_result(owner, prompt_sha256, binding_kind=binding_kind, **role_args)
         if recovered is not None:
             return None, recovered
         def same_prompt(item):
             binding = item.get("binding") or {}
             return item.get("kind") == role_args["intent_kind"] \
                 and binding.get("prompt_sha256") == prompt_sha256 \
-                and (role_args["role_style"] != "chief" or binding.get("kind") == "phase0_chief")
+                and _binding_kind_matches(item, role_args["role_style"], binding_kind)
         gap_old = _superseded_without_repeat(owner.state.get("intents", []), same_prompt)
         return (None, None) if gap_old is None else (gap_old["intent_id"], None)
     old = open_intents[0]
@@ -393,7 +415,7 @@ def _run_ws_read_only_turn(owner, plan, intent, spec, before, actor, role_style,
         plan["timeout"] = min(spec.get("timeout_seconds", timeout_default), owner.remaining_seconds())
         lock_fd = owner.repository_lock.stream.fileno() if owner.repository_lock is not None else None
         result = run_read_only_role(plan, spec, cwd, owner.state_dir, lock_fd, None, stdout_name, True,
-                                    codex_message_mode, result_box)
+                                    codex_message_mode, result_box, owner=owner, intent=intent)
         session_id, raw_text, identity, failure = parse_read_only_stream(
             role_style, plan["cli"], spec, cwd, directory, result, plan["pi_session_dir"], stdout_name,
             {})
@@ -447,7 +469,7 @@ def _run_single_architect_turn(owner, plan, intent, spec, before, actor, session
     skip_guard = False
     try:
         result = run_read_only_role(plan, spec, cwd, owner.state_dir, lock_fd, mark_started,
-                                    "stdout.json", True, "none", result_box)
+                                    "stdout.json", True, "none", result_box, owner=owner, intent=intent)
         if result["exit_code"] != 0 or result.get("timed_out"):
             cli_failed = True
             failure = f"architect CLI failed with exit {result['exit_code']} (dir={directory})"
@@ -477,23 +499,38 @@ def run_read_only_turn(owner, prompt, *, spec, cli, cwd, directory, prompt_label
                        role_style, guard_lifecycle, stdout_name, codex_message_mode, json_label,
                        json_error_prefix):
     repeat_of = None
-    if owner.policy("read_only_auto_repeat"):
-        repeat_of, recovered = _recover_interrupted_role_turn(
-            owner, hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-            intent_kind=intent_kind, role_style=role_style, spec=spec, cli=cli, cwd=cwd,
-            stdout_name=stdout_name, pi_session_dir=pi_session_dir, session_key=session_key,
-            json_label=json_label, json_error_prefix=json_error_prefix)
-        if recovered is not None:
-            return recovered
-    rel_dir = os.path.relpath(directory, owner.state_dir)
-    prev_session = None if repeat_of is not None else owner.state.get(session_key)
-    plan = prepare_read_only_call(spec, cli, directory, rel_dir, owner.state_dir, cwd, prompt, prompt_label,
-                                  prev_session, agent_profile, pi_session_dir, timeout_default,
-                                  owner.remaining_seconds, compute_timeout_now=False)
-    binding = dict(binding_base)
-    binding["prompt_sha256"] = plan["prompt_sha256"]
-    intent = owner.admit_call(intent_kind, "", directory, plan["argv"], binding,
-                              automatic_repeat_of=repeat_of)
+    prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    binding_kind = (binding_base or {}).get("kind")
+    wait_intent = next((i for i in _open_role_intents(owner, intent_kind, role_style, binding_kind)
+                        if i.get("provider_waiting")
+                        and (i.get("binding") or {}).get("prompt_sha256") == prompt_sha256), None)
+    if wait_intent is not None:
+        directory = os.path.join(owner.state_dir, wait_intent["directory"])
+        rel_dir = wait_intent["directory"]
+        prev_session = owner.state.get(session_key)
+        plan = prepare_read_only_call(spec, cli, directory, rel_dir, owner.state_dir, cwd, prompt, prompt_label,
+                                      prev_session, agent_profile, pi_session_dir, timeout_default,
+                                      owner.remaining_seconds, compute_timeout_now=False)
+        plan["argv"] = list(wait_intent.get("argv") or plan["argv"])
+        intent = wait_intent
+    else:
+        if owner.policy("read_only_auto_repeat"):
+            repeat_of, recovered = _recover_interrupted_role_turn(
+                owner, prompt_sha256, binding_kind=binding_kind,
+                intent_kind=intent_kind, role_style=role_style, spec=spec, cli=cli, cwd=cwd,
+                stdout_name=stdout_name, pi_session_dir=pi_session_dir, session_key=session_key,
+                json_label=json_label, json_error_prefix=json_error_prefix)
+            if recovered is not None:
+                return recovered
+        rel_dir = os.path.relpath(directory, owner.state_dir)
+        prev_session = None if repeat_of is not None else owner.state.get(session_key)
+        plan = prepare_read_only_call(spec, cli, directory, rel_dir, owner.state_dir, cwd, prompt, prompt_label,
+                                      prev_session, agent_profile, pi_session_dir, timeout_default,
+                                      owner.remaining_seconds, compute_timeout_now=False)
+        binding = dict(binding_base)
+        binding["prompt_sha256"] = plan["prompt_sha256"]
+        intent = owner.admit_call(intent_kind, "", directory, plan["argv"], binding,
+                                  automatic_repeat_of=repeat_of)
     owner._last_read_only_intent_id = intent["intent_id"]
     owner.state["status"] = "running"
     owner.save()

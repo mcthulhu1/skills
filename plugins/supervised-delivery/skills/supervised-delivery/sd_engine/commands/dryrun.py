@@ -86,6 +86,65 @@ def budget_analysis(contract):
             "roles": roles, "warnings": warnings}
 
 
+def _stopping_limit_entries(contract):
+    budgets = contract["budgets"]
+    analysis = _m_commands_dryrun.budget_analysis(contract)
+    req_by_kind = {}
+    for role in analysis["roles"]:
+        req_by_kind[role["kind"]] = req_by_kind.get(role["kind"], 0) + role["required_calls"]
+    entries = []
+
+    def add(key, value, unit, ratio, text, **extra):
+        item = {"key": key, "value": value, "unit": unit, "headroom_ratio": ratio, "line": text}
+        item.update(extra)
+        entries.append(item)
+
+    for key, kind in (("controller_turns", "controller"), ("executor_turns", "executor"),
+                      ("discovery_turns", "discovery"), ("architect_turns", "architect")):
+        if key not in budgets and not (kind == "architect" and contract.get("architect")):
+            continue
+        value = budgets.get(key, 20)
+        req = max(1, req_by_kind.get(kind, 1))
+        add(key, value, "calls", value / req,
+            f"{key}={value} {kind} calls before budget stop (minimum chain needs {req}; ratio {value / req:.2f})")
+    if "reviewer_calls" in budgets:
+        value = budgets["reviewer_calls"]
+        req = max(1, req_by_kind.get("reviewer", len(contract.get("reviewers") or []) or 1))
+        add("reviewer_calls", value, "calls", value / req,
+            f"reviewer_calls={value} total reviewer calls before budget stop (per-reviewer max_calls also apply; ratio {value / req:.2f})")
+    if "check_invocations" in budgets:
+        value = budgets["check_invocations"]
+        req = max(1, len(contract["definition_of_done"]["checks"]))
+        add("check_invocations", value, "invocations", value / req,
+            f"check_invocations={value} check runs before budget stop (per-check max_calls also apply; ratio {value / req:.2f})")
+    rounds = budgets.get("max_attempts_per_checkpoint", 3)
+    add("max_attempts_per_checkpoint", rounds, "correction_rounds", float(rounds),
+        f"max_attempts_per_checkpoint={rounds} rejected correction rounds per checkpoint before blocked_budget")
+    if "max_total_tokens" in budgets:
+        cap = budgets["max_total_tokens"]
+        min_est = analysis["minimum_estimated_total_tokens"]
+        add("max_total_tokens", cap, "tokens", cap / max(1, min_est),
+            f"max_total_tokens={cap} tokens admission-only ceiling (minimum estimated chain {min_est}; "
+            f"headroom ratio {cap / max(1, min_est):.2f})", admission_only=True)
+
+    wall = budgets.get("wall_seconds", 14400)
+    add("wall_seconds", wall, "active_seconds", None,
+        f"wall_seconds={wall} seconds of active run time ({wall / 3600.0:g} hours; owner stops and provider waits pause the active clock)")
+    for key, unit, text in (("max_input_tokens", "tokens", "admission-only input token ceiling"),
+                            ("max_output_tokens", "tokens", "admission-only output token ceiling"),
+                            ("max_cost_usd", "usd", "admission-only cost ceiling in USD")):
+        if key in budgets:
+            add(key, budgets[key], unit, None, f"{key}={budgets[key]} ({text}; single call may exceed)",
+                admission_only=True)
+    entries.sort(key=lambda e: (0, e["headroom_ratio"], e["key"]) if e["headroom_ratio"] is not None else (1, 0.0, e["key"]))
+    return entries
+
+
+def _stopping_fields(contract):
+    entries = _m_commands_dryrun._stopping_limit_entries(contract)
+    return {"stopping_limits": entries, "lines": [item["line"] for item in entries]}
+
+
 def workspace_owner_confirmation_summary(contract):
     roles = []
     role_limits = []
@@ -138,6 +197,7 @@ def workspace_owner_confirmation_summary(contract):
             "allowed_actions": copy.deepcopy(contract["allowed_actions"]),
             "forbidden_actions": copy.deepcopy(contract["forbidden_actions"]),
             "checks": checks, "roles": roles, "budgets": summary_budgets,
+            **_m_commands_dryrun._stopping_fields(contract),
             "max_parallel_executors": contract.get("max_parallel_executors", 2),
             "max_parallel_discovery": 1 if task_size == "S" else min(2, ws_cfg.get("max_parallel_discovery", 2)),
             "task_size": task_size, "phase0_model_calls": phase0_calls,
@@ -193,6 +253,7 @@ def owner_confirmation_summary(contract):
             "forbidden_actions": copy.deepcopy(contract["forbidden_actions"]),
             "artifacts": copy.deepcopy(contract["definition_of_done"]["artifacts"]),
             "checks": checks, "roles": roles, "budgets": summary_budgets,
+            **_m_commands_dryrun._stopping_fields(contract),
             "max_parallel_executors": contract.get("max_parallel_executors", 2),
             "task_size": contract.get("task_size", "M"),
             "workspace_copy_ignored": copy.deepcopy(contract.get("workspace_copy_ignored") or []),

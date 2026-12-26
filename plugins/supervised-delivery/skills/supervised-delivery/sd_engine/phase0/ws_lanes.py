@@ -15,10 +15,12 @@ from sd_engine.adapters import kimi as _m_adapters_kimi
 from sd_engine.adapters import pi as _m_adapters_pi
 from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
+from sd_engine import gitrepo as _m_gitrepo
 from sd_engine.phase0 import lanes as _m_phase0_lanes
 from sd_engine import process as _m_process
 from sd_engine import read_only as _m_read_only
 from sd_engine import runtime as _m_runtime
+from sd_engine import scope as _m_scope
 from sd_engine import secret_guard as _m_secret_guard
 from sd_engine import usage as _m_usage
 from sd_engine import verdicts as _m_verdicts
@@ -285,7 +287,8 @@ class Phase0WsLanesMixin:
                                  "spec_version": self.state.get("spec_version", 1),
                                  "spec_blocks_sha256": _m_files.canonical_digest(spec_blocks)})
 
-    def _prepare_analyst_lane_call(self, lane_id, share, lane_ids, spec_blocks, force_fresh_session=False):
+    def _prepare_analyst_lane_call(self, lane_id, share, lane_ids, spec_blocks, force_fresh_session=False,
+                                  rel_dir_override=None):
         gen_map = self.state.setdefault("analyst_lane_generations", {})
         gen = gen_map.get(lane_id, 1)
         feedback = (self.state.get("analyst_lane_feedback") or {}).get(lane_id)
@@ -293,7 +296,7 @@ class Phase0WsLanesMixin:
             _m_runtime.prompt_json_text(feedback) if feedback is not None else None)
         prompt = self._analyst_lane_prompt(lane_id, share, lane_ids, spec_blocks, feedback_text)
         number = self.state.get("discovery_turns", 0) + 1
-        rel_dir = os.path.join("discovery", f"turn-{number:04d}-{lane_id}")
+        rel_dir = rel_dir_override or os.path.join("discovery", f"turn-{number:04d}-{lane_id}")
         directory = os.path.join(self.state_dir, rel_dir)
         spec = self.contract["discovery"]
         cli = _m_adapters_common.role_cli(spec, "discovery")
@@ -321,7 +324,8 @@ class Phase0WsLanesMixin:
             lock_fd = self.repository_lock.stream.fileno() if self.repository_lock is not None else None
             result = _m_read_only.run_read_only_role(
                 plan, spec, self.workspace_root, self.state_dir, lock_fd, mark_started_no_save,
-                "stdout.json", False, "file_only", result_box, active_processes=active_processes)
+                "stdout.json", False, "file_only", result_box, active_processes=active_processes,
+                owner=self, intent=plan.get("_intent"), abort_event=abort_event)
             if abort_event is not None and abort_event.is_set():
                 raise _m_errors.Interrupted("lane wave interrupted")
             session_id, raw_text, identity, failure = _m_read_only.parse_read_only_stream(
@@ -443,9 +447,13 @@ class Phase0WsLanesMixin:
         recovered = False
         fresh_lane_ids = set()
         retry_of_by_lane = {}
+        provider_wait_by_lane = {}
         for intent in list(self.state.get("intents", [])):
             if intent.get("kind") != "discovery" or intent.get("status") not in (
                     "intended", "started", "reconciliation_required"):
+                continue
+            if intent.get("provider_waiting") and (intent.get("binding") or {}).get("lane"):
+                provider_wait_by_lane[(intent.get("binding") or {}).get("lane")] = intent
                 continue
             binding = intent.get("binding") or {}
             if not binding.get("lane") or binding.get("wave") is None:
@@ -509,10 +517,10 @@ class Phase0WsLanesMixin:
                     retry_of_by_lane[lid] = gap["intent_id"]
         if recovered:
             self.save()
-        return fresh_lane_ids, retry_of_by_lane
+        return fresh_lane_ids, retry_of_by_lane, provider_wait_by_lane
 
     def run_analyst_lanes_wave(self, lane_ids, shares, spec_blocks):
-        fresh_lane_ids, retry_of_by_lane = self._recover_crashed_lane_wave_intents(
+        fresh_lane_ids, retry_of_by_lane, provider_wait_by_lane = self._recover_crashed_lane_wave_intents(
             lane_ids, shares, spec_blocks)
         cached = self.state.setdefault("analyst_lanes", {})
         to_run = []
@@ -540,14 +548,21 @@ class Phase0WsLanesMixin:
         active_processes = []
         try:
             for lid in to_run:
+                resume_lane_intent = provider_wait_by_lane.get(lid)
                 plan = self._prepare_analyst_lane_call(lid, shares[lid], lane_ids, spec_blocks,
                                                       force_fresh_session=lid in fresh_lane_ids)
-                intent = self.admit_call("discovery", "", plan["directory"], plan["argv"],
-                                         {"lane": lid, "wave": wave_id,
-                                          "prompt_sha256": plan["prompt_sha256"],
-                                          "input_digest": plan["input_digest"]},
-                                         automatic_repeat_of=retry_of_by_lane.get(lid))
-                plan["_intent"] = intent
+                if resume_lane_intent is not None:
+                    plan = self._prepare_analyst_lane_call(
+                        lid, shares[lid], lane_ids, spec_blocks,
+                        rel_dir_override=resume_lane_intent["directory"])
+                    plan["_intent"] = resume_lane_intent
+                else:
+                    intent = self.admit_call("discovery", "", plan["directory"], plan["argv"],
+                                             {"lane": lid, "wave": wave_id,
+                                              "prompt_sha256": plan["prompt_sha256"],
+                                              "input_digest": plan["input_digest"]},
+                                             automatic_repeat_of=retry_of_by_lane.get(lid))
+                    plan["_intent"] = intent
                 plans.append(plan)
             self.state["status"] = "running"
             self.save()
@@ -653,8 +668,30 @@ class Phase0WsLanesMixin:
                 self.end_read_only()
         return lane_errors
 
-    def run_baseline_checks(self):
-        scope_rows = (self.state.get("scope") or {}).get("repos") or []
+    def _baseline_check_reusable(self, prev, check, cwd, head_shas, cur_hashes, force_rerun_red=False):
+        if not self.policy("preapproval_baseline") or not isinstance(prev, dict):
+            return False
+        if prev.get("exit_code") != 0:
+            return False
+        if prev.get("argv") != check["command"] or prev.get("cwd") != cwd \
+                or prev.get("env") != check.get("env") or prev.get("head_shas") != head_shas:
+            return False
+        if (prev.get("repo_tree_hashes") or {}) != cur_hashes:
+            return False
+        for key, name in (("stdout_sha256", prev.get("stdout")), ("stderr_sha256", prev.get("stderr"))):
+            if isinstance(prev.get(key), str) and isinstance(name, str):
+                if _m_files.optional_sha256_file(os.path.join(self.state_dir, name)) != prev.get(key):
+                    return False
+        return True
+
+    def _baseline_red_items(self, red_results):
+        return [{"id": r["id"], "command": r["argv"], "exit_code": r["exit_code"],
+                 "stdout_tail": r.get("stdout_tail", ""), "stderr_tail": r.get("stderr_tail", "")}
+                for r in red_results if isinstance(r, dict)]
+
+    def run_baseline_checks(self, scope_rows=None, preapproval=False, force_rerun_red=False):
+        scope_rows = scope_rows if scope_rows is not None else (self.state.get("scope") or {}).get("repos") or []
+        self._prospective_scope_rows = scope_rows
         selected = {c["id"]: c for c in self.effective_checks()}
         check_ids = []
         may_fail = set()
@@ -664,6 +701,8 @@ class Phase0WsLanesMixin:
                     check_ids.append(cid)
             for cid in row.get("baseline_may_fail") or []:
                 may_fail.add(cid)
+        head_shas = {row["repo"]: _m_gitrepo.repo_head_commit(
+            os.path.realpath(os.path.join(self.workspace_root, row["repo"]))) for row in scope_rows}
         results = dict(self.state.get("baseline_checks") or {})
         check_home = os.path.join(self.state_dir, "check-home")
         os.makedirs(check_home, mode=0o700, exist_ok=True)
@@ -673,6 +712,12 @@ class Phase0WsLanesMixin:
             check = selected[cid]
             cwd = self.check_workdir(check)
             before_hashes = self.repo_tree_hashes_map()
+            if self._baseline_check_reusable(results.get(cid), check, cwd, head_shas, before_hashes,
+                                             force_rerun_red=force_rerun_red):
+                results[cid] = dict(results[cid], baseline_may_fail=cid in may_fail, reused=True)
+                self.state["baseline_checks"] = results
+                self.save()
+                continue
             invocation = int(self.state.get("check_invocations") or 0) + 1
             directory = os.path.join(self.state_dir, "baseline-checks", f"{cid}-turn-{invocation:04d}")
             os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -700,7 +745,8 @@ class Phase0WsLanesMixin:
                            "stdout": rel_dir + "/stdout.log", "stderr": rel_dir + "/stderr.log",
                            "before_repo_tree_hashes": before_hashes, "repo_tree_hashes": after_hashes,
                            "tree_sha256": hashlib.sha256(_m_runtime.json_text(after_hashes).encode("utf-8")).hexdigest(),
-                           "baseline_may_fail": cid in may_fail, "at": _m_runtime.utcnow()})
+                           "baseline_may_fail": cid in may_fail, "head_shas": head_shas,
+                           "env": copy.deepcopy(check.get("env")), "reused": False, "at": _m_runtime.utcnow()})
             result["stdout_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, "stdout.log"))
             result["stderr_sha256"] = _m_files.optional_sha256_file(os.path.join(directory, "stderr.log"))
             with open(os.path.join(directory, "stdout.log"), "rb") as stream:
@@ -720,19 +766,61 @@ class Phase0WsLanesMixin:
             self.state["baseline_checks"] = results
             self.save()
         red = [results[cid] for cid in check_ids if results.get(cid, {}).get("exit_code") != 0 and cid not in may_fail]
+        if preapproval:
+            summary = {"check_ids": list(check_ids), "green_count": sum(
+                1 for cid in check_ids if results.get(cid, {}).get("exit_code") == 0),
+                "red": self._baseline_red_items(red)}
+            self.state["baseline_checks_done"] = True
+            self.save()
+            self.event("baseline_checks_preapproval_done", checks=len(check_ids), red=len(summary["red"]))
+            return summary
         if red:
             action = {"kind": "baseline_checks_red",
-                      "checks": [{"id": r["id"], "command": r["argv"], "exit_code": r["exit_code"],
-                                  "stdout_tail": r["stdout_tail"], "stderr_tail": r["stderr_tail"]} for r in red],
+                      "checks": self._baseline_red_items(red),
                       "baseline_results": {cid: {"exit_code": results[cid]["exit_code"]} for cid in check_ids},
                       "message": "Baseline checks failed on the unchanged tree before any executor call. "
                                  "Fix the environment and run again, or re-approve scope with baseline_may_fail "
                                  "on the repo row for expected failures."}
-            self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner", "pending_owner_action": action})
+            self.state["baseline_red_action"] = action
             self.save()
-            self.event("baseline_checks_red", checks=[r["id"] for r in red])
-            return 5
+            return self._handle_baseline_red_action(action)
         self.state["baseline_checks_done"] = True
+        if self.policy("independent_blockers") and self.state.get("open_blockers"):
+            self.state["open_blockers"] = [b for b in self.state["open_blockers"]
+                                           if b.get("kind") != "baseline_checks_red"]
         self.save()
         self.event("baseline_checks_green", checks=check_ids)
         return None
+
+    def _handle_baseline_red_action(self, action):
+        if self.policy("independent_blockers"):
+            scope_rows = (self.state.get("scope") or {}).get("repos") or []
+            selected = {c["id"]: c for c in self.effective_checks()}
+            seeds = []
+            for item in action.get("checks") or []:
+                cid = item["id"]
+                check = selected.get(cid) or {}
+                repo_ref = check.get("repo")
+                rel = _m_runtime.resolve_repo_name(repo_ref, self.state.get("inventory") or []) \
+                    if repo_ref and repo_ref not in ("<workspace>", ".") else None
+                cand = [rel] if rel else [r["repo"] for r in scope_rows if cid in (r.get("checks") or [])]
+                for r in (cand or [r["repo"] for r in scope_rows]):
+                    if r not in seeds:
+                        seeds.append(r)
+            blocked_repos = _m_scope.blocker_dependent_repos(scope_rows, seeds)
+            item = {"key": "baseline_checks_red", "kind": "baseline_checks_red",
+                    "checks": action.get("checks") or [], "baseline_results": action.get("baseline_results") or {},
+                    "affected_repos": sorted(seeds), "blocked_repos": blocked_repos,
+                    "command": _m_runtime.launcher_command(["run", self.contract_path, "--state-dir", self.state_dir]),
+                    "detail": action.get("message")}
+            self._upsert_open_blocker(item)
+            self.state["status"] = "running"
+            self.save()
+            self.event("baseline_checks_red_blocker", checks=[c["id"] for c in action.get("checks") or []])
+            if self._unblocked_pending_repos():
+                return None
+            return self._present_open_blockers_stop()
+        self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner", "pending_owner_action": action})
+        self.save()
+        self.event("baseline_checks_red", checks=[c["id"] for c in action.get("checks") or []])
+        return 5

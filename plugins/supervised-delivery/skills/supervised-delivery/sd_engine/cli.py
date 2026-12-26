@@ -49,6 +49,11 @@ def _status_progress(state, state_dir, wall_budget=None):
     if status in ("awaiting_owner", "awaiting_reconciliation", "blocked_budget", "needs_input") or pending:
         waiting_for = f"owner_action:{pending.get('kind') or status}"
         waiting_until = "-"
+    elif state.get("provider_waits"):
+        waits = [w for w in state["provider_waits"].values() if isinstance(w, dict)]
+        first = waits[0] if waits else {}
+        waiting_for = f"provider_{first.get('kind', 'limit')}:{first.get('model') or '-'}"
+        waiting_until = max((str(w.get("next_attempt_at")) for w in waits if w.get("next_attempt_at")), default="-")
     elif status == "completed":
         waiting_for = "none (completed)"
         waiting_until = "-"
@@ -68,6 +73,30 @@ def _status_progress(state, state_dir, wall_budget=None):
             waiting_until = datetime.datetime.fromtimestamp(until_ts, datetime.timezone.utc).isoformat()
     return {"current_step": current_step, "last_progress": last_progress,
             "waiting_for": waiting_for, "waiting_until": waiting_until}
+
+
+def owner_action_commands(action):
+    if not isinstance(action, dict):
+        return []
+    found = []
+    commands = action.get("commands")
+    if isinstance(commands, list):
+        for item in commands:
+            if isinstance(item, str) and item.strip():
+                found.extend(line for line in item.splitlines() if line.strip())
+    command = action.get("command")
+    if isinstance(command, str) and command.strip():
+        found.extend(line for line in command.splitlines() if line.strip())
+    for item in action.get("items") or []:
+        if isinstance(item, dict):
+            for line in owner_action_commands(item):
+                if line not in found:
+                    found.append(line)
+    out = []
+    for line in found:
+        if line not in out:
+            out.append(line)
+    return out
 
 
 def print_status(state_dir, as_json=False):
@@ -135,6 +164,8 @@ def print_status(state_dir, as_json=False):
         print(f"OPERATOR_PROFILE={prof_text}")
         for item in late_findings:
             print("LATE_FINDING=" + json.dumps(item, ensure_ascii=True, sort_keys=True))
+        for line in owner_action_commands(state.get("pending_owner_action")):
+            print(line)
         for reviewer_id in sorted(summary_doc.get("reviewers") or {}):
             rstats = summary_doc["reviewers"][reviewer_id]
             rv = rstats["verdicts"]
@@ -233,6 +264,7 @@ def _add_owner_command_parsers(subparsers):
     publish_parser.add_argument("--artifact-version", required=True)
     publish_parser.add_argument("--confirm-publish-sha256")
     publish_parser.add_argument("--dry-run", action="store_true")
+    publish_parser.add_argument("--apply", action="store_true")
     publish_parser.add_argument("--json", action="store_true")
     return_p0 = subparsers.add_parser("return-phase0",
                                      help="return comments/answers verbatim to Phase 0 chief (dry-run, then digest)")
@@ -250,6 +282,7 @@ def _add_owner_command_parsers(subparsers):
     spec_gap_p.add_argument("--blocked-row", action="append", dest="blocked_rows")
     spec_gap_p.add_argument("--confirm-answer-sha256", "--confirm-spec-gap-sha256", dest="confirm_answer_sha256")
     spec_gap_p.add_argument("--dry-run", action="store_true")
+    spec_gap_p.add_argument("--apply", action="store_true")
     spec_gap_p.add_argument("--json", action="store_true")
     resolve_p = subparsers.add_parser("resolve-findings",
                                      help="uphold or dismiss disputed findings (dry-run, then digest)")
@@ -257,6 +290,7 @@ def _add_owner_command_parsers(subparsers):
     resolve_p.add_argument("--file", required=True)
     resolve_p.add_argument("--confirm-resolution-sha256", "--confirm-findings-sha256", dest="confirm_resolution_sha256")
     resolve_p.add_argument("--dry-run", action="store_true")
+    resolve_p.add_argument("--apply", action="store_true")
     resolve_p.add_argument("--json", action="store_true")
 
 
@@ -403,7 +437,7 @@ def _dispatch_scope_commands(args):
 def _dispatch_publish_and_phase0_commands(args):
     if args.command == "record-publish":
         result = _m_commands_publish.record_publish_action(args.state_dir, args.repo, args.artifact_version,
-                                       args.confirm_publish_sha256, args.dry_run)
+                                       args.confirm_publish_sha256, args.dry_run, apply=args.apply)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         else:
@@ -419,7 +453,8 @@ def _dispatch_publish_and_phase0_commands(args):
             print(f"APPLIED={str(result.get('applied')).lower()}")
         return 0
     if args.command == "resolve-findings":
-        result = _m_commands_phase0.resolve_findings_action(args.state_dir, args.file, args.confirm_resolution_sha256, args.dry_run)
+        result = _m_commands_phase0.resolve_findings_action(args.state_dir, args.file, args.confirm_resolution_sha256, args.dry_run,
+                                                           apply=args.apply)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         else:
@@ -429,7 +464,7 @@ def _dispatch_publish_and_phase0_commands(args):
     if args.command == "answer-spec-gap":
         result = _m_commands_phase0.answer_spec_gap_action(
             args.state_dir, args.file, args.confirm_answer_sha256, args.dry_run,
-            question=args.question, answer=args.answer, blocked_rows=args.blocked_rows)
+            question=args.question, answer=args.answer, blocked_rows=args.blocked_rows, apply=args.apply)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         else:

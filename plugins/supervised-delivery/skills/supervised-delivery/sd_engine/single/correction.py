@@ -9,11 +9,32 @@ import shlex
 from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
 from sd_engine import history as _m_history
+from sd_engine import read_only as _m_read_only
 from sd_engine import runtime as _m_runtime
+from sd_engine import scope as _m_scope
 from sd_engine import secret_guard as _m_secret_guard
 from sd_engine import verdicts as _m_verdicts
 from sd_engine import disputes as sd_disputes
 
+
+def _validate_architect_dispute_decisions(cand, expected_ids):
+    if not isinstance(cand, dict) or not isinstance(cand.get("decisions"), list):
+        return None, "response must be an object with a decisions array"
+    out = {}
+    for entry in cand["decisions"]:
+        if not isinstance(entry, dict) or entry.get("id") not in expected_ids:
+            return None, f"decision has unknown or non-string id: {str(entry)[:200]}"
+        did = entry["id"]
+        if did in out:
+            return None, f"duplicate decision for {did}"
+        if entry.get("decision") not in ("uphold", "dismiss", "ambiguous"):
+            return None, f"decision for {did} must be uphold, dismiss or ambiguous"
+        if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+            return None, f"reason for {did} must be a non-empty string"
+        out[did] = {"decision": entry["decision"], "reason": entry["reason"].strip()}
+    if set(out) != set(expected_ids):
+        return None, f"decisions must cover exactly {sorted(expected_ids)}; got {sorted(out)}"
+    return out, None
 
 
 class SingleCorrectionMixin:
@@ -29,6 +50,7 @@ class SingleCorrectionMixin:
         return hashlib.sha256(_m_runtime.json_text(self.snapshot_for(root_dir)).encode("utf-8")).hexdigest()
 
     def _dispute_and_unchanged_check(self, root_dir, response_text, executor_failed, active):
+        self._correction_flow_signal = None
         if not self.policy("review_convergence"):
             return False
         dismissed_aliases = _m_verdicts._dismissed_finding_aliases(self.state)
@@ -87,6 +109,10 @@ class SingleCorrectionMixin:
                 dispute_items = [{"id": d["id"], "origin_id": known[d["id"]].get("origin_id"),
                                   "finding": copy.deepcopy(known[d["id"]]),
                                   "dispute": d} for d in valid]
+                if self.state.get("workspace_root") and self.policy("architect_dispute_decision"):
+                    return self._workspace_architect_disputes(active, dispute_items, undisputed_ids)
+                if self.state.get("workspace_root") and self.policy("independent_blockers"):
+                    return self._workspace_dispute_blocker(active, dispute_items, undisputed_ids)
                 self.state["pending_dispute_context"] = {"undisputed_ids": undisputed_ids}
                 self.state.setdefault("dispute_history", []).append(
                     {"ids": sorted(disputed_ids), "count": len(disputed_ids), "at": _m_runtime.utcnow()})
@@ -120,6 +146,255 @@ class SingleCorrectionMixin:
                 self.save()
                 return True
         return False
+
+    def _lane_correction_text(self, repo_rel, base=None):
+        base_text = self.state.get("pending_correction") if base is None else base
+        extra = (self.state.get("correction_by_repo") or {}).get(repo_rel) if repo_rel else None
+        if extra and extra not in (base_text or ""):
+            return (base_text + "\n\n" + extra) if base_text else extra
+        return base_text or ""
+
+    def _executor_correction_with_architect(self, repo_rel=None):
+        return self._lane_correction_text(repo_rel)
+
+    def _architect_dispute_prompt(self, p1_items, feedback):
+        text = (
+            "WORKSPACE DISPUTE ARCHITECT TURN: decide disputed P1 findings in this workspace.\n"
+            "You act as the read-only architect, never as the owner. Read the spec, the finding and the "
+            "executor's dispute reason and verified evidence, then decide each item:\n"
+            "- dismiss: the finding is not required by the spec; it stops blocking.\n"
+            "- uphold: the finding is required by the spec; the executor must fix it and cannot dispute it again.\n"
+            "- ambiguous: the spec itself is ambiguous or silent on this rule; the owner must decide.\n"
+            "Return ONLY JSON with exact schema: "
+            '{"decisions": [{"id": "<exact id>", "decision": "uphold"|"dismiss"|"ambiguous", '
+            '"reason": "<non-empty spec-grounded reason>"}]} covering every requested id exactly once.\n\n'
+            "SPECIFICATION (verbatim blocks):\n" + self.spec_block_text() + "\n\n"
+            "DISPUTED P1 ITEMS (JSON):\n" + _m_runtime.prompt_json_text([
+                {"id": d["id"], "finding": d.get("finding"), "dispute": d.get("dispute")} for d in p1_items]))
+        if feedback:
+            text += ("\n\nPREVIOUS RESPONSE REJECTED (fix and return the full JSON object only):\n" + feedback)
+        return text
+
+    def _ask_architect_disputes(self, p1_items):
+        expected_ids = {d["id"] for d in p1_items}
+        ws_cfg = self.contract.get("workspace_config") or {}
+        max_retries = int(ws_cfg.get("max_discovery_protocol_retries", 2) or 0)
+        attempts_allowed = max(1, min(max_retries + 1, 5))
+        feedback = None
+        for _idx in range(attempts_allowed):
+            n = int(self.state.get("architect_dispute_turns") or 0) + 1
+            self.state["architect_dispute_turns"] = n
+            directory = os.path.join(self.state_dir, "dispute-architect", f"turn-{n:04d}")
+            prompt = self._architect_dispute_prompt(p1_items, feedback)
+            spec = self.contract["architect"]
+            profile = ("architect-agent.md", "supervised-delivery-architect", "Read-only architect reviewer")
+            cand, err = _m_read_only.run_read_only_turn(
+                self, prompt, spec=spec, cli="kimi", cwd=self.workspace_root, directory=directory,
+                prompt_label="dispute-architect", agent_profile=profile, pi_session_dir=None,
+                timeout_default=1800, intent_kind="architect",
+                binding_base={"kind": "architect_dispute", "dispute_turn": n,
+                              "dispute_ids": sorted(expected_ids)},
+                session_key=f"dispute_architect_session_{n}", actor="dispute-architect",
+                role_style="architect", guard_lifecycle="workspace_strict", stdout_name="stdout.json",
+                codex_message_mode="none", json_label="dispute architect response",
+                json_error_prefix="dispute architect response")
+            decisions, verr = _validate_architect_dispute_decisions(cand, expected_ids)
+            if verr is None:
+                self.mark_last_read_only_intent_consumed()
+                return decisions, None
+            self.mark_last_read_only_protocol_rejected()
+            feedback = verr or err or "architect response missing or invalid"
+        return None, feedback
+
+    def _apply_architect_dispute_decisions(self, p1_items, decisions, fallback_repos=None):
+        by_id = {d["id"]: d for d in p1_items}
+        dismissed_now = set()
+        new_upheld = {}
+        arch_log = self.state.setdefault("architect_dispute_decisions", [])
+        for did in sorted(decisions):
+            dec = decisions[did]
+            item = by_id[did]
+            f = item.get("finding") or {}
+            origin = item.get("origin_id") or f.get("origin_id")
+            arch_log.append({"id": did, "origin_id": origin, "decision": dec["decision"],
+                             "reason": dec["reason"], "decided_by": "architect",
+                             "at": _m_runtime.utcnow()})
+            if dec["decision"] == "ambiguous":
+                continue
+            aliases = {x for x in (did, origin, f.get("id"), f.get("origin_id"))
+                       if isinstance(x, str) and x}
+            if dec["decision"] == "dismiss":
+                dismissed_now |= aliases
+                dl = self.state.setdefault("dismissed_findings", [])
+                if not any(isinstance(d, dict) and d.get("id") == did for d in dl):
+                    dl.append({"id": did, "origin_id": origin, "aliases": sorted(aliases),
+                               "finding": copy.deepcopy(f), "reason": dec["reason"],
+                               "decided_by": "architect", "at": _m_runtime.utcnow()})
+            elif dec["decision"] == "uphold":
+                new_upheld[did] = {"reason": dec["reason"], "aliases": aliases, "finding": f}
+
+        if new_upheld:
+            up_ids = self.state.setdefault("upheld_disputed_ids", [])
+            up_aliases = self.state.setdefault("upheld_disputed_aliases", [])
+            for did, info in sorted(new_upheld.items()):
+                if did not in up_ids:
+                    up_ids.append(did)
+                for alias in sorted(info["aliases"]):
+                    if alias not in up_aliases:
+                        up_aliases.append(alias)
+                item = by_id[did]
+                f = info["finding"] or {}
+                repos = _m_scope.finding_scope_repos(self.state, item, fallback=fallback_repos)
+                loc = f.get("location") or f.get("file") or ""
+                note = (f"- [{did}] architect UPHELD (fix now; binding architect decision; cannot dispute again): "
+                        f"{loc} expected={f.get('expected')} actual={f.get('actual')}; reason: {info['reason']}")
+                _m_scope.record_correction_note(self.state, repos, note)
+
+        all_dismissed = set(_m_verdicts._dismissed_finding_aliases(self.state)) | dismissed_now
+        up_reasons = {}
+        for did, info in new_upheld.items():
+            for alias in info["aliases"] | {did}:
+                up_reasons[alias] = info["reason"]
+        merged_struct = []
+        kept_ids = set()
+        for prev in self.state.get("pending_findings_structured") or []:
+            if not isinstance(prev, dict):
+                continue
+            iid = prev.get("id")
+            iorigin = prev.get("origin_id")
+            if iid in all_dismissed or (iorigin and iorigin in all_dismissed):
+                continue
+            entry = copy.deepcopy(prev)
+            reason = up_reasons.get(iid) or (up_reasons.get(iorigin) if iorigin else None)
+            if reason:
+                entry["architect_uphold_reason"] = reason
+                entry.pop("owner_uphold_reason", None)
+            merged_struct.append(entry)
+            if iid:
+                kept_ids.add(iid)
+        for did, info in sorted(new_upheld.items()):
+            if did in kept_ids:
+                continue
+            f = info["finding"]
+            entry = {"id": did, "scenario": str(f.get("scenario") or ""),
+                     "expected": str(f.get("expected") or ""), "actual": str(f.get("actual") or ""),
+                     "location": str(f.get("location") or f.get("file") or ""),
+                     "architect_uphold_reason": info["reason"]}
+            if f.get("origin_id"):
+                entry["origin_id"] = str(f["origin_id"])
+            merged_struct.append(entry)
+        self.state["pending_findings_structured"] = merged_struct
+        self.state["last_rejected_findings"] = [
+            item for item in (self.state.get("last_rejected_findings") or [])
+            if isinstance(item, dict) and item.get("id") not in all_dismissed
+            and not (item.get("origin_id") and item.get("origin_id") in all_dismissed)]
+        self.state.setdefault("dispute_history", []).append({
+            "ids": sorted(decisions), "count": len(decisions), "decided_by": "architect",
+            "at": _m_runtime.utcnow()})
+
+    def _workspace_architect_disputes(self, active, dispute_items, undisputed_ids):
+        p1_items = [d for d in dispute_items
+                    if str((d.get("finding") or {}).get("severity") or "").upper() == "P1"]
+        decisions = None
+        arch_err = None
+        if p1_items:
+            decisions, arch_err = self._ask_architect_disputes(p1_items)
+            if decisions is not None:
+                self._apply_architect_dispute_decisions(
+                    p1_items, decisions,
+                    fallback_repos=(active or {}).get("target_repos") or self.state.get("correction_repos"))
+
+        owner_items = []
+        for d in dispute_items:
+            did = d["id"]
+            sev = str((d.get("finding") or {}).get("severity") or "").upper()
+            if sev != "P1":
+                owner_items.append(d)
+            elif decisions is None:
+                owner_items.append(dict(d, architect_note=(
+                    f"Architect P1 dispute decision unavailable after protocol retries: {arch_err}")))
+            elif decisions[did]["decision"] == "ambiguous":
+                owner_items.append(dict(d, architect_assessment=decisions[did]["reason"]))
+        self.save()
+        if owner_items:
+            if self.state.get("correction_by_repo"):
+                self.state["blockers_need_executor"] = True
+                self.state["correction_repos"] = sorted(
+                    set(self.state.get("correction_repos") or []) | set(self.state["correction_by_repo"]))
+            self.state["pending_dispute_context"] = {"undisputed_ids": list(undisputed_ids)}
+            self.save()
+            if self.policy("independent_blockers"):
+                return self._workspace_dispute_blocker(active, owner_items, undisputed_ids)
+            self.state["pending_owner_action"] = {
+                "kind": "finding_dispute", "disputes": owner_items,
+                "undisputed_ids": list(undisputed_ids),
+                "malformed_disputes": copy.deepcopy(self.state.get("malformed_dispute_markers") or []),
+                "command": f"resolve-findings --state-dir {self.state_dir} --file <resolutions.json>"}
+            self.state["status"] = "awaiting_owner"
+            self.state["phase"] = "awaiting_owner"
+            self.event("finding_dispute_stop", ids=sorted(d["id"] for d in owner_items))
+            self.save()
+            return True
+
+        self.state.pop("pending_dispute_context", None)
+        self.state.pop("last_rejected_tree_sha256", None)
+        if self.state.get("correction_by_repo"):
+            self.state["correction_repos"] = sorted(self.state["correction_by_repo"].keys())
+            if self.state.get("checkpoints"):
+                self.state["checkpoints"][-1]["run_mode"] = "targeted"
+            clean_map = self.state.setdefault("repo_clean_executor_tree", {})
+            for rel in self.state["correction_repos"]:
+                clean_map.pop(rel, None)
+            self.state["active_attempt"] = None
+            self.state["phase"] = "executor"
+            self.state["status"] = "running"
+            self._correction_flow_signal = "continue_executor"
+        else:
+            active = self.state.get("active_attempt")
+            if isinstance(active, dict):
+                active["reviews"] = []
+                active["evidence"] = None
+                active["evidence_sha256"] = None
+                active["protocol_retries"] = {}
+                active["reviewer_modes"] = {}
+            self.state["phase"] = "checks" if self.state.get("checkpoints") else "plan"
+            self.state["status"] = "ready"
+        self.event("architect_disputes_decided", count=len(dispute_items))
+        self.save()
+        return False
+
+    def _workspace_dispute_blocker(self, active, dispute_items, undisputed_ids):
+        scope_rows = (self.state.get("scope") or {}).get("repos") or []
+        seeds = []
+        for d in dispute_items:
+            f = d.get("finding") or {}
+            loc = str(f.get("location") or f.get("file") or "")
+            frepo = f.get("repo")
+            matched = [r["repo"] for r in scope_rows
+                       if frepo == r["repo"] or (loc and (loc == r["repo"] or loc.startswith(r["repo"] + "/")))]
+            for rel in matched:
+                if rel not in seeds:
+                    seeds.append(rel)
+        if not seeds:
+            fallback = (active or {}).get("target_repos") or self.state.get("correction_repos") \
+                or [r["repo"] for r in scope_rows]
+            seeds = sorted(set(fallback))
+        blocked_repos = _m_scope.blocker_dependent_repos(scope_rows, seeds)
+        item = {"key": "finding_dispute", "kind": "finding_dispute", "disputes": dispute_items,
+                "undisputed_ids": list(undisputed_ids),
+                "malformed_disputes": copy.deepcopy(self.state.get("malformed_dispute_markers") or []),
+                "resume_repos": sorted(seeds), "affected_repos": sorted(seeds), "blocked_repos": blocked_repos,
+                "detail": "Disputed findings require an owner decision via resolve-findings (uphold or dismiss)."}
+        self._upsert_open_blocker(item)
+        self.state["pending_dispute_context"] = {"undisputed_ids": list(undisputed_ids)}
+        self.state.setdefault("dispute_history", []).append(
+            {"ids": sorted(d["id"] for d in dispute_items), "count": len(dispute_items), "at": _m_runtime.utcnow()})
+        if self.state.get("correction_by_repo"):
+            self.state["correction_repos"] = sorted(
+                set(self.state.get("correction_repos") or []) | set(self.state["correction_by_repo"]))
+        self.state["active_attempt"] = None
+        self._present_open_blockers_stop()
+        return True
 
     def _accepted_phase0_findings_prompt_block(self):
         items = (self.state or {}).get("accepted_phase0_findings") or []

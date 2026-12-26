@@ -129,13 +129,21 @@ class SingleRunMixin:
             self.state["phase"] = "executor"
             self.state["active_attempt"] = None
             self.save()
+        if self.state["status"] == "awaiting_owner" and isinstance(pend_owner, dict) \
+                and pend_owner.get("kind") in ("provider_login_required", "provider_wait_exhausted"):
+            self.state["pending_owner_action"] = None
+            self.state["status"] = "ready"
+            self.state["provider_waits"] = {}
+            self.save()
         if self.state["phase"] == "awaiting_owner" or self.state["status"] == "awaiting_owner":
             return 5
+        self._resume_saved_provider_waits()
         self.verify_interrupted_read_only()
         self._recover_interrupted_executor()
         if self.policy("read_only_auto_repeat"):
             open_exec = [i for i in self.state.get("intents", []) if i.get("kind") == "executor"
                          and i.get("status") in ("intended", "started", "reconciliation_required")
+                         and not i.get("provider_waiting")
                          and not self.retry_allowed(i["directory"])]
             if open_exec:
                 self.stop_for_interrupted_executor(open_exec[0]["directory"])
@@ -151,6 +159,9 @@ class SingleRunMixin:
             self.state["active_attempt"] = None
         if self.state["phase"] == "executor" and self.state["active_attempt"] is not None \
                 and not self.state["active_attempt"].get("parallel"):
+            active_intent = self.intent_for(self.state["active_attempt"]["executor_log"])
+            if active_intent is not None and active_intent.get("provider_waiting"):
+                return
             _m_snapshots.enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
             self.guard_git()
             marker = os.path.join(self.state_dir, self.state["active_attempt"]["executor_log"], "started")

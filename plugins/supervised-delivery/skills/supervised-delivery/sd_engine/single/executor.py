@@ -4,6 +4,7 @@ import concurrent.futures
 import copy
 import hashlib
 import os
+import threading
 import uuid
 
 from sd_engine.adapters import codex as _m_adapters_codex
@@ -122,26 +123,7 @@ class SingleExecutorMixin:
             failure = "Pi session identity could not be verified"
         return failure
 
-    def executor_turn(self, checkpoint, instruction, correction):
-        attempt_number = len(checkpoint["attempts"]) + 1
-        attempt_dir = os.path.join("checkpoints", f"{checkpoint['number']:04d}", f"attempt-{attempt_number:02d}")
-        directory = os.path.join(self.state_dir, attempt_dir, f"executor-turn-{self.state['executor_turns'] + 1:04d}")
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        manifest = checkpoint.get("required_changes")
-        if manifest is None:
-            manifest = self.state.pop("planned_required_changes", [])
-            checkpoint["required_changes"] = manifest
-        _m_files.atomic_json(os.path.join(self.state_dir, attempt_dir, "required-changes.json"), manifest)
-        self.state["active_attempt"] = {
-            "number": attempt_number, "directory": attempt_dir, "required_changes": manifest,
-            "required_change_results": None, "required_change_failures": [],
-            "executor_log": _m_files.relative_path(directory, self.state_dir),
-            "executor_stdout_sha256": None, "executor_stderr_sha256": None, "executor_process": None,
-            "executor_failure": "executor turn did not return", "checks": [], "artifacts": [], "reviews": [],
-            "evidence_revision": 0, "evidence": None, "evidence_sha256": None, "evidence_tree_sha256": None,
-            "apply_backups": {}, "retained_backups": {}, "directory_intents": {}, "check_rounds": 1,
-            "accepted_records": None,
-        }
+    def _executor_turn_prompt(self, checkpoint, manifest, instruction, correction):
         prompt = _m_verdicts.render(self.template("executor.md"), {
             "contract": _m_runtime.prompt_json_text(self.role_contract("executor")), "checkpoint": checkpoint["name"],
             "instruction": instruction, "correction": correction or "None.",
@@ -154,16 +136,89 @@ class SingleExecutorMixin:
                        + _m_runtime.prompt_json_text(self.state["pending_findings_structured"]))
         prompt += self._executor_spec_gap_prompt_block()
         prompt += self._document_executor_section_text()
-        prompt = _m_secret_guard.redact_text(prompt)
+        return _m_secret_guard.redact_text(prompt)
+
+    def _cutoff_new_session_warning(self, checkpoint_number, repo_rel=None):
+        for item in reversed(self.state.get("intents", [])):
+            if item.get("kind") != "executor":
+                continue
+            b = item.get("binding") or {}
+            if checkpoint_number is not None and b.get("checkpoint") not in (None, checkpoint_number):
+                continue
+            if repo_rel is not None and b.get("repo") not in (None, repo_rel):
+                continue
+            rec = item.get("reconciliation") or {}
+            started_marker = os.path.isfile(os.path.join(self.state_dir, item["directory"], "started"))
+            cut_off = (item.get("status") == "superseded"
+                       and "interrupt" in str((item.get("superseded") or {}).get("reason", ""))) \
+                or (rec.get("decision") == "record_failure" and started_marker)
+            if cut_off:
+                return ("PARTIAL CHANGES WARNING: the previous attempt of this call was cut off and may have left "
+                        "partial changes in the working tree. Inspect the current files first and complete or "
+                        "clean up those partial edits before making further changes.")
+        return ""
+
+    def _executor_will_resume_session(self, cli):
+        if cli == "pi":
+            return bool(self.state.get("executor_session_id"))
+        return bool(self.state.get("executor_started"))
+
+    def executor_turn(self, checkpoint, instruction, correction):
+        prev_active = self.state.get("active_attempt")
+        resume_intent = None
+        if prev_active is not None and not prev_active.get("parallel"):
+            resume_intent = next((i for i in self.state.get("intents", [])
+                                  if i.get("kind") == "executor" and i.get("directory") == prev_active.get("executor_log")
+                                  and i.get("status") in ("intended", "started", "reconciliation_required")
+                                  and i.get("provider_waiting")), None)
+        if resume_intent is not None:
+            attempt_number = prev_active["number"]
+            attempt_dir = prev_active["directory"]
+            directory = os.path.join(self.state_dir, prev_active["executor_log"])
+            manifest = prev_active.get("required_changes")
+        else:
+            attempt_number = len(checkpoint["attempts"]) + 1
+            attempt_dir = os.path.join("checkpoints", f"{checkpoint['number']:04d}", f"attempt-{attempt_number:02d}")
+            directory = os.path.join(self.state_dir, attempt_dir, f"executor-turn-{self.state['executor_turns'] + 1:04d}")
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            manifest = checkpoint.get("required_changes")
+            if manifest is None:
+                manifest = self.state.pop("planned_required_changes", [])
+                checkpoint["required_changes"] = manifest
+            _m_files.atomic_json(os.path.join(self.state_dir, attempt_dir, "required-changes.json"), manifest)
+            self.state["active_attempt"] = {
+                "number": attempt_number, "directory": attempt_dir, "required_changes": manifest,
+                "required_change_results": None, "required_change_failures": [],
+                "executor_log": _m_files.relative_path(directory, self.state_dir),
+                "executor_stdout_sha256": None, "executor_stderr_sha256": None, "executor_process": None,
+                "executor_failure": "executor turn did not return", "checks": [], "artifacts": [], "reviews": [],
+                "evidence_revision": 0, "evidence": None, "evidence_sha256": None, "evidence_tree_sha256": None,
+                "apply_backups": {}, "retained_backups": {}, "directory_intents": {}, "check_rounds": 1,
+                "accepted_records": None,
+            }
         prompt_path = os.path.join(directory, "prompt.txt")
-        _m_files.secure_write(prompt_path, prompt)
+        if resume_intent is not None and os.path.isfile(prompt_path):
+            with open(prompt_path, encoding="utf-8") as stream:
+                prompt = stream.read()
+        else:
+            prompt = self._executor_turn_prompt(checkpoint, manifest, instruction, correction)
         executor = self.contract["executor"]
         cli = _m_adapters_common.role_cli(executor, "executor")
-        binding = {"checkpoint": checkpoint["number"], "attempt": attempt_number,
-                   "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+        if not self._executor_will_resume_session(cli) and resume_intent is None:
+            warning = self._cutoff_new_session_warning(checkpoint["number"])
+            if warning:
+                prompt += "\n\n" + warning
+        if resume_intent is None or not os.path.isfile(prompt_path):
+            _m_files.secure_write(prompt_path, prompt)
         stdin_text = None
         output_path = None
-        if cli == "codex":
+        if resume_intent is not None:
+            intent = resume_intent
+            command = list(resume_intent.get("argv") or [])
+            if cli == "codex":
+                output_path = os.path.join(directory, "last-message.fifo")
+                stdin_text = prompt
+        elif cli == "codex":
             command = list(executor["command"])
             resumed = self.state["executor_started"]
             if resumed:
@@ -206,7 +261,10 @@ class SingleExecutorMixin:
             command = list(executor["command"]) + _m_adapters_pi._pi_common_flags(executor) + [
                 "--tools", "read,bash,edit,write,grep,find,ls", "--no-mcp", "--session-dir", pi_session_dir,
                 "--session-id", pi_session_id, "--", _m_runtime.prompt_argument(prompt, prompt_path, "executor")]
-        intent = self.admit_call("executor", "", directory, command, binding)
+        if resume_intent is None:
+            binding = {"checkpoint": checkpoint["number"], "attempt": attempt_number,
+                       "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+            intent = self.admit_call("executor", "", directory, command, binding)
         self.state["status"] = "running"
         self.save()
 
@@ -217,11 +275,14 @@ class SingleExecutorMixin:
 
         executor_timeout = min(executor.get("timeout_seconds", 3600), self.remaining_seconds())
         with _m_files.FileLock(os.path.join(self.state_dir, "executor.lock")):
-            result = _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.json"),
-                                 os.path.join(directory, "stderr.log"), executor_timeout, stdin_text=stdin_text,
-                                 lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
-                                 start_marker=os.path.join(directory, "started"),
-                                 home=None if cli == "pi" else executor["home"])
+            result = self._run_model_process(
+                cli, executor, os.path.join(directory, "stdout.json"), os.path.join(directory, "stderr.log"),
+                lambda: _m_process.run_process(
+                    command, self.repository, os.path.join(directory, "stdout.json"),
+                    os.path.join(directory, "stderr.log"), executor_timeout, stdin_text=stdin_text,
+                    lock_fd=self.repository_lock.stream.fileno(), aux_path=output_path, on_start=mark_started,
+                    start_marker=os.path.join(directory, "started"),
+                    home=None if cli == "pi" else executor["home"]), intent=intent)
         if cli == "codex":
             message = _m_secret_guard.redact_malformed_text(result.pop("aux_output").decode("utf-8", errors="replace"))
             last_message = os.path.join(directory, "last-message.txt")
@@ -628,6 +689,9 @@ class SingleExecutorMixin:
         self.save()
         timeouts = [min(executor.get("timeout_seconds", 3600), self.remaining_seconds()) for _lane in lanes]
 
+        active_processes = []
+        abort_event = threading.Event()
+
         def run_lane(index):
             lane = lanes[index]
             lane_abs = os.path.join(self.state_dir, lane["executor_log"])
@@ -637,18 +701,38 @@ class SingleExecutorMixin:
                 intent["status"] = "started"
                 lane["started"] = True
 
-            return _m_process.run_process(lane["argv"], self.repository, os.path.join(lane_abs, "stdout.json"),
-                               os.path.join(lane_abs, "stderr.log"), timeouts[index], stdin_text=lane_stdin[index],
-                               lock_fd=self.repository_lock.stream.fileno(), aux_path=lane_aux[index],
-                               on_start=mark_started_no_save, start_marker=os.path.join(lane_abs, "started"),
-                               home=None if cli == "pi" else executor["home"])
+            result = self._run_model_process(
+                cli, executor, os.path.join(lane_abs, "stdout.json"), os.path.join(lane_abs, "stderr.log"),
+                lambda: _m_process.run_process(
+                    lane["argv"], self.repository, os.path.join(lane_abs, "stdout.json"),
+                    os.path.join(lane_abs, "stderr.log"), timeouts[index], stdin_text=lane_stdin[index],
+                    lock_fd=self.repository_lock.stream.fileno(), aux_path=lane_aux[index],
+                    on_start=mark_started_no_save, start_marker=os.path.join(lane_abs, "started"),
+                    home=None if cli == "pi" else executor["home"], active_processes=active_processes),
+                intent=intent, abort_event=abort_event)
+            if abort_event.is_set():
+                raise _m_errors.Interrupted("parallel executor wave interrupted")
+            return result
 
         results = [None] * len(lanes)
+        pool = None
         with _m_files.FileLock(os.path.join(self.state_dir, "executor.lock")):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes)) as pool:
-                futures = [pool.submit(run_lane, index) for index in range(len(lanes))]
-                for index, future in enumerate(futures):
-                    results[index] = future.result()
+            try:
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes))
+                futures = {pool.submit(run_lane, index): index for index in range(len(lanes))}
+                for future in concurrent.futures.as_completed(futures):
+                    results[futures[future]] = future.result()
+            except BaseException:
+                abort_event.set()
+                for proc in list(active_processes):
+                    try:
+                        _m_process.terminate_process(proc)
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True)
         self.guard_secret_files("executor")
         _, changes = _m_snapshots.enforce_allowed(self.repository, self.baseline, self.contract["allowed_writes"], snapshot=self.snapshot_for)
         self.guard_git()

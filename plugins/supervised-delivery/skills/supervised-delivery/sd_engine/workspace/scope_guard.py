@@ -223,10 +223,14 @@ class WorkspaceScopeGuardMixin:
         self.state["non_scope_status_baseline"] = {
             e["path"]: _m_gitrepo.repo_status_porcelain(os.path.realpath(os.path.join(self.workspace_root, e["path"])))
             for e in self.state.get("inventory") or [] if e["path"] not in scope_set}
+        has_red_blocker = any(b.get("kind") == "baseline_checks_red"
+                              for b in self.state.get("open_blockers") or [])
+        need_baseline = (not self.state.get("baseline_checks_done")) or has_red_blocker \
+            or self.policy("preapproval_baseline")
         if self.state.get("phase0_pipeline_version") == 2 \
                 and (self.state.get("chief_acceptance") or self.state.get("owner_phase0_override")) \
-                and not self.state.get("baseline_checks_done") and not self.state.get("checkpoints"):
-            code = self.run_baseline_checks()
+                and need_baseline and (not self.state.get("checkpoints") or has_red_blocker):
+            code = self.run_baseline_checks(force_rerun_red=has_red_blocker)
             if code is not None:
                 return code
         self.state.update({"phase": "plan", "status": "ready"})

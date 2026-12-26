@@ -319,8 +319,11 @@ class SingleControllerMixin:
             raise _m_errors.DeliveryError("needs_authorization response needs the exact required_action")
 
     def guard_controller_interruptions(self):
+        provider_wait_abs = {os.path.join(self.state_dir, i["directory"])
+                             for i in self.state.get("intents", []) if i.get("provider_waiting")}
         for intent in self.state.setdefault("controller_intents", []):
-            if self.retry_allowed(intent["directory"]):
+            if self.retry_allowed(intent["directory"]) \
+                    or os.path.join(self.state_dir, intent["directory"]) in provider_wait_abs:
                 continue
             if not os.path.isfile(os.path.join(self.state_dir, intent["directory"], "process.json")):
                 raise _m_errors.DeliveryError("a previous controller exit status is unknown after interruption; "
@@ -331,6 +334,7 @@ class SingleControllerMixin:
         with os.scandir(turns) as entries:
             for entry in entries:
                 if entry.name.startswith("controller-") and entry.is_dir(follow_symlinks=False) \
+                        and entry.path not in provider_wait_abs \
                         and os.path.lexists(os.path.join(entry.path, "started")) \
                         and not self.retry_allowed(entry.path) \
                         and not os.path.isfile(os.path.join(entry.path, "process.json")):
@@ -370,8 +374,12 @@ class SingleControllerMixin:
 
     def controller_turn(self, phase, evidence=None, evidence_sha256=None):
         self.guard_controller_interruptions()
+        wait_intent = next((i for i in reversed(self.state.get("intents", []))
+                            if i.get("kind") == "controller" and i.get("provider_waiting")
+                            and i.get("status") in ("intended", "started", "reconciliation_required")), None)
         number = self.state["controller_turns"] + 1
-        directory = os.path.join(self.state_dir, "turns", f"controller-{number:04d}")
+        directory = os.path.join(self.state_dir, wait_intent["directory"]) if wait_intent is not None \
+            else os.path.join(self.state_dir, "turns", f"controller-{number:04d}")
         os.makedirs(directory, mode=0o700, exist_ok=True)
         binding = self.controller_binding(phase, evidence_sha256)
         _m_files.atomic_json(os.path.join(directory, "request.json"), binding)
@@ -456,10 +464,17 @@ class SingleControllerMixin:
             else:
                 command += ["--sandbox", "read-only", "-C", self.repository, "--color", "never"]
             command += ["--json", "--output-last-message", aux_path, "-"]
-        intent = self.admit_call("controller", "", directory, command, binding)
-        self.state.setdefault("controller_intents", []).append(
-            {"number": number, "intent_id": intent["intent_id"],
-             "directory": _m_files.relative_path(directory, self.state_dir), "binding": binding})
+        if wait_intent is not None:
+            intent = wait_intent
+            command = list(intent.get("argv") or command)
+            if "--output-last-message" in command:
+                aux_path = command[command.index("--output-last-message") + 1]
+                stdin_text = prompt
+        else:
+            intent = self.admit_call("controller", "", directory, command, binding)
+            self.state.setdefault("controller_intents", []).append(
+                {"number": number, "intent_id": intent["intent_id"],
+                 "directory": _m_files.relative_path(directory, self.state_dir), "binding": binding})
         self.state["status"] = "running"
         self.save()
         before = self.snapshot_for(self.repository)
@@ -470,11 +485,15 @@ class SingleControllerMixin:
             self.save()
 
         controller_timeout = min(controller.get("timeout_seconds", 3600), self.remaining_seconds())
-        result = _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.jsonl"),
-                             os.path.join(directory, "stderr.log"), controller_timeout, stdin_text=stdin_text,
-                             lock_fd=self.repository_lock.stream.fileno(), aux_path=aux_path, on_start=mark_started,
-                             start_marker=os.path.join(directory, "started"),
-                             home=None if cli == "pi" else controller["home"])
+        def do_controller_run():
+            return _m_process.run_process(command, self.repository, os.path.join(directory, "stdout.jsonl"),
+                                 os.path.join(directory, "stderr.log"), controller_timeout, stdin_text=stdin_text,
+                                 lock_fd=self.repository_lock.stream.fileno(), aux_path=aux_path, on_start=mark_started,
+                                 start_marker=os.path.join(directory, "started"),
+                                 home=None if cli == "pi" else controller["home"])
+
+        result = self._run_model_process(cli, controller, os.path.join(directory, "stdout.jsonl"),
+                                         os.path.join(directory, "stderr.log"), do_controller_run, intent=intent)
         result.update({"argv": command, "cwd": self.repository, "stdout": _m_files.relative_path(directory, self.state_dir) + "/stdout.jsonl",
                        "stderr": _m_files.relative_path(directory, self.state_dir) + "/stderr.log"})
         if cli == "codex":

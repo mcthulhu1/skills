@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import uuid
 
 from sd_engine.adapters import common as _m_adapters_common
@@ -19,6 +20,7 @@ from sd_engine import process as _m_process
 from sd_engine import runtime as _m_runtime
 from sd_engine import scope as _m_scope
 from sd_engine import secret_guard as _m_secret_guard
+from sd_engine.single.init import _state_lock_for
 from sd_engine import verdicts as _m_verdicts
 from sd_engine import spec_gaps as sd_spec_gaps
 
@@ -47,7 +49,9 @@ class WorkspaceExecutorMixin:
         scope_repos = self.state["scope"]["repos"]
         scope_map = {r["repo"]: r for r in scope_repos}
         base_waves = _m_scope.topological_waves(scope_repos)
-        correction = self.state.get("correction_repos")
+        blocked = self._blocked_repo_set() if self.policy("independent_blockers") else set()
+        corr_union = set(self.state.get("correction_repos") or []) | set((self.state.get("correction_by_repo") or {}).keys())
+        correction = sorted(corr_union - blocked) or None
         if correction:
             wave_sets = [w for w in base_waves]
             targets_all = set(correction)
@@ -82,7 +86,8 @@ class WorkspaceExecutorMixin:
         next_wave = None
         for wave in base_waves:
             pending_in_wave = [r for r in wave
-                               if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"]
+                               if (self.state.get("repo_progress") or {}).get(r, {}).get("status") != "completed"
+                               and r not in blocked]
             if pending_in_wave:
                 next_wave = pending_in_wave
                 break
@@ -125,6 +130,9 @@ class WorkspaceExecutorMixin:
             self.state["status"] = "running"
             self.save()
             return None
+
+        if self.state.get("open_blockers") and self.policy("independent_blockers"):
+            return self._present_open_blockers_stop()
 
         scope_check_union = {c for r in scope_repos for c in r["checks"]}
         scope_repo_set = set(scope_map)
@@ -380,18 +388,56 @@ class WorkspaceExecutorMixin:
             self.state.setdefault("ignored_scope_requests", []).extend(ignored)
         return candidates
 
+    def _executor_run_after_lanes(self, checkpoint, active, lane_out, targets, expansions=None, pop_arch_pending=True):
+        if pop_arch_pending:
+            self.state.pop("architect_upheld_pending", None)
+        by_repo = self.state.get("correction_by_repo") or {}
+        run_targets = set(active.get("target_repos") or targets)
+        for ln in lane_out:
+            if ln.get("repo") in run_targets and not ln.get("executor_failure") \
+                    and not ((ln.get("spec_gap_report") or {}).get("gaps") or []):
+                by_repo.pop(ln["repo"], None)
+        self.state["correction_by_repo"] = by_repo
+        self.save()
+        if self._executor_run_spec_gap_stop(lane_out, targets):
+            return 5
+        disp_out = self._executor_run_dispute_stop(active, lane_out)
+        if disp_out == "stop" or disp_out is True:
+            return 5
+        if disp_out == "executor":
+            self.state.update({"phase": "executor", "status": "running"})
+            self.save()
+            return None
+        if expansions:
+            return self._executor_run_scope_expansion_stop(expansions)
+
+        self.state["phase"] = "checks"
+        self.state["status"] = "running"
+        self.save()
+        return None
+
     def phase_executor_run(self):
         checkpoint = self.state["checkpoints"][-1]
         if self.check_scope_drift_or_stop():
             return 5
         scope_map = {r["repo"]: r for r in self.state["scope"]["repos"]}
         mode = checkpoint.get("run_mode") or checkpoint.get("base_run_mode") or "wave"
-        targets = self._executor_run_select_targets(checkpoint, scope_map, mode)
+        blocked = self._blocked_repo_set()
+        targets = [r for r in self._executor_run_select_targets(checkpoint, scope_map, mode) if r not in blocked]
         if not targets:
             self.state["phase"] = "plan"
             self.state["status"] = "running"
             self.save()
             return None
+
+        existing = self.state.get("active_attempt")
+        if existing is not None and existing.get("lanes_finished") and existing.get("lanes"):
+            lane_out = existing["lanes"]
+            failures = [ln["executor_failure"] for ln in lane_out if ln.get("executor_failure")]
+            existing["executor_failure"] = existing.get("executor_failure") or ("; ".join(failures) if failures else None)
+            return self._executor_run_after_lanes(
+                checkpoint, existing, lane_out, existing.get("target_repos") or targets,
+                pop_arch_pending=False)
 
         verify_repos = sorted(set(targets) | {
             r for r in checkpoint["repos"]
@@ -415,6 +461,7 @@ class WorkspaceExecutorMixin:
         active, lanes, prepared = self._executor_run_prepare_lanes(checkpoint, targets, verify_repos, mode, scope_map)
         lane_out, expansions, failures, turn_guard = self._executor_run_execute_lanes(
             checkpoint, active, lanes, prepared, targets)
+        self.state.pop("architect_upheld_pending", None)
         active["lanes"] = lane_out
         active["lanes_finished"] = True
         self.state["last_executor_lanes"] = copy.deepcopy(lane_out)
@@ -433,18 +480,7 @@ class WorkspaceExecutorMixin:
         self.guard_git()
         self.guard_secret_files("executor")
         self.save()
-
-        if self._executor_run_spec_gap_stop(lane_out, targets):
-            return 5
-        if self._executor_run_dispute_stop(active, lane_out):
-            return 5
-        if expansions:
-            return self._executor_run_scope_expansion_stop(expansions)
-
-        self.state["phase"] = "checks"
-        self.state["status"] = "running"
-        self.save()
-        return None
+        return self._executor_run_after_lanes(checkpoint, active, lane_out, targets, expansions=expansions)
 
     def _executor_run_select_targets(self, checkpoint, scope_map, mode):
         if mode == "targeted":
@@ -476,7 +512,7 @@ class WorkspaceExecutorMixin:
                                | set(self.contract["workspace_config"]["wave_gate_checks"]))
             active = self.new_active_attempt(checkpoint, targets, check_ids, final_stage=False)
             active["verify_repos"] = verify_repos
-            correction = self.state.get("pending_correction")
+            correction = self._executor_correction_with_architect()
             if mode == "targeted" and checkpoint.get("base_run_mode") == "final":
                 prior_review = self._last_evidence_attempt(checkpoint)
                 base_corr = (prior_review or {}).get("correction")
@@ -487,7 +523,8 @@ class WorkspaceExecutorMixin:
                     correction = base_corr
             lanes = []
             for index, repo_rel in enumerate(targets):
-                lane = self.build_executor_lane(repo_rel, checkpoint, active, index, correction)
+                lane = self.build_executor_lane(
+                    repo_rel, checkpoint, active, index, self._lane_correction_text(repo_rel, base=correction))
                 lane_abs = os.path.join(self.state_dir, lane["directory"])
                 prompt = open(os.path.join(lane_abs, "prompt.txt"), encoding="utf-8").read()
                 binding = {"checkpoint": checkpoint["number"], "attempt": active["number"], "lane": index,
@@ -512,8 +549,9 @@ class WorkspaceExecutorMixin:
                                     if i.get("intent_id") == meta.get("intent_id")), None)
                 if meta_intent is not None and self.policy("read_only_auto_repeat") \
                         and (meta_intent.get("reconciliation") or {}).get("decision") == "record_failure":
-                    lane = self.build_executor_lane(meta["repo"], checkpoint, active, index,
-                                                    self.state.get("pending_correction"))
+                    lane = self.build_executor_lane(
+                        meta["repo"], checkpoint, active, index,
+                        self._executor_correction_with_architect(meta["repo"]))
                     priv[index] = {"stdin_text": lane.get("stdin_text"), "aux_path": lane.get("aux_path")}
                     rebuilt = True
                 else:
@@ -549,7 +587,7 @@ class WorkspaceExecutorMixin:
         active["lanes"] = [{k: v for k, v in lane.items() if k not in ("stdin_text", "aux_path")}
                            for lane in lanes]
 
-        def run_lane(index):
+        def run_lane(index, active_processes=None, abort_event=None):
             lane = lanes[index]
             lane_abs = os.path.join(self.state_dir, lane["directory"])
             intent = intents[index]
@@ -557,12 +595,19 @@ class WorkspaceExecutorMixin:
             def mark_started_no_save():
                 intent["status"] = "started"
 
-            return _m_process.run_process(lane["argv"], lane["cwd"], os.path.join(lane_abs, "stdout.json"),
-                               os.path.join(lane_abs, "stderr.log"), timeouts[index],
-                               stdin_text=lane.get("stdin_text"), lock_fd=self.repository_lock.stream.fileno(),
-                               aux_path=lane.get("aux_path"), on_start=mark_started_no_save,
-                               start_marker=os.path.join(lane_abs, "started"),
-                               home=None if cli == "pi" else executor["home"])
+            result = self._run_model_process(
+                cli, executor, os.path.join(lane_abs, "stdout.json"), os.path.join(lane_abs, "stderr.log"),
+                lambda: _m_process.run_process(
+                    lane["argv"], lane["cwd"], os.path.join(lane_abs, "stdout.json"),
+                    os.path.join(lane_abs, "stderr.log"), timeouts[index],
+                    stdin_text=lane.get("stdin_text"), lock_fd=self.repository_lock.stream.fileno(),
+                    aux_path=lane.get("aux_path"), on_start=mark_started_no_save,
+                    start_marker=os.path.join(lane_abs, "started"),
+                    home=None if cli == "pi" else executor["home"],
+                    active_processes=active_processes), intent=intent, abort_event=abort_event)
+            if abort_event is not None and abort_event.is_set():
+                raise _m_errors.Interrupted("executor wave interrupted")
+            return result
 
         turn_guard = self.state.get("active_attempt", {}).get("turn_isolation_guard") if prepared else None
         if turn_guard is None:
@@ -621,26 +666,64 @@ class WorkspaceExecutorMixin:
                 intent = intents[index]
                 retryable = intent.get("status") == "reconciled" \
                     and (intent.get("reconciliation") or {}).get("decision") == "allow_retry"
-                if not retryable:
+                if not retryable and not intent.get("provider_waiting"):
                     raise _m_errors.DeliveryError(
                         f"workspace lane executor intent {intent['intent_id']} for {lane['repo']} has unknown or closed "
                         "outcome without a verified saved lane result; owner reconciliation is required before repeating")
             to_run.append(index)
 
-        results = [None] * len(lanes)
         if to_run:
             with _m_files.FileLock(os.path.join(self.state_dir, "executor.lock")):
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(to_run))) as pool:
-                    futures = {pool.submit(run_lane, i): i for i in to_run}
-                    for future, index in futures.items():
-                        results[index] = future.result()
-                        lane_obj, req = self.complete_workspace_lane(lanes[index], intents[index], results[index])
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(to_run)))
+                active_processes = []
+                abort_event = threading.Event()
+                try:
+                    futures = {pool.submit(run_lane, i, active_processes, abort_event): i for i in to_run}
+                    for future in concurrent.futures.as_completed(futures):
+                        index = futures[future]
+                        result = future.result()
+                        lane_obj, req = self.complete_workspace_lane(lanes[index], intents[index], result)
                         lane_public = {k: v for k, v in lane_obj.items() if k not in ("stdin_text", "aux_path")}
-                        lane_public_by_index[index] = lane_public
-                        expansions_by_index[index] = req
-                        active["lanes"][index] = lane_public
-                        self.save()
+                        with _state_lock_for(self):
+                            lane_public_by_index[index] = lane_public
+                            expansions_by_index[index] = req
+                            active["lanes"][index] = lane_public
+                            self.save()
+                except BaseException:
+                    abort_event.set()
+                    for proc in list(active_processes):
+                        try:
+                            _m_process.terminate_process(proc)
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    pool.shutdown(wait=True)
         return lane_public_by_index, expansions_by_index
+
+    def _narrow_active_for_blocked(self, active, targets):
+        blocked = self._blocked_repo_set()
+        verify = [r for r in (active.get("verify_repos") or targets) if r not in blocked]
+        if not verify:
+            return False
+        scope_map = {r["repo"]: r for r in self.state["scope"]["repos"]}
+        active["target_repos"] = [r for r in (active.get("target_repos") or targets) if r not in blocked]
+        active["verify_repos"] = sorted(set(verify))
+        active["lanes"] = [ln for ln in (active.get("lanes") or []) if ln.get("repo") not in blocked]
+        check_ids = {c for r in active["verify_repos"] for c in scope_map[r]["checks"]}
+        gate_ids = self.contract["workspace_config"].get("wave_gate_checks") or []
+        eff = {c["id"]: c for c in self.effective_checks()}
+        for gid in gate_ids:
+            gc = eff.get(gid) or {}
+            grepo = gc.get("repo")
+            grel = _m_runtime.resolve_repo_name(grepo, self.state.get("inventory") or []) if grepo else None
+            if not grepo or grepo in ("<workspace>", ".") or grel in active["verify_repos"]:
+                check_ids.add(gid)
+        active["check_ids"] = sorted(check_ids)
+        active["executor_failure"] = "; ".join(
+            f"{ln['repo']}: {ln['executor_failure']}" for ln in active["lanes"] if ln.get("executor_failure")) or None
+        self.save()
+        return True
 
     def _executor_run_spec_gap_stop(self, lane_out, targets):
         if self.policy("spec_gap_stop"):
@@ -659,6 +742,31 @@ class WorkspaceExecutorMixin:
                     all_gaps, self.state.get("spec_gap_answers"))
                 if already:
                     self._note_repeat_spec_gaps(already)
+                if unanswered and self.policy("independent_blockers"):
+                    scope_rows = self.state["scope"]["repos"]
+                    matrix_rows = self.state.get("contract_matrix") or []
+                    seeds = {g["repo"] for g in unanswered if g.get("repo")}
+                    for g in unanswered:
+                        for ref in g.get("blocked_rows") or []:
+                            rid = sd_spec_gaps.resolve_row_id(ref, matrix_rows)
+                            mrow = next((r for r in matrix_rows if r.get("id") == rid), None)
+                            seeds.update(mrow.get("repos") or [] if mrow else [])
+                    blocked_repos = _m_scope.blocker_dependent_repos(scope_rows, sorted(seeds))
+                    lane_repos = sorted({g["repo"] for g in unanswered if g.get("repo")})
+                    item = {"key": "spec_gap", "kind": "spec_gap", "gaps": unanswered,
+                            "resume_repos": lane_repos or sorted(targets),
+                            "affected_repos": sorted(seeds), "blocked_repos": blocked_repos,
+                            "detail": "Spec gap blocks only the affected repositories; answer via answer-spec-gap."}
+                    self._upsert_open_blocker(item)
+                    open_gap_item = next(b for b in self.state["open_blockers"] if b.get("key") == "spec_gap")
+                    self.state["pending_spec_gaps"] = copy.deepcopy(open_gap_item["gaps"])
+                    self.state["gap_resume_repos"] = sorted(
+                        set(self.state.get("gap_resume_repos") or []) | set(item["resume_repos"]))
+                    if self._narrow_active_for_blocked(self.state["active_attempt"], targets):
+                        return False
+                    self.state["active_attempt"] = None
+                    self._present_open_blockers_stop()
+                    return True
                 if unanswered:
                     self.state["pending_spec_gaps"] = copy.deepcopy(unanswered)
                     self.state["active_attempt"] = None
@@ -676,6 +784,7 @@ class WorkspaceExecutorMixin:
         return False
 
     def _executor_run_dispute_stop(self, active, lane_out):
+        self._correction_flow_signal = None
         if self.policy("review_convergence"):
             texts = []
             for lane_public in lane_out:
@@ -686,8 +795,10 @@ class WorkspaceExecutorMixin:
             if self._dispute_and_unchanged_check(
                     self.workspace_root, "\n".join(texts),
                     bool(active.get("executor_failure")), active):
-                return True
-        return False
+                return "stop"
+            if self._correction_flow_signal == "continue_executor":
+                return "executor"
+        return None
 
     def _executor_run_scope_expansion_stop(self, expansions):
         suggested_repos = []

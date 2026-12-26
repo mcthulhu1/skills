@@ -7,6 +7,7 @@ import sys
 import uuid
 
 _m_adapters_codex = sys.modules[__name__]
+from sd_engine.adapters import common as _m_adapters_common
 from sd_engine import errors as _m_errors
 from sd_engine import runtime as _m_runtime
 from sd_engine import snapshots as _m_snapshots
@@ -31,8 +32,11 @@ def parse_codex_bytes(data, last_message_bytes):
         valid_thread = False
     if not valid_thread:
         raise _m_errors.DeliveryError("Codex thread.started needs a valid UUID thread_id")
-    failures = [event for event in events if isinstance(event, dict)
-                and event.get("type") in ("turn.failed", "error")]
+    last_completed_idx = max((i for i, e in enumerate(events)
+                              if isinstance(e, dict) and e.get("type") == "turn.completed"), default=-1)
+    failures = [event for i, event in enumerate(events) if isinstance(event, dict)
+                and (event.get("type") == "turn.failed"
+                     or (event.get("type") == "error" and i > last_completed_idx))]
     completions = sum(isinstance(event, dict) and event.get("type") == "turn.completed" for event in events)
     try:
         message = last_message_bytes.decode("utf-8")
@@ -183,3 +187,147 @@ def codex_delegation_metrics(identity_path, stdout_path, final_usage, duration_s
         "model_context_window": last_info.get("model_context_window"),
         "duration_seconds": duration_seconds,
     }
+
+
+
+def _codex_event_error_info(event):
+    err = event.get("error") if isinstance(event.get("error"), dict) else {}
+    merged = dict(err)
+    for key in ("codex_error_info", "code", "status", "http_status", "status_code", "name",
+                "resets_at", "reset_at", "retry_after_ms", "retryAfterMs", "retry_after", "retry_after_seconds"):
+        if key not in merged and key in event:
+            merged[key] = event[key]
+    ci = merged.get("codex_error_info")
+    ci_dict = ci if isinstance(ci, dict) else {}
+    code = (ci if isinstance(ci, str) else None) or ci_dict.get("type") or ci_dict.get("code") or merged.get("code")
+    status = merged.get("status") or merged.get("http_status") or merged.get("status_code") or ci_dict.get("status")
+    kind_hint = merged.get("type") if merged.get("type") in ("quota", "rate_limit", "outage", "auth") else None
+    kind = _m_adapters_common.classify_provider_error_fields(
+        code=code, status=status, kind_hint=kind_hint, name=merged.get("name"))
+    if kind is None:
+        return None
+    wait = _m_adapters_common.provider_wait_fields(merged)
+    ci_wait = _m_adapters_common.provider_wait_fields(ci_dict)
+    for wkey in ("retry_after_ms", "reset_at"):
+        if wait.get(wkey) is None and ci_wait.get(wkey) is not None:
+            wait[wkey] = ci_wait[wkey]
+    msg = merged.get("message") if isinstance(merged.get("message"), str) else event.get("message")
+    return _m_adapters_common.make_provider_error(kind, code=code, status=status, message=msg, wait_fields=wait)
+
+
+def _codex_rollout_error_info(home, thread_id, since):
+    if not home or not thread_id:
+        return None
+    sessions_root = os.path.join(home, "sessions")
+    if not os.path.isdir(sessions_root):
+        return None
+    paths = []
+    for directory, dirs, files in os.walk(sessions_root, followlinks=False):
+        for name in files:
+            if name.startswith("rollout-") and name.endswith(".jsonl") and thread_id in name:
+                paths.append(os.path.join(directory, name))
+    last_info = None
+    for path in sorted(paths):
+        try:
+            if os.path.getsize(path) > _m_runtime.MAX_SESSION_BYTES:
+                continue
+            with open(path, encoding="utf-8", errors="replace") as stream:
+                lines = stream.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if '"error"' not in line and "codex_error_info" not in line and "turn.failed" not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            raw_ts = rec.get("timestamp")
+            ts = _m_adapters_common.provider_epoch_seconds(raw_ts) if raw_ts is not None else None
+            if ts is not None and since is not None and ts < float(since) - 2.0:
+                continue
+            payloads = []
+            if rec.get("type") == "event_msg" and isinstance(rec.get("payload"), dict):
+                p = rec["payload"]
+                if p.get("type") in ("error", "turn_failed") or "codex_error_info" in p \
+                        or isinstance(p.get("error"), dict):
+                    payloads.append(p)
+            elif rec.get("type") in ("turn.failed", "error"):
+                payloads.append(rec)
+            for p in payloads:
+                info = _codex_event_error_info(p)
+                if info is None and isinstance(p.get("error"), dict):
+                    info = _codex_event_error_info(p["error"])
+                if info is None:
+                    msg = p.get("message") if isinstance(p.get("message"), str) else None
+                    kind = _m_adapters_common.provider_error_text_kind(msg)
+                    if kind:
+                        info = _m_adapters_common.make_provider_error(
+                            kind, message=msg, wait_fields=_m_adapters_common.provider_wait_fields(p))
+                if info is not None:
+                    last_info = info
+    return last_info
+
+
+def _codex_thread_id_from_argv(argv):
+    if isinstance(argv, list) and "resume" in argv:
+        idx = argv.index("resume")
+        if idx + 1 < len(argv):
+            try:
+                return str(uuid.UUID(argv[idx + 1]))
+            except (ValueError, AttributeError):
+                return None
+    return None
+
+
+def provider_error_from_logs(stdout_path, stderr_path=None, home=None, since=None, argv=None, result=None):
+    try:
+        with open(stdout_path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 4 * 1024 * 1024))
+            raw = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    events = []
+    for line in raw.splitlines():
+        if line.strip() and line.lstrip().startswith("{"):
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                events.append(ev)
+    last_comp = max((i for i, e in enumerate(events) if e.get("type") == "turn.completed"), default=-1)
+    if result is not None and result.get("exit_code") == 0 and not result.get("timed_out") and last_comp >= 0:
+        return None
+    candidates = [e for i, e in enumerate(events)
+                  if i > last_comp and e.get("type") in ("turn.failed", "error", "thread.error")]
+    thread_id = next((e.get("thread_id") for e in reversed(events)
+                      if e.get("type") == "thread.started" and isinstance(e.get("thread_id"), str)), None) \
+        or _codex_thread_id_from_argv(argv)
+    rollout_info = _codex_rollout_error_info(home, thread_id, since)
+    if not candidates:
+        if result is not None and result.get("exit_code") != 0:
+            return rollout_info
+        return None
+    ev = candidates[-1]
+    info = _codex_event_error_info(ev)
+    if info is None and rollout_info is not None:
+        info = dict(rollout_info)
+    if info is None:
+        msg = ev.get("message") if isinstance(ev.get("message"), str) else None
+        if msg is None and isinstance(ev.get("error"), dict):
+            msg = ev["error"].get("message") if isinstance(ev["error"].get("message"), str) else None
+        kind = _m_adapters_common.provider_error_text_kind(msg)
+        if kind:
+            holder = ev.get("error") if isinstance(ev.get("error"), dict) else ev
+            info = _m_adapters_common.make_provider_error(
+                kind, message=msg, wait_fields=_m_adapters_common.provider_wait_fields(holder))
+    if info is not None and rollout_info is not None:
+        for key in ("retry_after_ms", "reset_at"):
+            if info.get(key) is None and rollout_info.get(key) is not None:
+                info[key] = rollout_info[key]
+    return info

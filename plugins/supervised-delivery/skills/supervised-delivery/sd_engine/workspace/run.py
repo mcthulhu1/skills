@@ -1,5 +1,6 @@
 """WorkspaceDelivery mixin for the workspace run state machine and report."""
 
+import copy
 import hashlib
 import os
 import shlex
@@ -8,10 +9,97 @@ from sd_engine import contract as _m_contract
 from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
 from sd_engine import runtime as _m_runtime
+from sd_engine import scope as _m_scope
 
 
 
 class WorkspaceRunMixin:
+    def _blocked_repo_set(self):
+        if not self.policy("independent_blockers"):
+            return set()
+        return {r for b in (self.state.get("open_blockers") or []) for r in (b.get("blocked_repos") or [])}
+
+    def _unblocked_pending_repos(self):
+        blocked = self._blocked_repo_set()
+        progress = self.state.get("repo_progress") or {}
+        return sorted(row["repo"] for row in (self.state.get("scope") or {}).get("repos") or []
+                      if row["repo"] not in blocked
+                      and (progress.get(row["repo"]) or {}).get("status") != "completed")
+
+    def _upsert_open_blocker(self, item):
+        items = list(self.state.get("open_blockers") or [])
+        existing_idx = next((idx for idx, b in enumerate(items) if b.get("key") == item.get("key")), None)
+        if existing_idx is not None:
+            prev = items[existing_idx]
+            merged = dict(prev)
+            merged.update({k: copy.deepcopy(v) for k, v in item.items() if k not in ("gaps", "disputes")})
+            if item["kind"] == "spec_gap":
+                gaps = []
+                for g in (prev.get("gaps") or []) + (item.get("gaps") or []):
+                    if not any(" ".join(x["question"].lower().split()) == " ".join(g["question"].lower().split())
+                               for x in gaps):
+                        gaps.append(copy.deepcopy(g))
+                merged["gaps"] = gaps
+            if item["kind"] == "finding_dispute":
+                ds = []
+                for d in (prev.get("disputes") or []) + (item.get("disputes") or []):
+                    if not any(x["id"] == d["id"] for x in ds):
+                        ds.append(copy.deepcopy(d))
+                merged["disputes"] = ds
+            merged["blocked_repos"] = sorted(set(prev.get("blocked_repos") or []) | set(item.get("blocked_repos") or []))
+            merged["resume_repos"] = sorted(set(prev.get("resume_repos") or []) | set(item.get("resume_repos") or []))
+            merged["affected_repos"] = sorted(set(prev.get("affected_repos") or []) | set(item.get("affected_repos") or []))
+            items[existing_idx] = merged
+            item = merged
+        else:
+            items.append(copy.deepcopy(item))
+        self.state["open_blockers"] = items
+        spec_gaps = []
+        disputes = []
+        for b in items:
+            if b["kind"] == "spec_gap":
+                for g in b.get("gaps") or []:
+                    if not any(x["question"] == g["question"] for x in spec_gaps):
+                        spec_gaps.append(g)
+            elif b["kind"] == "finding_dispute":
+                for d in b.get("disputes") or []:
+                    if not any(x["id"] == d["id"] for x in disputes):
+                        disputes.append(d)
+        if spec_gaps:
+            path = os.path.join(self.state_dir, "spec-gap-blocker-answers.json")
+            _m_files.atomic_json(path, {"answers": [
+                {"question": g["question"], "answer": "REPLACE_WITH_ANSWER"} for g in spec_gaps]})
+        if disputes:
+            path = os.path.join(self.state_dir, "finding-dispute-resolutions.json")
+            _m_files.atomic_json(path, {"resolutions": [
+                {"id": d["id"], "decision": "uphold", "reason": "REPLACE_WITH_REASON"} for d in disputes]})
+        for b in items:
+            if b["kind"] == "spec_gap":
+                path = os.path.join(self.state_dir, "spec-gap-blocker-answers.json")
+                b["command"] = _m_runtime.launcher_command(
+                    ["answer-spec-gap", "--state-dir", self.state_dir, "--file", path, "--apply"])
+            elif b["kind"] == "finding_dispute":
+                path = os.path.join(self.state_dir, "finding-dispute-resolutions.json")
+                b["command"] = _m_runtime.launcher_command(
+                    ["resolve-findings", "--state-dir", self.state_dir, "--file", path, "--apply"])
+
+    def _present_open_blockers_stop(self):
+        blockers = self.state.get("open_blockers") or []
+        if not blockers:
+            self.state["pending_owner_action"] = None
+            self.state["status"] = "ready"
+            self.save()
+            return None
+        resume_phase = self.state.get("phase")
+        if resume_phase in ("awaiting_owner", "awaiting_scope"):
+            resume_phase = (self.state.get("pending_owner_action") or {}).get("resume_phase") or "plan"
+        action = _m_scope.open_blockers_owner_action(blockers)
+        action["resume_phase"] = resume_phase
+        self.state.update({"status": "awaiting_owner", "phase": "awaiting_owner", "pending_owner_action": action})
+        self.event("open_blockers_stop", kinds=[b["kind"] for b in blockers], count=len(blockers))
+        self.save()
+        return 5
+
     def run_state_machine(self):
         if self.state["phase"] == "completed" or self.state["status"] == "completed":
             return 0
@@ -27,6 +115,11 @@ class WorkspaceRunMixin:
         self.cleanup_stale_fifos()
         if self.state["status"] == "awaiting_owner":
             action_kind = (self.state.get("pending_owner_action") or {}).get("kind")
+            if action_kind == "open_blockers":
+                return 5
+            if action_kind in ("spec_gap", "finding_dispute", "publish_required") \
+                    and self.state.get("open_blockers") and self.policy("independent_blockers"):
+                return 5
             if action_kind == "baseline_checks_red" and self.state.get("phase0_pipeline_version") == 2:
                 self.state["status"] = "ready"
                 self.state["pending_owner_action"] = None
@@ -45,6 +138,10 @@ class WorkspaceRunMixin:
                     gen_map = self.state.setdefault("analyst_lane_generations", {})
                     gen_map[lid] = int(gen_map.get(lid) or 1) + 1
                     self.state.setdefault("analyst_lane_feedback", {}).pop(lid, None)
+            elif action_kind in ("provider_login_required", "provider_wait_exhausted"):
+                self.state["status"] = "ready"
+                self.state["pending_owner_action"] = None
+                self.state["provider_waits"] = {}
             elif action_kind in ("branch_required", "head_drift"):
                 self.state["status"] = "ready"
                 self.state["pending_owner_action"] = None
@@ -101,10 +198,12 @@ class WorkspaceRunMixin:
         if self.state.get("scope") and self.state.get("phase") not in ("discover", "completed"):
             if self._check_scope_commit_titles_or_stop():
                 return 5
+        self._resume_saved_provider_waits()
         self.verify_interrupted_read_only()
         if self.policy("read_only_auto_repeat"):
             open_exec = [i for i in self.state.get("intents", []) if i.get("kind") == "executor"
                          and i.get("status") in ("intended", "started", "reconciliation_required")
+                         and not i.get("provider_waiting")
                          and not self.retry_allowed(i["directory"])]
             if open_exec:
                 self.stop_for_interrupted_executor(open_exec[0]["directory"])
@@ -143,6 +242,12 @@ class WorkspaceRunMixin:
             lines.append(f"| `{row.get('service')}` | `{row.get('branch') or '-'}` | `{row.get('from_branch') or '-'}` "
                          f"| {row.get('disposition')} | {files} | {checks} | {row.get('reason') or '-'} |")
         lines.append("")
+        arch_decisions = self.state.get("architect_dispute_decisions") or []
+        if arch_decisions:
+            lines.extend(["", "## Architect dispute decisions (architect binding decisions; not owner decisions)", ""])
+            for d in arch_decisions:
+                lines.append(f"- `{d.get('id')}`: **{d.get('decision')}** (by {d.get('decided_by')}) — {d.get('reason')}")
+            lines.append("")
         report_path = os.path.join(self.state_dir, "report.md")
         with open(report_path, encoding="utf-8") as stream:
             base_text = stream.read()
@@ -190,6 +295,18 @@ class WorkspaceRunMixin:
         if phase == "checks":
             return self.phase_checks_run()
         if phase == "review":
+            active = self.state.get("active_attempt") or {}
+            checkpoint = self.state["checkpoints"][-1]
+            if (checkpoint.get("final") or active.get("final_stage")) and self.state.get("correction_by_repo"):
+                checkpoint["run_mode"] = "targeted"
+                self.state["correction_repos"] = sorted(self.state["correction_by_repo"].keys())
+                self.state["active_attempt"] = None
+                self.state.update({"phase": "executor", "status": "running"})
+                self.save()
+                return None
+            if (checkpoint.get("final") or active.get("final_stage")) and self.state.get("open_blockers") \
+                    and self.policy("independent_blockers"):
+                return self._present_open_blockers_stop()
             self.review_phase(self.state["checkpoints"][-1])
             return 5 if self.state.get("status") == "awaiting_owner" else None
         if phase == "evaluate":

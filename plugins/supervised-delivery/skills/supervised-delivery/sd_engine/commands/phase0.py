@@ -7,6 +7,7 @@ from sd_engine import errors as _m_errors
 from sd_engine import files as _m_files
 from sd_engine import matrix as _m_matrix
 from sd_engine import runtime as _m_runtime
+from sd_engine import scope as _m_scope
 from sd_engine import verdicts as _m_verdicts
 from sd_engine import disputes as sd_disputes
 from sd_engine import spec_gaps as sd_spec_gaps
@@ -129,7 +130,7 @@ def return_phase0_action(state_dir, notes_file, confirm_sha256=None, dry_run=Fal
             "return_seq": seq, "phase": "discover", "status": "ready"}
 
 
-def resolve_findings_action(state_dir, resolution_file, confirm_sha256=None, dry_run=False):
+def resolve_findings_action(state_dir, resolution_file, confirm_sha256=None, dry_run=False, apply=False):
     canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
     state_path = os.path.join(canonical_state, "state.json")
     if not os.path.isfile(state_path):
@@ -143,31 +144,47 @@ def resolve_findings_action(state_dir, resolution_file, confirm_sha256=None, dry
     initial = _m_files.load_json(state_path)
     items = _resolve_findings_plan(initial, raw_items)
     res_sha = _resolve_findings_digest(initial, items)
-    if confirm_sha256 is None or dry_run:
+    if dry_run or (confirm_sha256 is None and not apply):
         return {"applied": False, "dry_run": True, "resolution_sha256": res_sha, "resolutions": items}
 
     with _m_files.FileLock(os.path.join(canonical_state, "run.lock")):
         state = _m_files.load_json(state_path)
         items = _resolve_findings_plan(state, raw_items)
         res_sha = _resolve_findings_digest(state, items)
-        if confirm_sha256 != res_sha:
+        if not apply and confirm_sha256 != res_sha:
             raise _m_errors.ContractError("resolution sha256 does not match --confirm-resolution-sha256; re-run dry-run")
         pend = state.get("pending_owner_action") or {}
-        dispute_map = {d["id"]: d for d in pend.get("disputes") or []}
+        dispute_map = {d["id"]: d for _k, ds in _dispute_groups(state) for d in ds if isinstance(d, dict) and d.get("id")}
+        if not dispute_map:
+            dispute_map = {d["id"]: d for d in pend.get("disputes") or []}
         if pend.get("kind") == "late_findings_decision":
             return _resolve_late_findings_locked(state, items, dispute_map, state_path, canonical_state, res_sha)
         upheld_items = _resolve_disputes_locked(state, items, dispute_map, state_path, canonical_state, res_sha)
     return {"applied": True, "dry_run": False, "resolution_sha256": res_sha,
-            "resolutions": items, "phase": "executor" if upheld_items else "checks"}
+            "resolutions": items, "phase": state.get("phase")}
+
+
+def _dispute_groups(state):
+    groups = [(b.get("key"), b.get("disputes") or [])
+              for b in (state.get("open_blockers") or []) if b.get("kind") == "finding_dispute"]
+    if groups:
+        return groups
+    pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
+    if pend.get("kind") == "finding_dispute":
+        return [(None, pend.get("disputes") or [])]
+    return []
 
 
 def _resolve_findings_digest(state, resolved_items):
     pend = state.get("pending_owner_action") or {}
+    ids = {r["id"] for r in resolved_items}
+    disputes = next((ds for _k, ds in _dispute_groups(state) if {d.get("id") for d in ds} == ids),
+                    pend.get("disputes") or [])
     return _m_files.canonical_digest({
         "kind": "resolve-findings", "run_id": state["run_id"],
         "seq": len(state.get("finding_resolutions") or []),
         "resolutions": resolved_items,
-        "disputes_sha256": _m_files.canonical_digest(pend.get("disputes") or [])})
+        "disputes_sha256": _m_files.canonical_digest(disputes)})
 
 
 def _finding_dispute_aliases(d):
@@ -178,26 +195,7 @@ def _finding_dispute_aliases(d):
     return {v for v in values if isinstance(v, str) and v}
 
 
-def _resolve_findings_plan(state, raw_items):
-    pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
-    is_late = pend.get("kind") == "late_findings_decision"
-    if is_late:
-        if state.get("status") != "awaiting_owner":
-            raise _m_errors.ContractError("late_findings_decision resolution requires awaiting_owner status")
-    elif state.get("status") != "awaiting_owner" or pend.get("kind") != "finding_dispute" \
-            or not (state.get("policies") or {}).get("review_convergence"):
-        raise _m_errors.ContractError("resolve-findings requires a pending finding_dispute or late_findings_decision owner stop")
-    if is_late:
-        mapped_items = []
-        for r in raw_items:
-            dec = {"accept": "accept", "dismiss": "accept", "return": "return", "uphold": "return"}[r["decision"]]
-            mapped_items.append({"id": r["id"], "decision": dec, "reason": r["reason"]})
-        raw_use = mapped_items
-    else:
-        if any(r["decision"] not in ("uphold", "dismiss") for r in raw_items):
-            raise _m_errors.ContractError("finding_dispute resolution decision must be uphold or dismiss")
-        raw_use = raw_items
-    disputes = pend.get("disputes") or []
+def _plan_for_dispute_list(disputes, raw_use):
     pend_by_id = {d["id"]: d for d in disputes if isinstance(d, dict) and d.get("id")}
     pend_origin = {}
     for d in disputes:
@@ -226,6 +224,31 @@ def _resolve_findings_plan(state, raw_items):
     if pending_ids != {r["id"] for r in out}:
         raise _m_errors.ContractError(f"resolutions must cover exactly the pending disputed IDs: {sorted(pending_ids)}")
     return sorted(out, key=lambda r: r["id"])
+
+
+def _resolve_findings_plan(state, raw_items):
+    pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
+    is_late = pend.get("kind") == "late_findings_decision"
+    if is_late:
+        if state.get("status") != "awaiting_owner":
+            raise _m_errors.ContractError("late_findings_decision resolution requires awaiting_owner status")
+        mapped_items = [{"id": r["id"],
+                         "decision": {"accept": "accept", "dismiss": "accept", "return": "return", "uphold": "return"}[r["decision"]],
+                         "reason": r["reason"]} for r in raw_items]
+        return _plan_for_dispute_list(pend.get("disputes") or [], mapped_items)
+    groups = _dispute_groups(state)
+    if state.get("status") != "awaiting_owner" or not groups \
+            or not (state.get("policies") or {}).get("review_convergence"):
+        raise _m_errors.ContractError("resolve-findings requires a pending finding_dispute or late_findings_decision owner stop")
+    if any(r["decision"] not in ("uphold", "dismiss") for r in raw_items):
+        raise _m_errors.ContractError("finding_dispute resolution decision must be uphold or dismiss")
+    last_err = None
+    for _gkey, disputes in groups:
+        try:
+            return _plan_for_dispute_list(disputes, raw_items)
+        except _m_errors.ContractError as exc:
+            last_err = exc
+    raise last_err or _m_errors.ContractError("no pending disputed findings")
 
 
 def _resolve_late_findings_locked(state, items, dispute_map, state_path, canonical_state, res_sha):
@@ -335,34 +358,78 @@ def _resolve_disputes_locked(state, items, dispute_map, state_path, canonical_st
     lines = []
     if upheld_items:
         lines.append("Owner UPHELD these disputed findings (fix them now; they cannot be disputed again):")
-        lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in upheld_items)
+        for r in upheld_items:
+            d_item = dispute_map.get(r["id"]) or {}
+            f = d_item.get("finding") or {}
+            lines.append(f"- [{r['id']}] ({f.get('location') or f.get('file') or ''} "
+                         f"expected={f.get('expected')} actual={f.get('actual')}) owner reason: {r['reason']}")
+            if state.get("workspace_root"):
+                fallback_repos = (state.get("correction_repos") or
+                                  [x["repo"] for x in (state.get("scope") or {}).get("repos") or []])
+                repos = _m_scope.finding_scope_repos(state, d_item, fallback=fallback_repos)
+                note = f"- [{r['id']}] owner UPHELD (binding owner decision; fix now): owner reason: {r['reason']}"
+                _m_scope.record_correction_note(state, repos, note)
     if dismissed_items:
         lines.append("Owner DISMISSED these findings (owner decision: no longer blocking):")
         lines.extend(f"- [{r['id']}] owner reason: {r['reason']}" for r in dismissed_items)
     if lines:
-        state["pending_correction"] = "\n".join(lines)
+        prior_corr = state.get("pending_correction") or ""
+        block = "\n".join(lines)
+        state["pending_correction"] = (block + f"\n\n{prior_corr}") if prior_corr and block not in prior_corr else (prior_corr or block)
     state.pop("last_rejected_tree_sha256", None)
     state.pop("pending_dispute_context", None)
-    state["pending_owner_action"] = None
-    state["status"] = "ready"
-    if upheld_items:
-        state["phase"] = "executor"
-        state["active_attempt"] = None
-        if state.get("workspace_root"):
-            clean_map = state.setdefault("repo_clean_executor_tree", {})
-            for rel in (state.get("correction_repos")
-                        or [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]):
-                clean_map.pop(rel, None)
-    else:
-        active = state.get("active_attempt")
-        if isinstance(active, dict) and not active.get("executor_failure"):
-            state["phase"] = "checks"
-            active["reviews"] = []
-            active["evidence"] = None
-            active["evidence_sha256"] = None
+    resolved_ids = {r["id"] for r in items}
+    remaining = []
+    for b in state.get("open_blockers") or []:
+        if b.get("kind") == "finding_dispute":
+            kept = [d for d in (b.get("disputes") or []) if d.get("id") not in resolved_ids]
+            if kept:
+                remaining.append(dict(b, disputes=kept))
         else:
+            remaining.append(b)
+    state["open_blockers"] = remaining
+    if any(b.get("kind") == "finding_dispute" for b in remaining):
+        _m_files.atomic_json(os.path.join(canonical_state, "finding-dispute-resolutions.json"), {"resolutions": [
+            {"id": d["id"], "decision": "uphold", "reason": "REPLACE_WITH_REASON"}
+            for b in remaining if b.get("kind") == "finding_dispute" for d in (b.get("disputes") or [])]})
+    need_exec = bool(upheld_items) or bool(state.get("blockers_need_executor")) or bool(state.get("correction_by_repo"))
+    if state.get("workspace_root") and (remaining or state.get("correction_by_repo") or need_exec):
+        state["blockers_need_executor"] = need_exec
+        state["pending_owner_action"] = None if not remaining else _m_scope.open_blockers_owner_action(remaining)
+        state["status"] = "ready" if not remaining else "awaiting_owner"
+        if not remaining:
+            state.pop("blockers_need_executor", None)
+            _m_scope.apply_decision_correction_state(state, fallback_phase="executor")
+        else:
+            _m_scope.apply_decision_correction_state(state, fallback_phase="executor")
+            state["phase"] = "awaiting_owner"
+    elif remaining:
+        state["blockers_need_executor"] = need_exec
+        state["pending_owner_action"] = _m_scope.open_blockers_owner_action(remaining)
+        state["status"] = "awaiting_owner"
+        state["phase"] = "awaiting_owner"
+    else:
+        state.pop("blockers_need_executor", None)
+        state["pending_owner_action"] = None
+        state["status"] = "ready"
+        if need_exec:
             state["phase"] = "executor"
             state["active_attempt"] = None
+            if state.get("workspace_root"):
+                clean_map = state.setdefault("repo_clean_executor_tree", {})
+                for rel in (state.get("correction_repos")
+                            or [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]):
+                    clean_map.pop(rel, None)
+        else:
+            active = state.get("active_attempt")
+            if isinstance(active, dict) and not active.get("executor_failure"):
+                state["phase"] = "checks"
+                active["reviews"] = []
+                active["evidence"] = None
+                active["evidence_sha256"] = None
+            else:
+                state["phase"] = "executor"
+                state["active_attempt"] = None
     state["updated_at"] = _m_runtime.utcnow()
     _m_files.atomic_json(state_path, state)
     _m_files.append_json(os.path.join(canonical_state, "events.jsonl"),
@@ -412,7 +479,7 @@ def _merge_upheld_findings_struct(state, upheld_items, dispute_map, all_dismisse
 
 
 def answer_spec_gap_action(state_dir, answers_file=None, confirm_sha256=None, dry_run=False,
-                           question=None, answer=None, blocked_rows=None):
+                           question=None, answer=None, blocked_rows=None, apply=False):
     canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
     state_path = os.path.join(canonical_state, "state.json")
     if not os.path.isfile(state_path):
@@ -435,19 +502,38 @@ def answer_spec_gap_action(state_dir, answers_file=None, confirm_sha256=None, dr
 
     def plan_for(state):
         pend = state.get("pending_owner_action") if isinstance(state.get("pending_owner_action"), dict) else {}
-        if state.get("status") != "awaiting_owner" or pend.get("kind") != "spec_gap" \
-                or not (state.get("policies") or {}).get("spec_gap_stop"):
-            raise _m_errors.ContractError("answer-spec-gap requires a pending spec_gap owner stop")
+        spec_blockers = [b for b in (state.get("open_blockers") or []) if b.get("kind") == "spec_gap"]
+        if not spec_blockers:
+            if state.get("status") != "awaiting_owner" or pend.get("kind") != "spec_gap" \
+                    or not (state.get("policies") or {}).get("spec_gap_stop"):
+                raise _m_errors.ContractError("answer-spec-gap requires a pending spec_gap owner stop")
+            try:
+                return sd_spec_gaps.resolve_answer_plan(
+                    state.get("contract_matrix") or [], pend.get("gaps") or [], doc)
+            except sd_spec_gaps.SpecGapInputError as exc:
+                raise _m_errors.ContractError(str(exc)) from exc
+        if state.get("status") != "awaiting_owner" or not (state.get("policies") or {}).get("spec_gap_stop"):
+            raise _m_errors.ContractError("answer-spec-gap requires pending open spec_gap items")
+        all_gaps = []
+        for b in spec_blockers:
+            for g in b.get("gaps") or []:
+                if not any(sd_spec_gaps.normalize_question(x["question"]) == sd_spec_gaps.normalize_question(g["question"])
+                           for x in all_gaps):
+                    all_gaps.append(g)
+        raw_list = doc.get("answers") if isinstance(doc, dict) and "answers" in doc else (
+            [doc] if isinstance(doc, dict) and "question" in doc else doc)
+        nqs = {sd_spec_gaps.normalize_question(it["question"]) for it in raw_list
+               if isinstance(it, dict) and isinstance(it.get("question"), str)} if isinstance(raw_list, list) else set()
+        target_gaps = [g for g in all_gaps if sd_spec_gaps.normalize_question(g["question"]) in nqs]
         try:
-            return sd_spec_gaps.resolve_answer_plan(
-                state.get("contract_matrix") or [], pend.get("gaps") or [], doc)
+            return sd_spec_gaps.resolve_answer_plan(state.get("contract_matrix") or [], target_gaps, doc)
         except sd_spec_gaps.SpecGapInputError as exc:
             raise _m_errors.ContractError(str(exc)) from exc
 
     initial = _m_files.load_json(state_path)
     initial_items = plan_for(initial)
     answer_sha = digest_for(initial, initial_items)
-    if confirm_sha256 is None or dry_run:
+    if dry_run or (confirm_sha256 is None and not apply):
         return {"applied": False, "dry_run": True, "answer_sha256": answer_sha,
                 "answers": initial_items}
 
@@ -455,7 +541,7 @@ def answer_spec_gap_action(state_dir, answers_file=None, confirm_sha256=None, dr
         state = _m_files.load_json(state_path)
         items = plan_for(state)
         answer_sha = digest_for(state, items)
-        if confirm_sha256 != answer_sha:
+        if not apply and confirm_sha256 != answer_sha:
             raise _m_errors.ContractError("answer sha256 does not match --confirm-answer-sha256; re-run dry-run")
         pend = state.get("pending_owner_action") or {}
         state["assumptions"] = _m_matrix.normalize_assumptions(
@@ -490,23 +576,82 @@ def answer_spec_gap_action(state_dir, answers_file=None, confirm_sha256=None, dr
         answer_lines.extend(f"- {it['question']} -> {it['answer']}" for it in items)
         prior_corr = state.get("pending_correction")
         state["pending_correction"] = "\n".join(answer_lines) + (f"\n\n{prior_corr}" if prior_corr else "")
-        state["pending_owner_action"] = None
-        state["status"] = "ready"
-        state["phase"] = "executor"
+        spec_blockers = [b for b in (state.get("open_blockers") or []) if b.get("kind") == "spec_gap"]
+        answered_nqs = {sd_spec_gaps.normalize_question(it["question"]) for it in items}
+        remaining_blockers = []
+        remaining_gap_list = []
+        answered_repo_set = set()
+        if spec_blockers:
+            for b in spec_blockers:
+                for g in b.get("gaps") or []:
+                    if sd_spec_gaps.normalize_question(g["question"]) in answered_nqs and g.get("repo"):
+                        answered_repo_set.add(g["repo"])
+            for b in state.get("open_blockers") or []:
+                if b.get("kind") != "spec_gap":
+                    remaining_blockers.append(b)
+                else:
+                    kept_gaps = [g for g in b.get("gaps") or []
+                                 if sd_spec_gaps.normalize_question(g["question"]) not in answered_nqs]
+                    if kept_gaps:
+                        remaining_blockers.append(dict(b, gaps=kept_gaps))
+                        remaining_gap_list.extend(kept_gaps)
+            state["open_blockers"] = remaining_blockers
+            if remaining_gap_list:
+                _m_files.atomic_json(os.path.join(canonical_state, "spec-gap-blocker-answers.json"), {"answers": [
+                    {"question": g["question"], "answer": "REPLACE_WITH_ANSWER"} for g in remaining_gap_list]})
         state["active_attempt"] = None
-        state.pop("pending_spec_gaps", None)
-        if state.get("workspace_root"):
-            resume_repos = list(dict.fromkeys(
-                pend.get("resume_repos") or state.get("gap_resume_repos")
-                or [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]))
-            clean_map = state.setdefault("repo_clean_executor_tree", {})
-            for rel in resume_repos:
-                clean_map.pop(rel, None)
-            state["correction_repos"] = resume_repos
+        if state.get("workspace_root") and spec_blockers:
+            note = "\n".join(answer_lines)
+            note_repos = sorted(answered_repo_set) or sorted(
+                set(pend.get("resume_repos") or state.get("gap_resume_repos") or []))
+            if not note_repos:
+                note_repos = [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]
+            _m_scope.record_correction_note(state, note_repos, note)
+            if remaining_blockers:
+                state["pending_owner_action"] = _m_scope.open_blockers_owner_action(remaining_blockers)
+                state["status"] = "awaiting_owner"
+                _m_scope.apply_decision_correction_state(state)
+                state["phase"] = "awaiting_owner"
+                if remaining_gap_list:
+                    state["pending_spec_gaps"] = remaining_gap_list
+                else:
+                    state.pop("pending_spec_gaps", None)
+            else:
+                state["pending_owner_action"] = None
+                state["status"] = "ready"
+                state.pop("pending_spec_gaps", None)
+                _m_scope.apply_decision_correction_state(state)
+        elif remaining_blockers:
+            base_resume = answered_repo_set or set(pend.get("resume_repos") or [])
+            state["correction_repos"] = sorted(set(state.get("correction_repos") or []) | base_resume)
+            state["pending_owner_action"] = _m_scope.open_blockers_owner_action(remaining_blockers)
+            state["status"] = "awaiting_owner"
+            if remaining_gap_list:
+                state["pending_spec_gaps"] = remaining_gap_list
+            else:
+                state.pop("pending_spec_gaps", None)
+            state["phase"] = "awaiting_owner"
+        else:
+            state["pending_owner_action"] = None
+            state["status"] = "ready"
+            rp = pend.get("resume_phase")
+            state["phase"] = rp if rp in ("plan", "executor", "checks") else "executor"
+            if state["phase"] == "executor" and not state.get("checkpoints"):
+                state["phase"] = "plan"
+            state.pop("pending_spec_gaps", None)
+            if state.get("workspace_root"):
+                resume_repos = sorted(answered_repo_set | set(pend.get("resume_repos") or state.get("gap_resume_repos") or []))
+                if not resume_repos:
+                    resume_repos = [r["repo"] for r in (state.get("scope") or {}).get("repos") or []]
+                prior_corr_repos = state.get("correction_repos") or []
+                clean_map = state.setdefault("repo_clean_executor_tree", {})
+                for rel in resume_repos:
+                    clean_map.pop(rel, None)
+                state["correction_repos"] = sorted(set(prior_corr_repos) | set(resume_repos))
         state["updated_at"] = _m_runtime.utcnow()
         _m_files.atomic_json(state_path, state)
         _m_files.append_json(os.path.join(canonical_state, "events.jsonl"),
                     {"time": _m_runtime.utcnow(), "kind": "spec_gap_answered", "count": len(items),
                      "updated_rows": sorted(set(all_updated))})
     return {"applied": True, "dry_run": False, "answer_sha256": answer_sha,
-            "answers": items, "phase": "executor", "status": "ready"}
+            "answers": items, "phase": state.get("phase"), "status": state.get("status")}

@@ -18,7 +18,13 @@ from sd_engine import workspace as _m_workspace
 
 
 
-def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None, dry_run=False):
+def pend_resume_phase(initial, state):
+    pend = (initial.get("pending_owner_action") or {}).get("resume_phase") \
+        or (state.get("pending_owner_action") or {}).get("resume_phase")
+    return pend or (state.get("phase") if state.get("phase") not in ("awaiting_owner", "awaiting_scope") else None)
+
+
+def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None, dry_run=False, apply=False):
     canonical_state = os.path.realpath(os.path.abspath(os.path.expanduser(state_dir)))
     state_path = os.path.join(canonical_state, "state.json")
     if not os.path.isfile(state_path):
@@ -60,8 +66,11 @@ def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None
                           "reviewed_tree_sha256": pass_record.get("repo_tree_sha256")}
         digest = _m_files.canonical_digest(digest_payload)
         pend = st.get("pending_owner_action") or {}
-        eligible = st.get("status") == "awaiting_owner" and pend.get("kind") == "publish_required" \
-            and pend.get("repo") == repo_rel
+        in_items = any(b.get("kind") == "publish_required" and b.get("repo") == repo_rel
+                       for b in (st.get("open_blockers") or []) if isinstance(b, dict))
+        eligible = st.get("status") == "awaiting_owner" and (
+            (pend.get("kind") == "publish_required" and pend.get("repo") == repo_rel)
+            or (pend.get("is_blocker_collection") and in_items))
         last = st.get("last_recorded_publish") or {}
         idempotent_replay = bool(last and last.get("publish_sha256") == digest
                                  and last.get("repo") == repo_rel
@@ -69,8 +78,8 @@ def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None
         return matches, mismatches, digest, eligible, idempotent_replay
 
     initial_eval = evaluate(initial)
-    if initial_eval[4] and (confirm_sha256 is None or confirm_sha256 == initial_eval[2]):
-        if confirm_sha256 is None or dry_run:
+    if initial_eval[4] and (apply or confirm_sha256 is None or confirm_sha256 == initial_eval[2]):
+        if dry_run or (confirm_sha256 is None and not apply):
             return {"applied": False, "idempotent": True, "dry_run": True,
                     "publish_sha256": initial_eval[2], "repo": repo_rel,
                     "artifact_version": artifact_version, "content_matches_review": initial_eval[0]}
@@ -80,7 +89,7 @@ def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None
     if not initial_eval[3]:
         raise _m_errors.ContractError("record-publish requires the matching pending publish_required owner stop")
 
-    if confirm_sha256 is None or dry_run:
+    if dry_run or (confirm_sha256 is None and not apply):
         return {"applied": False, "dry_run": True, "publish_sha256": initial_eval[2], "repo": repo_rel,
                 "artifact_version": artifact_version, "content_matches_review": initial_eval[0],
                 "mismatches": initial_eval[1][:20]}
@@ -90,7 +99,7 @@ def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None
         matches, mismatches, digest, eligible, _ = evaluate(state)
         if not eligible:
             raise _m_errors.ContractError("run state changed before record-publish; re-run dry-run")
-        if confirm_sha256 != digest:
+        if not apply and confirm_sha256 != digest:
             raise _m_errors.ContractError("publish sha256 mismatch; re-run record-publish dry-run")
         instance = _m_factory.make_delivery(saved_contract_path, canonical_state, state.get("contract_sha256"))
         instance.state = state
@@ -103,8 +112,15 @@ def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None
             _m_files.atomic_json(instance.baseline_path, instance.baseline)
             state.setdefault("repo_progress", {})[repo_rel] = {"status": "pending"}
             state["publish_queue"] = [r for r in (state.get("publish_queue") or []) if r != repo_rel]
-            state["pending_owner_action"] = None
-            state["status"] = "ready"
+            remaining = [b for b in (state.get("open_blockers") or [])
+                         if not (b.get("kind") == "publish_required" and b.get("repo") == repo_rel)]
+            state["open_blockers"] = remaining
+            if remaining and (state.get("policies") or {}).get("independent_blockers"):
+                state["pending_owner_action"] = _m_scope.open_blockers_owner_action(remaining)
+                state["status"] = "awaiting_owner"
+            else:
+                state["pending_owner_action"] = None
+                state["status"] = "ready"
             correction = ("Owner-committed publish content does not match the reviewed tree for "
                           f"{repo_rel}: " + json.dumps(mismatches[:10])
                           + ". Restore the reviewed change and let checks and external review run again.")
@@ -132,7 +148,25 @@ def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None
             "artifact_version": artifact_version, "publish_commit": head_sha}
         state["last_recorded_publish"] = {"repo": repo_rel, "artifact_version": artifact_version,
                                           "publish_sha256": digest}
-        if state["publish_queue"]:
+        if (state.get("policies") or {}).get("independent_blockers") and state.get("open_blockers"):
+            remaining = [b for b in state["open_blockers"]
+                         if not (b.get("kind") == "publish_required" and b.get("repo") == repo_rel)]
+            state["open_blockers"] = remaining
+            state["publish_queue"] = sorted(b["repo"] for b in remaining if b.get("kind") == "publish_required")
+            if remaining:
+                state["pending_owner_action"] = _m_scope.open_blockers_owner_action(remaining)
+                state["status"] = "awaiting_owner"
+                state["phase"] = pend_resume_phase(initial, state) or "plan"
+                state["active_attempt"] = None
+            else:
+                state["pending_owner_action"] = None
+                state["status"] = "ready"
+                if state.get("correction_by_repo"):
+                    _m_scope.apply_decision_correction_state(state)
+                else:
+                    state["phase"] = "plan"
+                    state["active_attempt"] = None
+        elif state["publish_queue"]:
             nxt = sorted(state["publish_queue"])[0]
             nxt_entry = next(r for r in state["scope"]["repos"] if r["repo"] == nxt)
             nxt_pass = state["publish_passes"][nxt]
@@ -146,10 +180,11 @@ def record_publish_action(state_dir, repo, artifact_version, confirm_sha256=None
         else:
             state["pending_owner_action"] = None
             state["status"] = "ready"
-            state["phase"] = "plan"
-            state["active_attempt"] = None
-            state["pending_correction"] = None
-            state["correction_repos"] = None
+            if state.get("correction_by_repo"):
+                _m_scope.apply_decision_correction_state(state)
+            else:
+                state["phase"] = "plan"
+                state["active_attempt"] = None
         state["updated_at"] = _m_runtime.utcnow()
         _m_files.atomic_json(state_path, state)
         _m_files.append_json(os.path.join(canonical_state, "events.jsonl"),
